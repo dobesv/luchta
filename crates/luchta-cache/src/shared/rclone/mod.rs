@@ -312,20 +312,24 @@ impl RcloneRcd {
         .map(|_| ())
     }
 
+    /// Look up a single file by exact key. Returns `Ok(None)` when it is missing.
+    ///
+    /// Only files are matched, never directories. Without `filesOnly`, rclone
+    /// answers a miss by listing the parent directory to check whether the key
+    /// is a directory instead. On S3 that is a paginated LIST of the whole
+    /// prefix (for example every object under `blobs/`), which makes each
+    /// upload preflight on a missing key cost as much as listing the cache.
+    /// With `filesOnly`, rclone skips that directory fallback. `remote` must be
+    /// a non-empty file key without a trailing slash; rclone still lists the
+    /// parent for keys ending in `/`.
     pub fn stat(
         &self,
         fs: &str,
         remote: &str,
         timeout: Duration,
     ) -> Result<Option<StatInfo>, RcloneError> {
-        let response: StatResponse = self.call_async(
-            "operations/stat",
-            json!({
-                "fs": fs,
-                "remote": remote,
-            }),
-            timeout,
-        )?;
+        let response: StatResponse =
+            self.call_async("operations/stat", stat_params(fs, remote), timeout)?;
         Ok(response.item)
     }
 
@@ -494,6 +498,15 @@ impl Drop for RcloneRcd {
     }
 }
 
+/// Request body for an exact-file `operations/stat`; see [`RcloneRcd::stat`].
+fn stat_params(fs: &str, remote: &str) -> Value {
+    json!({
+        "fs": fs,
+        "remote": remote,
+        "opt": { "filesOnly": true },
+    })
+}
+
 fn env_duration_secs(name: &str, default: Duration) -> Duration {
     std::env::var(name)
         .ok()
@@ -542,6 +555,9 @@ impl fmt::Display for Entry {
 }
 
 #[cfg(test)]
+mod stat_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use luchta_test_support::require_nextest;
@@ -553,7 +569,7 @@ mod tests {
     use std::thread;
     use tempfile::TempDir;
 
-    fn rclone_is_available() -> bool {
+    pub(super) fn rclone_is_available() -> bool {
         std::process::Command::new("rclone")
             .arg("version")
             .stdout(Stdio::null())
@@ -563,7 +579,7 @@ mod tests {
             .unwrap_or(false)
     }
 
-    fn should_run_rclone_test() -> bool {
+    pub(super) fn should_run_rclone_test() -> bool {
         std::env::var("LUCHTA_TEST_RCLONE").as_deref() == Ok("1") && rclone_is_available()
     }
 
