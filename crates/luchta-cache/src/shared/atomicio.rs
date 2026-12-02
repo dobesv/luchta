@@ -20,7 +20,12 @@ where
     F: FnOnce(&mut File) -> io::Result<()>,
 {
     let tmp_path = tmp_path(path);
-    let mut file = File::create(&tmp_path)?;
+    let mut file = match tmp_path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => {
+            in_created_dir(parent, || File::create(&tmp_path))?
+        }
+        _ => File::create(&tmp_path)?,
+    };
     let write_result = write(&mut file);
     if let Err(err) = write_result {
         drop(file);
@@ -32,6 +37,35 @@ where
     fs::rename(&tmp_path, path)?;
     sync_parent_dir(path)?;
     Ok(())
+}
+
+/// How often [`in_created_dir`] recreates a directory that vanished under it.
+const CREATE_DIR_ATTEMPTS: usize = 3;
+
+/// Creates `dir` (and its parents), then runs `create`, which should make
+/// something inside it.
+///
+/// Sharded keys (`blobs/ab/cd/<hash>.tar.zst`) put every object in a shard
+/// directory that may not exist yet, and GC removes shard directories once
+/// they're empty. If GC prunes `dir` between `create_dir_all` and `create`,
+/// `create` fails with `NotFound`; recreating the directory and retrying
+/// closes that window. Once `create` has made an entry in `dir`, GC can't
+/// remove it (`remove_dir` only removes empty directories).
+pub(crate) fn in_created_dir<T>(
+    dir: &Path,
+    mut create: impl FnMut() -> io::Result<T>,
+) -> io::Result<T> {
+    let mut attempt = 1;
+    loop {
+        match fs::create_dir_all(dir).and_then(|()| create()) {
+            Err(error)
+                if error.kind() == io::ErrorKind::NotFound && attempt < CREATE_DIR_ATTEMPTS =>
+            {
+                attempt += 1;
+            }
+            result => return result,
+        }
+    }
 }
 
 fn tmp_path(path: &Path) -> PathBuf {
@@ -127,6 +161,55 @@ mod tests {
         assert_eq!(err.to_string(), "failed to access cache filesystem: boom");
         assert!(!path.exists());
         assert_eq!(tmp_files_in(temp_dir.path()), Vec::<PathBuf>::new());
+    }
+
+    #[test]
+    fn atomic_write_creates_missing_parent_dirs() {
+        let temp_dir = tempdir().unwrap();
+        let path = temp_dir.path().join("ab").join("cd").join("blob.tar.zst");
+
+        atomic_write(&path, b"sharded").unwrap();
+
+        assert_eq!(fs::read(&path).unwrap(), b"sharded");
+        assert_eq!(tmp_files_in(path.parent().unwrap()), Vec::<PathBuf>::new());
+    }
+
+    #[test]
+    fn in_created_dir_recreates_dir_removed_before_create() {
+        let temp_dir = tempdir().unwrap();
+        let shard = temp_dir.path().join("ab").join("cd");
+        let path = shard.join("entry.postcard");
+        let mut calls = 0;
+
+        // The first attempt sees the shard pruned by a concurrent GC.
+        let file = in_created_dir(&shard, || {
+            calls += 1;
+            if calls == 1 {
+                fs::remove_dir(&shard)?;
+            }
+            File::create(&path)
+        })
+        .unwrap();
+        drop(file);
+
+        assert_eq!(calls, 2);
+        assert!(path.is_file());
+    }
+
+    #[test]
+    fn in_created_dir_gives_up_after_repeated_not_found() {
+        let temp_dir = tempdir().unwrap();
+        let shard = temp_dir.path().join("ab").join("cd");
+        let mut calls = 0;
+
+        let err = in_created_dir(&shard, || -> io::Result<()> {
+            calls += 1;
+            Err(io::Error::from(io::ErrorKind::NotFound))
+        })
+        .unwrap_err();
+
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert_eq!(calls, CREATE_DIR_ATTEMPTS);
     }
 
     fn tmp_files_in(dir: &Path) -> Vec<PathBuf> {

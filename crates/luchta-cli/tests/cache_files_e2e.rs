@@ -120,13 +120,11 @@ fn corrupt_selected_state_runs_cold_and_no_cache_publishes_nothing() {
     );
 
     run(&temp, shared.path(), false);
-    let blob = fs::read_dir(shared.path().join("cache-files"))
-        .unwrap()
-        .next()
-        .unwrap()
-        .unwrap()
-        .path();
-    fs::write(blob, b"corrupt").unwrap();
+    let cache_files_root = shared.path().join("cache-files");
+    let blobs = common::files_under(&cache_files_root);
+    assert_eq!(blobs.len(), 1, "expected one cache-file archive: {blobs:?}");
+    common::assert_sharded_object(&cache_files_root, &blobs[0], ".tar.zst");
+    fs::write(&blobs[0], b"corrupt").unwrap();
     temp.child("packages/app/src.txt")
         .write_str("two\n")
         .unwrap();
@@ -138,13 +136,7 @@ fn corrupt_selected_state_runs_cold_and_no_cache_publishes_nothing() {
     let no_cache_shared = tempfile::tempdir().unwrap();
     setup(&no_cache_temp, "echo warm > .toolcache", "[]");
     run(&no_cache_temp, no_cache_shared.path(), true);
-    assert!(
-        !no_cache_shared.path().join("cache-files").exists()
-            || fs::read_dir(no_cache_shared.path().join("cache-files"))
-                .unwrap()
-                .next()
-                .is_none()
-    );
+    assert_cache_file_store_is_empty(no_cache_shared.path());
 }
 
 #[test]
@@ -203,7 +195,7 @@ fn failed_and_input_unstable_runs_do_not_publish_state() {
 fn assert_cache_file_store_is_empty(shared_cache: &Path) {
     let cache_files = shared_cache.join("cache-files");
     assert!(
-        !cache_files.exists() || fs::read_dir(cache_files).unwrap().next().is_none(),
+        common::files_under(&cache_files).is_empty(),
         "run unexpectedly published advisory state"
     );
 }

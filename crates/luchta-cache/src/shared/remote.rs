@@ -29,7 +29,8 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use super::entry_meta::entry_meta_filename;
+use super::atomicio::in_created_dir;
+use super::entry_meta::entry_meta_key;
 use super::snapshot::{SnapshotUpload, SNAPSHOT_FILE_EXTENSION};
 use super::stats::{directory_file_bytes, SharedCacheStats};
 use super::{
@@ -879,7 +880,7 @@ impl RemoteSync {
         if local_path.exists() {
             return Ok(());
         }
-        let file_name = entry_meta_filename(input_key);
+        let remote_key = entry_meta_key(input_key);
         self.state
             .stats
             .fallback_meta_gets
@@ -887,7 +888,7 @@ impl RemoteSync {
         let Some((result, elapsed)) = self.remote_operation(|timeout| {
             self.copy_remote_file_down(RemoteFileDownload {
                 src_fs: &self.entries_fs(),
-                src_remote: &file_name,
+                src_remote: &remote_key,
                 local_path: &local_path,
                 timeout,
             })
@@ -929,10 +930,13 @@ impl RemoteSync {
         let parent = local_path.parent().ok_or_else(|| {
             rclone::RcloneError::Io(io::Error::other("local cache target missing parent"))
         })?;
-        fs::create_dir_all(parent)?;
-        let temp_dir = tempfile::Builder::new()
-            .prefix("remote-pull-")
-            .tempdir_in(parent)?;
+        // The pull dir sits inside the shard dir, which keeps GC from pruning
+        // the shard until the rename below has landed.
+        let temp_dir = in_created_dir(parent, || {
+            tempfile::Builder::new()
+                .prefix("remote-pull-")
+                .tempdir_in(parent)
+        })?;
         let temp_path = temp_dir
             .path()
             .join(local_path.file_name().unwrap_or_default());
@@ -963,7 +967,7 @@ impl RemoteSync {
     }
 
     /// Pushes the content-addressed blob (when `has_outputs`) and the fallback
-    /// `entries/<input_key>.postcard` object (when metadata was too large to inline).
+    /// `entries/ab/cd/<input_key>.postcard` object (when metadata was too large to inline).
     ///
     /// Independent of [`push_index_merge`](Self::push_index_merge): both the
     /// blob and the entry meta are useful to a restore on another machine
@@ -1015,9 +1019,9 @@ impl RemoteSync {
 
     fn push_entry_meta_if_missing(&self, paths: &SharedCachePaths, input_key: &[u8; 32]) {
         let remote_fs = self.entries_fs();
-        let file_name = entry_meta_filename(input_key);
+        let remote_key = entry_meta_key(input_key);
         let Some((preflight, _)) =
-            self.remote_operation(|timeout| self.rclone.stat(&remote_fs, &file_name, timeout))
+            self.remote_operation(|timeout| self.rclone.stat(&remote_fs, &remote_key, timeout))
         else {
             return;
         };
@@ -1032,7 +1036,7 @@ impl RemoteSync {
             Err(err) => {
                 self.record_remote_error(&err);
                 eprintln!(
-                    "warn: shared cache upload preflight failed for entry={file_name}: {err}"
+                    "warn: shared cache upload preflight failed for entry={remote_key}: {err}"
                 );
                 return;
             }
@@ -1046,7 +1050,7 @@ impl RemoteSync {
             self.copy_local_file_up(RemoteFileUpload {
                 local_path: &local_path,
                 dst_fs: &remote_fs,
-                dst_remote: &file_name,
+                dst_remote: &remote_key,
                 timeout,
             })
         }) else {
@@ -1055,7 +1059,7 @@ impl RemoteSync {
         self.record_upload_stats(bytes, elapsed, result.is_ok());
         if let Err(err) = result {
             self.record_remote_error(&err);
-            eprintln!("warn: shared cache artifact upload failed for entry={file_name}: {err}");
+            eprintln!("warn: shared cache artifact upload failed for entry={remote_key}: {err}");
         } else {
             self.record_remote_success();
         }
@@ -1171,7 +1175,9 @@ impl RemoteSync {
 mod tests {
     use super::*;
     use crate::serialization::encode;
+    use crate::shared::entry_meta::ENTRY_META_FILE_EXTENSION;
     use crate::shared::hex_hash;
+    use crate::shared::paths::{sharded_path, ARCHIVE_FILE_EXTENSION};
     use crate::shared::tests::{create_commit, sample_record, setup_git_repo};
     use crate::shared::{
         derive_input_key, input_key_hex, MergeResult, OpenExtras, SharedCache,
@@ -1252,10 +1258,21 @@ mod tests {
         entries
     }
 
+    /// The `:local:` test remote mirrors the local shared-cache layout.
     fn remote_blob_path(remote_root: &Path, outputs_hash: &[u8; 32]) -> PathBuf {
-        remote_root
-            .join("blobs")
-            .join(format!("{}.tar.zst", hex_hash(*outputs_hash)))
+        sharded_path(
+            &remote_root.join(BLOBS_DIR_NAME),
+            outputs_hash,
+            ARCHIVE_FILE_EXTENSION,
+        )
+    }
+
+    fn remote_entry_meta_path(remote_root: &Path, input_key: &[u8; 32]) -> PathBuf {
+        sharded_path(
+            &remote_root.join(ENTRIES_DIR_NAME),
+            input_key,
+            ENTRY_META_FILE_EXTENSION,
+        )
     }
 
     fn open_cache_with_remote(
@@ -1663,11 +1680,16 @@ mod tests {
             )
             .unwrap();
 
+        // Spelled out rather than built with `sharded_path`, so this pins the
+        // remote key layout: `blobs/<h[0..2]>/<h[2..4]>/<h>.tar.zst` (#1196).
+        let hex = hex_hash(outputs_hash);
         let remote_blob = harness
             .remote_root
             .path()
             .join("blobs")
-            .join(format!("{}.tar.zst", hex_hash(outputs_hash)));
+            .join(&hex[..2])
+            .join(&hex[2..4])
+            .join(format!("{hex}.tar.zst"));
         assert!(!remote_blob.exists());
 
         cache.flush_push_queue();
@@ -1746,13 +1768,13 @@ mod tests {
     }
 
     fn seed_guard_blob(local_cache: &TempDir, outputs_hash: [u8; 32], body: &[u8]) {
-        let local_blob_dir = local_cache.path().join("blobs");
-        fs::create_dir_all(&local_blob_dir).unwrap();
-        fs::write(
-            local_blob_dir.join(format!("{}.tar.zst", hex_hash(outputs_hash))),
-            body,
-        )
-        .unwrap();
+        let blob_path = sharded_path(
+            &local_cache.path().join(BLOBS_DIR_NAME),
+            &outputs_hash,
+            ARCHIVE_FILE_EXTENSION,
+        );
+        fs::create_dir_all(blob_path.parent().unwrap()).unwrap();
+        fs::write(blob_path, body).unwrap();
     }
 
     fn assert_snapshot_upload_failure_preserves_remote(
@@ -2586,7 +2608,7 @@ mod tests {
             presence: ArtifactPresence::metadata_only(),
         });
         remote_seed.push_index_merge(&remote_only_key, &merge);
-        let postcard_path = entries_dir.join(format!("{}.postcard", hex_hash(input_key)));
+        let postcard_path = remote_entry_meta_path(remote_root.path(), &input_key);
         let encoded_meta = fs::read(entry_meta_path(&seed_paths, &input_key)).unwrap();
         assert_eq!(fs::read(postcard_path).unwrap(), encoded_meta);
 
@@ -2598,7 +2620,11 @@ mod tests {
         let cache = open_cache_with_remote(repo.path(), fresh_cache_dir.path(), &remote_seed);
         let downloaded_path = entry_meta_path(cache.paths(), &input_key);
         assert!(!downloaded_path.exists());
-        let local_legacy_path = downloaded_path.with_extension("bin");
+        // Legacy `.bin` entries predate sharding and sit flat in `entries/`.
+        let local_legacy_path = cache
+            .paths()
+            .entries_dir
+            .join(format!("{}.bin", hex_hash(input_key)));
         fs::write(&local_legacy_path, legacy).unwrap();
         let restore_dir = repo.path().join("restore-remote-only");
         fs::create_dir_all(&restore_dir).unwrap();
@@ -2693,12 +2719,7 @@ mod tests {
              not just merge it into the local index"
         );
         assert!(
-            harness
-                .remote_root
-                .path()
-                .join("entries")
-                .join(entry_meta_filename(&input_key))
-                .exists(),
+            remote_entry_meta_path(harness.remote_root.path(), &input_key).exists(),
             "flush_pending_entries must push the entry meta object to the remote too"
         );
     }
@@ -2989,11 +3010,7 @@ mod tests {
         // Drain the artifact push `finish_store` enqueued, so the remote
         // entry-meta object exists to be deleted.
         cache.flush_push_queue();
-        let remote_entry = harness
-            .remote_root
-            .path()
-            .join("entries")
-            .join(entry_meta_filename(&input_key));
+        let remote_entry = remote_entry_meta_path(harness.remote_root.path(), &input_key);
         assert!(
             remote_entry.exists(),
             "store() must push its own entry meta immediately, before any flush"

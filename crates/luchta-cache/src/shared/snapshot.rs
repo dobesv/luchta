@@ -14,7 +14,7 @@ pub use cache_files::{
 use crate::serialization::{decode, encode};
 use crate::shared::{atomic_write, EntryMeta, SharedCachePaths};
 
-pub const SNAPSHOT_SCHEMA_VERSION: u32 = 5;
+pub const SNAPSHOT_SCHEMA_VERSION: u32 = 6;
 const SNAPSHOT_ZSTD_LEVEL: i32 = 3;
 #[cfg(test)]
 const ZSTD_FRAME_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
@@ -37,7 +37,8 @@ pub struct SnapshotEntry {
     /// `task_spec_hash`, not this metadata field.
     pub tool_version: Option<String>,
     /// Complete restore metadata when its compressed entry representation fits
-    /// the shared-cache inline budget. `None` uses `entries/<input_key>.postcard`.
+    /// the shared-cache inline budget. `None` uses
+    /// `entries/ab/cd/<input_key>.postcard`.
     pub inline_meta: Option<EntryMeta>,
     /// Whether `duration_ms` measures execution after semaphore admission.
     /// Callers without an explicit execution duration use untrusted timing.
@@ -712,7 +713,7 @@ mod tests {
     #[test]
     fn empty_snapshot_postcard_wire_bytes() {
         // Schema varint followed by two empty BTreeMaps (zero entries each).
-        assert_eq!(encode(&Snapshot::new()).unwrap(), [5, 0, 0]);
+        assert_eq!(encode(&Snapshot::new()).unwrap(), [6, 0, 0]);
     }
 
     #[test]
@@ -748,6 +749,23 @@ mod tests {
         assert!(err
             .to_string()
             .contains("unsupported snapshot schema version"));
+    }
+
+    #[test]
+    fn snapshot_schema_is_6_and_rejects_shipped_older_versions() {
+        // Literal on purpose: the hash-prefix layout (#1196) is a wire break
+        // that depends on this bump. Schema 5 shipped in v0.3.10 with flat
+        // keys; a 5 here would let those clients read sharded-layout shards.
+        assert_eq!(SNAPSHOT_SCHEMA_VERSION, 6);
+        for old_version in [4, 5] {
+            let mut snapshot = sample_snapshot();
+            snapshot.schema_version = old_version;
+            let encoded = encode(&snapshot).unwrap();
+            assert!(
+                decode_snapshot(&compress_snapshot_bytes(&encoded).unwrap()).is_err(),
+                "schema {old_version} snapshot must not decode"
+            );
+        }
     }
 
     #[test]

@@ -12,12 +12,15 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use super::atomicio::atomic_write;
+#[cfg(unix)]
+use super::paths::sharded_key;
+use super::paths::sharded_path;
 use super::SharedCachePaths;
 use crate::serialization::{decode, encode};
 use crate::store::ReportInput;
 
 /// Schema version for the on-disk entry meta object.
-pub const ENTRY_META_SCHEMA_VERSION: u32 = 2;
+pub const ENTRY_META_SCHEMA_VERSION: u32 = 3;
 /// Maximum compressed entry metadata size embedded directly in a
 /// snapshot. Larger entries retain the fallback `entries/` object.
 pub const INLINE_ENTRY_META_MAX_BYTES: usize = 16 * 1024;
@@ -40,7 +43,7 @@ pub struct EntryReport {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EntryMeta {
     pub schema_version: u32,
-    /// Points at `blobs/<outputs_hash>.tar.zst`. All-zero-length output sets
+    /// Points at `blobs/ab/cd/<outputs_hash>.tar.zst`. All-zero-length output sets
     /// share one hash, which is why meta cannot live inside that blob.
     pub outputs_hash: [u8; 32],
     /// Whether an outputs blob was actually written for this entry.
@@ -118,16 +121,16 @@ impl From<EntryReport> for ReportInput {
     }
 }
 
+/// Local path of the meta object: `<shared>/entries/ab/cd/<input_key>.postcard`.
 #[must_use]
 pub fn entry_meta_path(paths: &SharedCachePaths, input_key: &[u8; 32]) -> PathBuf {
-    paths.entries_dir.join(entry_meta_filename(input_key))
+    sharded_path(&paths.entries_dir, input_key, ENTRY_META_FILE_EXTENSION)
 }
 
-pub(crate) fn entry_meta_filename(input_key: &[u8; 32]) -> String {
-    format!(
-        "{}.{ENTRY_META_FILE_EXTENSION}",
-        blake3::Hash::from(*input_key).to_hex()
-    )
+/// Key of the meta object relative to `entries/`: `ab/cd/<input_key>.postcard`.
+#[cfg(unix)]
+pub(crate) fn entry_meta_key(input_key: &[u8; 32]) -> String {
+    sharded_key(input_key, ENTRY_META_FILE_EXTENSION)
 }
 
 /// Encode meta to its on-disk representation: Postcard, then zstd.
@@ -202,6 +205,36 @@ mod tests {
     }
 
     #[test]
+    fn write_stores_entry_under_two_hash_prefix_directories() {
+        let temp = TempDir::new().unwrap();
+        let paths = open_shared_paths(temp.path()).unwrap();
+        let mut input_key = [5; 32];
+        input_key[0] = 0x9c;
+        input_key[1] = 0x0e;
+
+        write_entry_meta(&paths, &input_key, &sample_meta()).unwrap();
+
+        // Spelled out so this pins the on-disk layout (#1196):
+        // `entries/<h[0..2]>/<h[2..4]>/<h>.postcard`.
+        let hex = crate::shared::hex_hash(input_key);
+        assert!(hex.starts_with("9c0e"));
+        let expected = temp
+            .path()
+            .join("entries")
+            .join("9c")
+            .join("0e")
+            .join(format!("{hex}.postcard"));
+        assert!(expected.is_file(), "missing {}", expected.display());
+        #[cfg(unix)]
+        assert_eq!(entry_meta_key(&input_key), format!("9c/0e/{hex}.postcard"));
+        assert_eq!(
+            fs::read_dir(&paths.entries_dir).unwrap().count(),
+            1,
+            "nothing should be written flat in entries/"
+        );
+    }
+
+    #[test]
     fn read_returns_none_when_absent() {
         let temp = TempDir::new().unwrap();
         let paths = open_shared_paths(temp.path()).unwrap();
@@ -213,7 +246,7 @@ mod tests {
         let temp = TempDir::new().unwrap();
         let paths = open_shared_paths(temp.path()).unwrap();
         let input_key = [4; 32];
-        std::fs::write(entry_meta_path(&paths, &input_key), b"not zstd").unwrap();
+        crate::shared::tests::write_fixture(&entry_meta_path(&paths, &input_key), b"not zstd");
         assert!(read_entry_meta(&paths, &input_key).is_none());
     }
 
@@ -225,7 +258,7 @@ mod tests {
         let path = entry_meta_path(&paths, &input_key);
         let mut meta = sample_meta();
         meta.schema_version = ENTRY_META_SCHEMA_VERSION - 1;
-        fs::write(&path, encode_entry_meta(&meta).unwrap()).unwrap();
+        crate::shared::tests::write_fixture(&path, encode_entry_meta(&meta).unwrap());
         assert!(read_entry_meta(&paths, &input_key).is_none());
 
         let mut raw = encode(&sample_meta()).unwrap();
@@ -234,6 +267,26 @@ mod tests {
         raw.push(0);
         write_raw_entry(&path, &raw);
         assert!(read_entry_meta(&paths, &input_key).is_none());
+    }
+
+    #[test]
+    fn entry_meta_schema_is_3_and_rejects_shipped_older_versions() {
+        // Literal on purpose: schema 2 shipped in v0.3.10 with flat
+        // `entries/<key>.postcard` keys, and #1196 relies on this bump.
+        assert_eq!(ENTRY_META_SCHEMA_VERSION, 3);
+        let temp = TempDir::new().unwrap();
+        let paths = open_shared_paths(temp.path()).unwrap();
+        let input_key = [6; 32];
+        let path = entry_meta_path(&paths, &input_key);
+        for old_version in [1, 2] {
+            let mut meta = sample_meta();
+            meta.schema_version = old_version;
+            crate::shared::tests::write_fixture(&path, encode_entry_meta(&meta).unwrap());
+            assert!(
+                read_entry_meta(&paths, &input_key).is_none(),
+                "schema {old_version} entry must not decode"
+            );
+        }
     }
 
     fn write_raw_entry(path: &std::path::Path, raw: &[u8]) {
@@ -245,7 +298,10 @@ mod tests {
         let temp = TempDir::new().unwrap();
         let paths = open_shared_paths(temp.path()).unwrap();
         let input_key = [3; 32];
-        let legacy_path = entry_meta_path(&paths, &input_key).with_extension("bin");
+        // Legacy `.bin` entries predate sharding and sit flat in `entries/`.
+        let legacy_path = paths
+            .entries_dir
+            .join(format!("{}.bin", blake3::Hash::from(input_key).to_hex()));
         let legacy = include_bytes!("../../tests/fixtures/legacy-bincode/entry.bin");
         fs::write(&legacy_path, legacy).unwrap();
         assert!(read_entry_meta(&paths, &input_key).is_none());
