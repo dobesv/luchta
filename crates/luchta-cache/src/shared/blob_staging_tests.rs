@@ -159,7 +159,7 @@ fn outputs_only_restore_ignores_genuine_legacy_embedded_metadata() {
     let outputs_hash = [4; 32];
     let archive = include_bytes!("../../tests/fixtures/legacy-bincode/embedded-meta.tar.zst");
     let path = blob_path(&paths, &outputs_hash);
-    fs::write(&path, archive).unwrap();
+    crate::shared::tests::write_fixture(&path, archive);
 
     // The metadata-capturing path still validates the obsolete report name.
     assert!(matches!(

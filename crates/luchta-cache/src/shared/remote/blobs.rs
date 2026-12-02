@@ -5,7 +5,8 @@ use std::sync::Arc;
 
 use super::{RemoteFileDownload, RemoteFileUpload, RemoteSync};
 use crate::shared::{
-    blob_path, cache_file_blob_path, hex_hash, rclone, SharedCachePaths, CACHE_FILES_DIR_NAME,
+    blob_key, blob_path, cache_file_blob_key, cache_file_blob_path, rclone, SharedCachePaths,
+    CACHE_FILES_DIR_NAME,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -15,8 +16,10 @@ enum RemoteBlobRole {
 }
 
 struct RemoteBlobArtifact {
+    /// Family root on the remote (`<base>/blobs` or `<base>/cache-files`).
     remote_fs: String,
-    file_name: String,
+    /// Sharded key below `remote_fs`, `ab/cd/<hash>.tar.zst`.
+    remote_key: String,
     local_path: PathBuf,
     role: RemoteBlobRole,
 }
@@ -71,7 +74,7 @@ impl RemoteSync {
         let Some((result, elapsed)) = self.remote_operation(|timeout| {
             self.copy_remote_file_down(RemoteFileDownload {
                 src_fs: &artifact.remote_fs,
-                src_remote: &artifact.file_name,
+                src_remote: &artifact.remote_key,
                 local_path: &artifact.local_path,
                 timeout,
             })
@@ -131,7 +134,7 @@ impl RemoteSync {
     fn push_content_blob_if_missing(&self, artifact: RemoteBlobArtifact) {
         let Some((preflight, _)) = self.remote_operation(|timeout| {
             self.rclone
-                .stat(&artifact.remote_fs, &artifact.file_name, timeout)
+                .stat(&artifact.remote_fs, &artifact.remote_key, timeout)
         }) else {
             return;
         };
@@ -145,7 +148,7 @@ impl RemoteSync {
                 self.record_remote_error(&error);
                 eprintln!(
                     "warn: shared cache upload preflight failed for blob={}: {error}",
-                    artifact.file_name
+                    artifact.remote_key
                 );
                 return;
             }
@@ -158,7 +161,7 @@ impl RemoteSync {
             self.copy_local_file_up(RemoteFileUpload {
                 local_path: &artifact.local_path,
                 dst_fs: &artifact.remote_fs,
-                dst_remote: &artifact.file_name,
+                dst_remote: &artifact.remote_key,
                 timeout,
             })
         }) else {
@@ -169,7 +172,7 @@ impl RemoteSync {
             self.record_remote_error(&error);
             eprintln!(
                 "warn: shared cache artifact upload failed for blob={}: {error}",
-                artifact.file_name
+                artifact.remote_key
             );
         } else {
             self.record_blob_upload(artifact.role);
@@ -192,16 +195,17 @@ impl RemoteSync {
         hash: &[u8; 32],
         role: RemoteBlobRole,
     ) -> RemoteBlobArtifact {
-        let file_name = format!("{}.tar.zst", hex_hash(*hash));
-        let (remote_fs, local_path) = match role {
-            RemoteBlobRole::Outputs => (self.blobs_fs(), blob_path(paths, hash)),
-            RemoteBlobRole::CacheFiles => {
-                (self.cache_files_fs(), cache_file_blob_path(paths, hash))
-            }
+        let (remote_fs, remote_key, local_path) = match role {
+            RemoteBlobRole::Outputs => (self.blobs_fs(), blob_key(hash), blob_path(paths, hash)),
+            RemoteBlobRole::CacheFiles => (
+                self.cache_files_fs(),
+                cache_file_blob_key(hash),
+                cache_file_blob_path(paths, hash),
+            ),
         };
         RemoteBlobArtifact {
             remote_fs,
-            file_name,
+            remote_key,
             local_path,
             role,
         }

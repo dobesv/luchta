@@ -186,7 +186,7 @@ fn non_cacheable_task_stays_out_of_shared_cache_but_writes_local_record() {
     let blobs_dir = shared_cache_dir.path().join("blobs");
     let snapshots_dir = shared_cache_dir.path().join("snapshots");
     assert!(
-        !blobs_dir.exists() || std::fs::read_dir(&blobs_dir).unwrap().next().is_none(),
+        common::files_under(&blobs_dir).is_empty(),
         "non-cacheable task must not store blobs in shared cache"
     );
     assert!(
@@ -242,19 +242,21 @@ fn slow_task_stores_in_shared_cache() {
     assert!(blobs_dir.exists(), "blobs dir should exist");
     assert!(snapshots_dir.exists(), "snapshots dir should exist");
 
-    let blob_count = std::fs::read_dir(&blobs_dir)
-        .unwrap()
-        .filter(|e| {
-            e.as_ref()
-                .ok()
-                .map(|e| e.file_name().to_string_lossy().ends_with(".tar.zst"))
-                .unwrap_or(false)
-        })
-        .count();
+    let blobs = common::files_under(&blobs_dir);
     assert!(
-        blob_count > 0,
+        !blobs.is_empty(),
         "at least one blob should exist after >100ms task"
     );
+    // Objects are sharded by the first four hash digits (#1196):
+    // blobs/ab/cd/<hash>.tar.zst. This small record is inlined in the
+    // snapshot, but any fallback entry written must follow the same layout.
+    for blob in &blobs {
+        common::assert_sharded_object(&blobs_dir, blob, ".tar.zst");
+    }
+    let entries_dir = shared_cache_dir.path().join("entries");
+    for entry in common::files_under(&entries_dir) {
+        common::assert_sharded_object(&entries_dir, &entry, ".postcard");
+    }
 
     let snapshot_count = snapshot_shard_paths(&snapshots_dir).len();
     assert!(
@@ -1112,33 +1114,20 @@ fn over_size_cap_task_not_cached() {
     );
 
     // Verify NO blob (sized out)
-    let blobs_dir = shared_cache_dir.path().join("blobs");
-    if blobs_dir.exists() {
-        let blob_count = std::fs::read_dir(&blobs_dir)
-            .unwrap()
-            .filter(|e| {
-                e.as_ref()
-                    .ok()
-                    .map(|e| e.file_name().to_string_lossy().ends_with(".tar.zst"))
-                    .unwrap_or(false)
-            })
-            .count();
-        assert_eq!(blob_count, 0, "over-size task should not store blob");
-    }
+    assert_eq!(
+        shared_blob_count(shared_cache_dir.path()),
+        0,
+        "over-size task should not store blob"
+    );
 
     // Snapshot may or may not exist with entry, but if it does, entry should record skip
     // The key invariant: no blob was written for over-size output
 }
 
 fn shared_blob_count(cache_root: &Path) -> usize {
-    let blobs_dir = cache_root.join("blobs");
-    if !blobs_dir.exists() {
-        return 0;
-    }
-    std::fs::read_dir(blobs_dir)
-        .unwrap()
-        .map(|entry| entry.unwrap())
-        .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tar.zst"))
+    common::files_under(&cache_root.join("blobs"))
+        .into_iter()
+        .filter(|path| path.to_string_lossy().ends_with(".tar.zst"))
         .count()
 }
 

@@ -100,11 +100,14 @@ fn state_uploads_and_restores_on_a_fresh_machine() {
 
     let fixture = RemoteCacheFilesFixture::new();
     let state_hash = fixture.publish();
+    let hex = hex_hash(state_hash);
     assert!(fixture
         .remote_root
         .path()
         .join("cache-files")
-        .join(format!("{}.tar.zst", hex_hash(state_hash)))
+        .join(&hex[..2])
+        .join(&hex[2..4])
+        .join(format!("{hex}.tar.zst"))
         .is_file());
 
     fs::remove_dir_all(fixture.package_dir.join("tool-cache")).unwrap();

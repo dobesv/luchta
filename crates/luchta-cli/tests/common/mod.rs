@@ -823,3 +823,63 @@ pub fn setup_meta_task_dependency_workspace(temp: &assert_fs::TempDir) {
         .unwrap();
     init_git(temp);
 }
+
+/// Every regular file below `root`, recursively. A missing root yields
+/// nothing; any other read error panics so a broken fixture can't pass as
+/// "no files". Shared-cache families (`blobs/`, `cache-files/`, `entries/`)
+/// store objects under two levels of hash-prefix directories, so a flat
+/// `read_dir` no longer sees them.
+pub fn files_under(root: &Path) -> Vec<PathBuf> {
+    if !root.exists() {
+        return Vec::new();
+    }
+    let mut files = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let entries = std::fs::read_dir(&dir)
+            .unwrap_or_else(|error| panic!("read_dir {}: {error}", dir.display()));
+        for entry in entries {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                stack.push(path);
+            } else {
+                files.push(path);
+            }
+        }
+    }
+    files.sort();
+    files
+}
+
+/// Assert `path` sits at `<family_root>/<h[0..2]>/<h[2..4]>/<h><suffix>`,
+/// the sharded shared-cache layout.
+pub fn assert_sharded_object(family_root: &Path, path: &Path, suffix: &str) {
+    let rel = path
+        .strip_prefix(family_root)
+        .unwrap_or_else(|_| panic!("{} not under {}", path.display(), family_root.display()));
+    let parts: Vec<String> = rel
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        parts.len(),
+        3,
+        "expected <aa>/<bb>/<file>, got {}",
+        rel.display()
+    );
+    let name = &parts[2];
+    let hash = name
+        .strip_suffix(suffix)
+        .unwrap_or_else(|| panic!("{name} lacks suffix {suffix}"));
+    assert!(
+        hash.len() == 64 && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+        "object name must be a 64-digit lowercase hex hash: {name}"
+    );
+    assert_eq!(parts[0], &hash[..2], "first shard level: {}", rel.display());
+    assert_eq!(
+        parts[1],
+        &hash[2..4],
+        "second shard level: {}",
+        rel.display()
+    );
+}

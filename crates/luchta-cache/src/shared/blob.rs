@@ -9,7 +9,7 @@ use tempfile::TempDir;
 use std::os::unix::fs::PermissionsExt;
 
 use super::atomicio::streaming_atomic_write;
-use super::SharedCachePaths;
+use super::{blob_path, SharedCachePaths};
 
 /// Default zstd compression level for shared-cache blobs.
 ///
@@ -306,17 +306,11 @@ impl From<io::Error> for RestoreError {
     }
 }
 
-fn blob_path(paths: &SharedCachePaths, outputs_hash: &[u8; 32]) -> PathBuf {
-    paths.blobs_dir.join(format!(
-        "{}.tar.zst",
-        blake3::Hash::from(*outputs_hash).to_hex()
-    ))
-}
-
 /// Write an outputs-only blob.
 ///
 /// The archive contains nothing but the task's output files. Per-task meta
-/// lives in `entries/<input_key>` — see `shared/entry_meta.rs` and issue #278.
+/// lives in `entries/<ab>/<cd>/<input_key>.postcard` — see
+/// `shared/entry_meta.rs` and issue #278.
 pub fn write_outputs_blob(
     paths: &SharedCachePaths,
     outputs_hash: &[u8; 32],
@@ -324,10 +318,7 @@ pub fn write_outputs_blob(
     rel_output_paths: &[PathBuf],
     size_cap_bytes: u64,
 ) -> io::Result<BlobWriteResult> {
-    let blob_path = paths.blobs_dir.join(format!(
-        "{}.tar.zst",
-        blake3::Hash::from(*outputs_hash).to_hex()
-    ));
+    let blob_path = blob_path(paths, outputs_hash);
 
     write_file_blob(&blob_path, package_dir, rel_output_paths, size_cap_bytes)
 }
@@ -756,7 +747,10 @@ echo hi
         let paths = open_shared_paths(&cache_dir).unwrap();
         let outputs_hash = [41_u8; 32];
 
-        fs::write(blob_path(&paths, &outputs_hash), b"not a zstd tar blob").unwrap();
+        crate::shared::tests::write_fixture(
+            &blob_path(&paths, &outputs_hash),
+            b"not a zstd tar blob",
+        );
 
         let result = restore_blob(
             &paths,
@@ -806,14 +800,8 @@ echo hi
         assert_eq!(read_tree_paths(&package_dir), Vec::<PathBuf>::new());
     }
 
-    fn blob_path(paths: &SharedCachePaths, outputs_hash: &[u8; 32]) -> PathBuf {
-        paths.blobs_dir.join(format!(
-            "{}.tar.zst",
-            blake3::Hash::from(*outputs_hash).to_hex()
-        ))
-    }
-
     fn write_malicious_blob(blob_path: &Path, entry_path: &Path, contents: &[u8]) {
+        fs::create_dir_all(blob_path.parent().unwrap()).unwrap();
         let file = File::create(blob_path).unwrap();
         let mut encoder = zstd::Encoder::new(file, ZSTD_LEVEL).unwrap();
         let mut tar_bytes = [0_u8; 2048];
@@ -905,10 +893,7 @@ pub fn write_blob_with_meta(
     size_cap_bytes: u64,
     meta: &MetaFiles,
 ) -> io::Result<BlobWriteResult> {
-    let blob_path = paths.blobs_dir.join(format!(
-        "{}.tar.zst",
-        blake3::Hash::from(*outputs_hash).to_hex()
-    ));
+    let blob_path = blob_path(paths, outputs_hash);
 
     if blob_path.exists() {
         return Ok(BlobWriteResult::AlreadyExists);
@@ -1110,7 +1095,7 @@ fn restore_staged_blob(
 ///
 /// Blobs written by older clients still carry a `.luchta-meta/` directory.
 /// Skip it without collecting any metadata. The snapshot's inline metadata
-/// or its `entries/<input_key>.postcard` fallback is authoritative.
+/// or its `entries/<ab>/<cd>/<input_key>.postcard` fallback is authoritative.
 pub fn restore_outputs_staged(
     paths: &SharedCachePaths,
     outputs_hash: &[u8; 32],

@@ -23,6 +23,8 @@ pub use blob::{
     write_outputs_blob, BlobReadResult, BlobReadResultWithMeta, BlobWriteResult, MetaFiles,
     StagedRestore,
 };
+#[cfg(unix)]
+pub(crate) use cache_files::cache_file_blob_key;
 pub use cache_files::{
     cache_file_blob_path, stage_cache_file_blob, write_cache_file_blob, CacheFileBlobSource,
     CacheFileReadResult, CacheFileRestoreRequest, CacheFileRestoreTarget, CacheFileStoreRequest,
@@ -326,7 +328,7 @@ pub struct SharedCache {
     /// It is *not* invisible across a run that never reaches its flush: a
     /// process killed after `finish_store`/`refresh_entry` but before
     /// `flush_pending_entries` leaves this map's entries un-merged forever
-    /// — their blobs and `entries/*.postcard` are already on disk (and, for
+    /// — their blobs and `entries/ab/cd/*.postcard` are already on disk (and, for
     /// stores, already enqueued for the remote), but no shard ever points at
     /// them, so a later run treats them as a miss and redoes the work. This
     /// is an accepted tradeoff, not an oversight: it already applied to
@@ -336,10 +338,19 @@ pub struct SharedCache {
     pending: Mutex<PendingState>,
 }
 
+/// Key of an outputs blob relative to `blobs/`: `ab/cd/<outputs_hash>.tar.zst`.
+#[cfg(unix)]
+pub(crate) fn blob_key(outputs_hash: &[u8; 32]) -> String {
+    paths::sharded_key(outputs_hash, paths::ARCHIVE_FILE_EXTENSION)
+}
+
+/// Local path of an outputs blob: `<shared>/blobs/ab/cd/<outputs_hash>.tar.zst`.
 pub(crate) fn blob_path(paths: &SharedCachePaths, outputs_hash: &[u8; 32]) -> PathBuf {
-    paths
-        .blobs_dir
-        .join(format!("{}.tar.zst", hex_hash(*outputs_hash)))
+    paths::sharded_path(
+        &paths.blobs_dir,
+        outputs_hash,
+        paths::ARCHIVE_FILE_EXTENSION,
+    )
 }
 
 pub(crate) fn hex_hash(hash: [u8; 32]) -> String {
@@ -399,7 +410,7 @@ impl Drop for SharedCache {
         // unwinding and cancellation is not something to depend on. But a
         // call site that forgets `flush_pending_entries` otherwise fails
         // completely silently: every store still reports
-        // `StoreOutcome::Stored`, the blobs and `entries/*.postcard` are all
+        // `StoreOutcome::Stored`, the blobs and `entries/ab/cd/*.postcard` are all
         // there, and no shard points at any of them, so the next run misses
         // on all of it. One line makes that diagnosable.
         let pending = self
@@ -582,8 +593,9 @@ impl SharedCache {
     /// Stage a single entry, returning a candidate for validation.
     ///
     /// Uses inline metadata when available, otherwise fetches the fallback
-    /// `entries/<input_key>` object. It pulls and stages the outputs blob only
-    /// when the metadata says one exists; staging never mutates package files.
+    /// `entries/<ab>/<cd>/<input_key>.postcard` object. It pulls and stages
+    /// the outputs blob only when the metadata says one exists; staging never
+    /// mutates package files.
     fn stage_entry(
         entry: &SnapshotEntry,
         paths: &SharedCachePaths,
@@ -1209,7 +1221,7 @@ impl SharedCache {
     }
 
     /// Records an entry on a shared-cache hit for a later batched merge, and
-    /// immediately advances `entries/<input_key>.postcard`'s mtime.
+    /// immediately advances `entries/ab/cd/<input_key>.postcard`'s mtime.
     ///
     /// Without this, a stable entry written once falls out of the day window
     /// a few days later (every build then misses it, rebuilds, and rewrites
@@ -1335,6 +1347,13 @@ mod tests {
     use std::thread;
     use std::time::{Duration, SystemTime};
     use tempfile::TempDir;
+
+    /// Writes a hand-made fixture at a sharded cache path, creating the
+    /// `ab/cd` shard directories the real writers would create.
+    pub(crate) fn write_fixture(path: &Path, contents: impl AsRef<[u8]>) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, contents).unwrap();
+    }
 
     pub(crate) fn setup_git_repo(repo_root: &Path) {
         use std::process::Command;
@@ -2441,10 +2460,11 @@ mod tests {
         cache.snapshot_store.merge_entry(&write_key, entry);
 
         let old_blob = include_bytes!("../../tests/fixtures/legacy-bincode/embedded-meta.tar.zst");
-        fs::write(blob_path(&cache.paths, &[7; 32]), old_blob).unwrap();
+        write_fixture(&blob_path(&cache.paths, &[7; 32]), old_blob);
 
-        // entries/<input_key> is what the two-phase restore path actually
-        // reads; the meta embedded in the blob above is ignored.
+        // entries/<ab>/<cd>/<input_key>.postcard is what the two-phase
+        // restore path actually reads; the meta embedded in the blob above is
+        // ignored.
         write_entry_meta(
             &cache.paths,
             &input_key,
@@ -3357,9 +3377,9 @@ mod tests {
 
     #[test]
     fn a_shared_hit_advances_the_entry_meta_mtime() {
-        // gc_entries_dir ages out entries/*.postcard by mtime and a hit does not
-        // rewrite the file, so without this an entry in active use has its
-        // meta deleted while its index key stays live.
+        // gc_entries_dir ages out entries/<ab>/<cd>/*.postcard by mtime and a
+        // hit does not rewrite the file, so without this an entry in active
+        // use has its meta deleted while its index key stays live.
         let temp_repo = TempDir::new().unwrap();
         setup_git_repo(temp_repo.path());
         create_commit(temp_repo.path());

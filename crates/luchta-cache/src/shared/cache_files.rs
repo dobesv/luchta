@@ -8,6 +8,9 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use super::blob::{restore_file_blob_staged_with_size_cap, write_file_blob, StagedRestore};
+#[cfg(unix)]
+use super::paths::sharded_key;
+use super::paths::{sharded_path, ARCHIVE_FILE_EXTENSION};
 use super::snapshot::{input_key_hex, select_cache_file_observation, CacheFileObservation};
 use super::{
     classify_outputs, hex_hash, min_store_duration_ms, BlobReadResultWithMeta, BlobWriteResult,
@@ -87,11 +90,18 @@ pub struct CacheFileStoreRequest<'a> {
     pub repo_root: &'a Path,
 }
 
+/// Key of a cache-file blob relative to `cache-files/`:
+/// `ab/cd/<state_hash>.tar.zst`.
+#[cfg(unix)]
+pub(crate) fn cache_file_blob_key(state_hash: &[u8; 32]) -> String {
+    sharded_key(state_hash, ARCHIVE_FILE_EXTENSION)
+}
+
+/// Local path of a cache-file blob:
+/// `<shared>/cache-files/ab/cd/<state_hash>.tar.zst`.
 #[must_use]
 pub fn cache_file_blob_path(paths: &SharedCachePaths, state_hash: &[u8; 32]) -> PathBuf {
-    paths
-        .cache_files_dir
-        .join(format!("{}.tar.zst", hex_hash(*state_hash)))
+    sharded_path(&paths.cache_files_dir, state_hash, ARCHIVE_FILE_EXTENSION)
 }
 
 pub fn write_cache_file_blob(
@@ -506,7 +516,10 @@ mod tests {
             CacheFileReadResult::Corrupt
         ));
 
-        fs::write(cache_file_blob_path(&paths, &[2; 32]), b"not an archive").unwrap();
+        crate::shared::tests::write_fixture(
+            &cache_file_blob_path(&paths, &[2; 32]),
+            b"not an archive",
+        );
         assert!(matches!(
             stage_cache_file_blob(
                 &paths,

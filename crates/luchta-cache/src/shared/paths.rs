@@ -33,6 +33,45 @@ pub const ENTRIES_DIR_NAME: &str = "entries";
 /// Default application directory name within the cache.
 const APP_DIR_NAME: &str = "luchta";
 
+/// File extension of the `blobs/` and `cache-files/` archives.
+pub(crate) const ARCHIVE_FILE_EXTENSION: &str = "tar.zst";
+
+/// Number of hex digits each shard directory level takes from the hash.
+const SHARD_DIGITS: usize = 2;
+
+/// Key of a content-addressed object relative to its family directory
+/// (`blobs/`, `cache-files/` or `entries/`).
+///
+/// The first four hex digits of the hash become two directory levels, so a
+/// key looks like `ab/cd/abcd…<64 hex digits>.tar.zst`. That keeps any one
+/// directory (or S3 prefix listing) down to a 1/65536 slice of the cache
+/// (#1196). The same `/`-separated key names the object locally and on the
+/// remote; [`sharded_path`] turns it into a local path.
+pub(crate) fn sharded_key(hash: &[u8; 32], extension: &str) -> String {
+    let hex = blake3::Hash::from(*hash).to_hex();
+    let (first, rest) = hex.split_at(SHARD_DIGITS);
+    let second = &rest[..SHARD_DIGITS];
+    format!("{first}/{second}/{hex}.{extension}")
+}
+
+/// Local path of a content-addressed object under `family_dir`, built from
+/// [`sharded_key`] one component at a time so Windows gets native separators.
+pub(crate) fn sharded_path(family_dir: &Path, hash: &[u8; 32], extension: &str) -> PathBuf {
+    sharded_key(hash, extension)
+        .split('/')
+        .fold(family_dir.to_path_buf(), |path, component| {
+            path.join(component)
+        })
+}
+
+/// True if `name` could be a shard directory made by [`sharded_key`].
+pub(crate) fn is_shard_dir_name(name: &str) -> bool {
+    name.len() == SHARD_DIGITS
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
 /// Paths for the shared cache directories.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SharedCachePaths {
@@ -105,8 +144,13 @@ pub fn resolve_shared_cache_dir() -> PathBuf {
 ///
 /// Creates the cache directory structure if it doesn't exist:
 /// - `root/` - main cache directory
-/// - `root/blobs/` - blob storage
+/// - `root/blobs/` - output archives, sharded as `ab/cd/<hash>.tar.zst`
+/// - `root/cache-files/` - cache-file archives, sharded like `blobs/`
 /// - `root/snapshots/` - snapshot storage
+/// - `root/entries/` - per-entry meta, sharded as `ab/cd/<key>.postcard`
+///
+/// Shard directories below the family roots are created on demand by the
+/// writers.
 ///
 /// # Errors
 ///
@@ -208,5 +252,52 @@ mod tests {
         assert_eq!(paths1.blobs_dir, paths2.blobs_dir);
         assert_eq!(paths1.cache_files_dir, paths2.cache_files_dir);
         assert_eq!(paths1.snapshots_dir, paths2.snapshots_dir);
+    }
+
+    #[test]
+    fn sharded_key_nests_hash_under_two_prefix_levels() {
+        let hash = [0xab; 32];
+        let hex = blake3::Hash::from(hash).to_hex();
+
+        assert_eq!(
+            sharded_key(&hash, ARCHIVE_FILE_EXTENSION),
+            format!("ab/ab/{hex}.tar.zst")
+        );
+
+        let mut mixed = [0; 32];
+        mixed[0] = 0x01;
+        mixed[1] = 0xf2;
+        let mixed_hex = blake3::Hash::from(mixed).to_hex();
+        assert_eq!(
+            sharded_key(&mixed, "postcard"),
+            format!("01/f2/{mixed_hex}.postcard")
+        );
+    }
+
+    #[test]
+    fn sharded_path_matches_sharded_key_under_family_dir() {
+        let family = PathBuf::from("cache").join(BLOBS_DIR_NAME);
+        let mut hash = [0; 32];
+        hash[0] = 0x12;
+        hash[1] = 0x34;
+        let hex = blake3::Hash::from(hash).to_hex();
+
+        assert_eq!(
+            sharded_path(&family, &hash, ARCHIVE_FILE_EXTENSION),
+            family.join("12").join("34").join(format!("{hex}.tar.zst"))
+        );
+    }
+
+    #[test]
+    fn shard_dir_names_are_two_lowercase_hex_digits() {
+        assert!(is_shard_dir_name("0a"));
+        assert!(is_shard_dir_name("ff"));
+        assert!(!is_shard_dir_name("FF"));
+        assert!(!is_shard_dir_name(""));
+        assert!(!is_shard_dir_name("a"));
+        assert!(!is_shard_dir_name("0"));
+        assert!(!is_shard_dir_name("abc"));
+        assert!(!is_shard_dir_name("g0"));
+        assert!(!is_shard_dir_name("remote-pull-x"));
     }
 }
