@@ -1004,7 +1004,12 @@ fn fix_mode_applies_safe_fix_and_clears_findings() {
         fixture.path().join(".oxlintrc.json"),
         r#"{"rules":{"no-var":"error"}}"#,
     );
-    write_file(fixture.path().join("src/index.js"), "var foo = 1;\n");
+    // Function-scoped: oxlint's no-var leaves a top-level `var` in a script
+    // unfixed, since it is a property of the global object there.
+    write_file(
+        fixture.path().join("src/index.js"),
+        "function f() { var foo = 1; return foo; }\nf();\n",
+    );
 
     let input = format!(
         "{}\n",
@@ -1025,7 +1030,7 @@ fn fix_mode_applies_safe_fix_and_clears_findings() {
         vec![Some(0)],
         "unexpected done codes: {done_codes:?}"
     );
-    assert_eq!(fixed, "const foo = 1;\n");
+    assert_eq!(fixed, "function f() { const foo = 1; return foo; }\nf();\n");
     assert!(output.iter().any(|value| {
         value["type"].as_str() == Some("done")
             && value["id"].as_str() == Some("job-fix")
@@ -1035,5 +1040,6 @@ fn fix_mode_applies_safe_fix_and_clears_findings() {
         .iter()
         .filter(|value| value["type"].as_str() == Some("report"))
         .collect();
-    assert_eq!(reports.len(), 1, "unexpected reports: {reports:?}");
+    // The worker emits a report only for remaining findings.
+    assert!(reports.is_empty(), "unexpected reports: {reports:?}");
 }
