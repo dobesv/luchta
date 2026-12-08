@@ -13,7 +13,7 @@ Fix https://github.com/dobesv/luchta/issues/1205: in `luchta watch`, an in-place
 _No tasks recorded._
 
 ## Decisions and learnings
-- `IgnoreFilter` stores `member_manifests` (canonicalized workspace member directories joined with `package.json`), populated via `prepare_watch_state_for_packages` at `spawn_watcher(workspace_root, packages, debounce_ms)` (with `main.rs` passing `session.current_package_nodes()`) and refreshed in `reconcile_watch_roots`.
+- `IgnoreFilter` stores `member_manifests` (canonicalized workspace member directories joined with `package.json`, plus the canonicalized manifest target when a member's `package.json` is a symlink), populated via `prepare_watch_state_for_packages` at `spawn_watcher(workspace_root, packages, debounce_ms)` (with `main.rs` passing `session.current_package_nodes()`) and refreshed in `reconcile_watch_roots`.
 - `IgnoreFilter::is_package_graph_input` matches member manifests in addition to root `package.json` and root `yarn.lock`. Unrelated nested `package.json` files (fixtures, `node_modules`, non-workspace directories) remain non-structural.
 - Every in-place edit to a known member manifest triggers a structural rebuild rather than diffing manifest fields first; `driver.rs` handles affected-package selection via `graph_baseline` and `packages_with_changed_dependencies`.
 - Added `#[cfg(test)]` helper `watcher::data_edit_batch_for_test` so `driver_e2e_tests` running with `WatcherHandle::noop()` still execute the real batch classification logic.
