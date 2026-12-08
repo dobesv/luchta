@@ -9,7 +9,9 @@ use std::time::Duration;
 
 use luchta_glob::PathMatcher;
 use notify::{Event, EventKind, EventKindMask, RecommendedWatcher};
-use notify_debouncer_full::{new_debouncer_opt, DebounceEventResult, RecommendedCache};
+use notify_debouncer_full::{
+    new_debouncer_opt, Config as DebouncerConfig, DebounceEventResult, RecommendedCache,
+};
 use thiserror::Error;
 
 /// Configuration for the file watcher.
@@ -278,11 +280,11 @@ pub async fn run(
 
     // Create the debouncer
     let mut debouncer = new_debouncer_opt::<_, RecommendedWatcher, RecommendedCache>(
-        config.debounce,
-        None,
+        DebouncerConfig::default()
+            .with_timeout(config.debounce)
+            .with_notify_config(watcher_config()),
         callback,
         RecommendedCache::new(),
-        watcher_config(),
     )
     .map_err(|e| WatchError::WatcherCreate(e.to_string()))?;
 
