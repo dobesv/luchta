@@ -209,6 +209,7 @@ fn language_name(language: SupportLang) -> &'static str {
         SupportLang::Tsx => "tsx",
         SupportLang::TypeScript => "typescript",
         SupportLang::Yaml => "yaml",
+        SupportLang::Zig => "zig",
     }
 }
 

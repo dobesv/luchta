@@ -21,6 +21,15 @@
       "prBodyNotes": ["Rebase the dobesv/tsrs fork on this upstream revision and update the [patch] rev in Cargo.toml before merging."]
     },
     {
+      "description": "Update the ast-grep crates together; they are pinned to one exact version, so a single-crate bump cannot resolve",
+      "matchManagers": ["cargo"],
+      "matchPackageNames": ["/^ast-grep-/"],
+      "groupName": "ast-grep",
+      "groupSlug": "ast-grep",
+      "separateMajorMinor": false,
+      "separateMinorPatch": false
+    },
+    {
       "description": "Update the OXC toolchain and allocator patch together to keep Git revisions and shared types compatible",
       "matchManagers": ["cargo", "custom.regex"],
       "matchPackageNames": [
