@@ -3406,7 +3406,8 @@ mod tests {
 
         let path = entry_meta_path(cache.paths(), &input_key);
         let backdated = SystemTime::now() - Duration::from_secs(60 * 60 * 24 * 10);
-        filetime::set_file_mtime(&path, filetime::FileTime::from_system_time(backdated)).unwrap();
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(backdated).unwrap();
 
         // The entry's own `input_key` must match the one whose meta we
         // backdated: `refresh_entry` touches the meta by its parameter, but

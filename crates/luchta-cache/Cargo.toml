@@ -31,7 +31,6 @@ hyper = { version = "1.10.1", features = ["client", "http1"] }
 hyper-util = { version = "0.1.18", features = ["client-legacy", "http1", "tokio"] }
 
 [dev-dependencies]
-filetime = "0.2"
 luchta-test-support = { path = "../luchta-test-support" }
 
 [target.'cfg(unix)'.dependencies]
