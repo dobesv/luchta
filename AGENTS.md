@@ -9,7 +9,7 @@ This document provides conventions and guidelines for AI coding agents working o
 Luchta is a Cargo workspace with the following crate layout:
 - `crates/luchta-types`: Core data structures and types.
 - `crates/luchta-lockfiles`: Lockfile parsing and abstraction.
-- `crates/luchta-workspace`: Workspace and package discovery.
+- `crates/luchta-workspace`: Workspace discovery and package graph construction. See `crates/luchta-workspace/AGENTS.md` for `build_for_workspace`, alias/`resolutions` precedence, `yarn.lock` walk rules, and CLI watch/cache coupling.
 - `crates/luchta-engine`: Graph logic and execution engine.
 - `crates/luchta-cli`: CLI interface and configuration.
 - `crates/luchta-cache`: Filesystem-backed build cache, hashing, and skip logic (`thiserror`, filesystem records, no embedded DB). See `crates/luchta-cache/AGENTS.md` for shared-cache sharding, GC/writer concurrency, and schema-version rules.

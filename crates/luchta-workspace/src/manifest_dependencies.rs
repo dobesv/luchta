@@ -1,0 +1,123 @@
+//! Workspace dependencies read from member manifests.
+
+use std::{
+    collections::{HashMap, HashSet},
+    fs,
+};
+
+use luchta_lockfiles::Lockfile;
+use luchta_types::PackageName;
+use serde::Deserialize;
+
+use crate::{
+    dependency_spec::WorkspaceTargets,
+    resolutions::{Override, Redirects},
+    PackageNode, WorkspaceError,
+};
+
+/// The dependency maps of a workspace manifest that produce graph edges.
+/// `optionalDependencies` and `peerDependencies` never add one.
+#[derive(Debug, Deserialize)]
+pub(crate) struct PackageJsonDependencies {
+    #[serde(default)]
+    dependencies: HashMap<String, String>,
+    #[serde(default, rename = "devDependencies")]
+    dev_dependencies: HashMap<String, String>,
+    /// Only consulted to drop keys the other maps repeat: Yarn marks such a
+    /// dependency optional (`dependenciesMeta.<name>.optional`) either way.
+    #[serde(default, rename = "optionalDependencies")]
+    optional_dependencies: HashMap<String, serde::de::IgnoredAny>,
+}
+
+impl PackageJsonDependencies {
+    /// Reads the dependency maps of `package`'s manifest.
+    pub(crate) fn read(package: &PackageNode) -> Result<Self, WorkspaceError> {
+        let package_json_path = package.path.join("package.json");
+        let contents = fs::read_to_string(&package_json_path).map_err(|error| {
+            WorkspaceError::Graph(format!(
+                "failed to read {}: {error}",
+                package_json_path.display()
+            ))
+        })?;
+        serde_json::from_str(&contents).map_err(|error| {
+            WorkspaceError::Graph(format!(
+                "failed to parse {}: {error}",
+                package_json_path.display()
+            ))
+        })
+    }
+
+    /// Effective non-optional declarations: a key `optionalDependencies` also
+    /// lists is optional to Yarn, whichever other map declares it. A key in
+    /// both `dependencies` and `devDependencies` takes the latter's range
+    /// ([`effective_dependencies`]).
+    fn entries(&self) -> impl Iterator<Item = (&String, &String)> {
+        effective_dependencies(&self.dependencies, &self.dev_dependencies)
+            .filter(|(key, _)| !self.optional_dependencies.contains_key(*key))
+    }
+
+    /// Returns whether any declaration uses the `npm:` protocol, whose
+    /// workspace links only the lockfile can confirm.
+    pub(crate) fn has_npm_protocol(&self) -> bool {
+        self.entries().any(|(_, spec)| spec.starts_with("npm:"))
+    }
+
+    /// Returns the effective ranges declared in `dependencies` and
+    /// `devDependencies`, by name.
+    pub(crate) fn declared_ranges(&self) -> HashMap<String, String> {
+        self.entries()
+            .map(|(key, spec)| (key.clone(), spec.clone()))
+            .collect()
+    }
+}
+
+/// Merges a manifest's `dependencies` and `devDependencies` the way Berry's
+/// `WorkspaceResolver` does: a key in both takes the `devDependencies` range.
+pub fn effective_dependencies<'a>(
+    dependencies: &'a HashMap<String, String>,
+    dev_dependencies: &'a HashMap<String, String>,
+) -> impl Iterator<Item = (&'a String, &'a String)> {
+    dependencies
+        .iter()
+        .filter(|(key, _)| !dev_dependencies.contains_key(*key))
+        .chain(dev_dependencies)
+}
+
+/// Returns the workspaces `package` depends on: by key, through an aliasing
+/// specifier, or through a root `resolutions` redirect of the key.
+///
+/// Workspaces match by name alone, but Yarn links one only when its version
+/// satisfies the range: next to a local `has-flag@1.0.0`, `npm:has-flag@^4`
+/// installs the registry package. When `lockfile` records an `npm:`
+/// declaration as installed from outside the project, it adds no edge.
+pub(crate) fn workspace_dependency_names(
+    package: &PackageNode,
+    manifest: &PackageJsonDependencies,
+    targets: &WorkspaceTargets,
+    redirects: &Redirects,
+    lockfile: Option<&dyn Lockfile>,
+) -> HashSet<PackageName> {
+    let installed_externally = |key: &str, spec: &str| {
+        spec.starts_with("npm:")
+            && lockfile.is_some_and(|lockfile| lockfile.resolves_outside_workspaces("", key, spec))
+    };
+    manifest
+        .entries()
+        .filter_map(|(key, spec)| {
+            // A matching `resolutions` entry replaces the declared dependency
+            // outright: an outside replacement means no edge, not the
+            // declared one.
+            match redirects.target_for_workspace(package.name.as_str(), &package.path, key, spec) {
+                Some(Override::Workspace(target)) => Some(target.clone()),
+                Some(Override::External(_)) => None,
+                None => targets
+                    .dependency_target(&package.path, key, spec)
+                    .filter(|_| !installed_externally(key, spec)),
+            }
+        })
+        // A package linking itself, by redirect or by an alias such as
+        // `"self": "workspace:packages/app"` in `packages/app`, is not a
+        // graph edge.
+        .filter(|target| *target != package.name)
+        .collect()
+}

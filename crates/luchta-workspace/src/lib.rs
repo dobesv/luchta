@@ -1,15 +1,24 @@
-//! Workspace discovery and package graph primitives for Luchta.
+//! Workspace discovery and package graph construction for Luchta.
 //!
-//! Phase 1 exposes minimal stubs only. Real discovery and graph construction
-//! logic land in later tasks.
+//! [`YarnWorkspace`] discovers workspace packages from the root `package.json`,
+//! and [`PackageGraph`] builds the workspace dependency graph from manifest
+//! declarations, `npm:`/`workspace:` aliases, and root `resolutions` redirects
+//! (walking `yarn.lock` via `luchta-lockfiles` when needed).
 
+mod dependency_spec;
 pub mod discovery;
+mod lockfile_redirects;
+mod manifest_dependencies;
 pub mod package_graph;
+mod resolutions;
+mod yarn_classic;
 
 use thiserror::Error;
 
+pub use dependency_spec::{explicit_npm_alias_target, npm_alias_target};
 pub use discovery::{find_package_name_at, WorkspaceDiscovery, YarnWorkspace};
-pub use package_graph::{PackageGraph, PackageNode};
+pub use manifest_dependencies::effective_dependencies;
+pub use package_graph::{PackageGraph, PackageNode, ResolutionOverride};
 
 /// Errors produced by workspace discovery and package graph operations.
 #[derive(Debug, Error)]

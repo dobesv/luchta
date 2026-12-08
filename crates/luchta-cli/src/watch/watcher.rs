@@ -824,8 +824,19 @@ fn record_changed_path(
     if ignore_filter.should_ignore(&path) {
         return;
     }
-    batch.structural |= is_structural_path(kind, &path);
+    batch.structural |= is_structural_path(kind, &path)
+        || is_package_graph_input(&ignore_filter.workspace_root, &path);
     batch.changed_paths.insert(path);
+}
+
+/// Root files the package graph reads beyond workspace manifests: root
+/// `resolutions` in `package.json` and the redirects `yarn.lock` resolves.
+/// Editing them in place can add or drop edges, so the graph is rebuilt.
+fn is_package_graph_input(workspace_root: &Path, path: &Path) -> bool {
+    path.parent() == Some(workspace_root)
+        && path
+            .file_name()
+            .is_some_and(|name| name == "package.json" || name == "yarn.lock")
 }
 
 fn is_structural_path(kind: &EventKind, path: &Path) -> bool {
@@ -1708,6 +1719,27 @@ mod tests {
             normal_file,
             false,
         );
+    }
+
+    #[test]
+    fn collect_watch_batch_sets_structural_for_root_manifest_and_lockfile_edits() {
+        let temp = tempdir().expect("create tempdir");
+        let root = canonical(temp.path());
+        let package_manifest = root.join("packages/app/package.json");
+        fs::create_dir_all(package_manifest.parent().expect("manifest parent"))
+            .expect("create package dir");
+        for path in [
+            root.join("package.json"),
+            root.join("yarn.lock"),
+            package_manifest.clone(),
+        ] {
+            fs::write(&path, "{}\n").expect("write file");
+        }
+        let data_edit = || EventKind::Modify(ModifyKind::Data(notify::event::DataChange::Any));
+
+        assert_collect_watch_batch(&root, data_edit(), root.join("package.json"), true);
+        assert_collect_watch_batch(&root, data_edit(), root.join("yarn.lock"), true);
+        assert_collect_watch_batch(&root, data_edit(), package_manifest, false);
     }
 
     #[test]

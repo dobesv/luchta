@@ -296,6 +296,17 @@ echo '{{"concurrency":{{"maxWeight":4}},"workers":{{"fake":{{"command":"{}"}}}},
     }
 }
 
+/// `api` and `app` with no workspace edge: `app` depends on the external
+/// `other-pkg`, which a root `resolutions` entry can later send to `api`.
+pub(super) fn write_unwired_dependency_workspace(workspace_root: &std::path::Path) {
+    write_two_package_dependency_success_workspace(workspace_root);
+    std::fs::write(
+        workspace_root.join("packages/app/package.json"),
+        r#"{"name": "app", "version": "1.0.0", "dependencies": {"other-pkg": "^1.0.0"}, "scripts": {"build": "echo build"}}"#,
+    )
+    .expect("write app package.json");
+}
+
 pub(super) fn write_two_package_lockfile_workspace(workspace_root: &std::path::Path) {
     std::fs::create_dir_all(workspace_root.join("packages/a")).expect("create package a dir");
     std::fs::create_dir_all(workspace_root.join("packages/b")).expect("create package b dir");
@@ -390,6 +401,17 @@ pub(super) fn read_job_count(workspace_root: &std::path::Path) -> usize {
         .ok()
         .and_then(|s| s.trim().parse::<usize>().ok())
         .unwrap_or(0)
+}
+
+/// Build lock held by a test, with the probe counts from when it was taken.
+pub(super) struct ParkedCycle {
+    build_lock: crate::build_lock::BuildLock,
+    lock_waits: u64,
+    requeues: u64,
+}
+
+fn probe_count(counter: &std::sync::atomic::AtomicU64) -> u64 {
+    counter.load(std::sync::atomic::Ordering::Acquire)
 }
 
 pub(super) struct E2eHarness {
@@ -663,6 +685,61 @@ impl E2eHarness {
         self.session.rebuild_generation()
     }
 
+    pub(super) fn requeue_count(&self) -> u64 {
+        probe_count(&self.session.probe.requeues)
+    }
+
+    /// Holds the build lock so the driver's next cycle stops just before
+    /// admission. Pass the result to [`Self::requeue_parked_cycle`] after
+    /// sending the batch that should be requeued.
+    pub(super) async fn park_next_cycle(&self) -> ParkedCycle {
+        let cache_dir = luchta_cache::resolve_cache_dir(&self.workspace_root);
+        let build_lock = crate::build_lock::acquire(&cache_dir)
+            .await
+            .expect("acquire build lock")
+            .expect("build lock");
+        let probe = &self.session.probe;
+        ParkedCycle {
+            build_lock,
+            lock_waits: probe_count(&probe.lock_waits),
+            requeues: probe_count(&probe.requeues),
+        }
+    }
+
+    /// Waits until the driver has drained its batch and is blocked on the
+    /// build lock, lands an unrelated change in the pending set, then
+    /// releases the lock. `begin_cycle_if_caught_up` sees the pending change
+    /// and must requeue; this asserts that it did, exactly once.
+    pub(super) async fn requeue_parked_cycle(&self, parked: ParkedCycle) {
+        let probe = &self.session.probe;
+        self.wait_until(
+            Duration::from_secs(10),
+            || "timed out waiting for the driver to block on the build lock".to_string(),
+            || probe_count(&probe.lock_waits) > parked.lock_waits,
+        )
+        .await;
+        let changes_before = probe_count(&probe.changes_while_waiting);
+        self.send_outside_change().await;
+        self.wait_until(
+            Duration::from_secs(10),
+            || "timed out waiting for the driver to see the extra change".to_string(),
+            || probe_count(&probe.changes_while_waiting) > changes_before,
+        )
+        .await;
+        drop(parked.build_lock);
+        self.wait_until(
+            Duration::from_secs(10),
+            || "timed out waiting for the cycle to be requeued".to_string(),
+            || probe_count(&probe.requeues) > parked.requeues,
+        )
+        .await;
+        assert_eq!(
+            probe_count(&probe.requeues),
+            parked.requeues + 1,
+            "expected exactly one requeue"
+        );
+    }
+
     pub(super) async fn send_package_change(&self) {
         let app_path = self.workspace_root.join("packages/app/src/lib.rs");
         std::fs::create_dir_all(app_path.parent().expect("app parent")).ok();
@@ -687,6 +764,28 @@ impl E2eHarness {
             .canonicalize()
             .expect("canonicalize lockfile path");
         self.send_batch(HashSet::from([lockfile_path]), false).await;
+    }
+
+    /// Point `other-pkg` at the `api` workspace through root `resolutions`,
+    /// giving `app` a new edge without touching any task input.
+    pub(super) async fn rewire_app_to_api(&self) {
+        let root_manifest = self.workspace_root.join("package.json");
+        std::fs::write(
+            &root_manifest,
+            r#"{"name": "root", "private": true, "workspaces": ["packages/*"], "packageManager": "yarn@4.14.1", "resolutions": {"other-pkg": "workspace:packages/api"}}"#,
+        )
+        .expect("rewrite root package.json");
+        self.send_structural_change_for_path(root_manifest).await;
+    }
+
+    pub(super) fn app_dependency_names(&self) -> Vec<String> {
+        self.session
+            .current_package_graph()
+            .dependencies_of(&luchta_types::PackageName::from("app"))
+            .expect("app in graph")
+            .into_iter()
+            .map(|package| package.name.to_string())
+            .collect()
     }
 
     pub(super) fn config_path(&self) -> PathBuf {
