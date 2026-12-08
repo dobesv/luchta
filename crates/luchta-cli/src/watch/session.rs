@@ -27,6 +27,54 @@ pub struct WatchSession {
     rebuild_generation: AtomicU64,
     #[cfg(test)]
     completed_cycles: AtomicU64,
+    #[cfg(test)]
+    pub(crate) probe: AdmissionProbe,
+}
+
+/// Test-only counters around cycle admission, so tests can line events up
+/// with the driver's state instead of sleeping.
+#[cfg(test)]
+#[derive(Debug, Default)]
+pub(crate) struct AdmissionProbe {
+    /// Times the driver drained a batch, picked packages and started waiting
+    /// for the build lock.
+    pub(crate) lock_waits: AtomicU64,
+    /// Times a pending change arrived while the driver waited on an operation.
+    pub(crate) changes_while_waiting: AtomicU64,
+    /// Times `begin_cycle_if_caught_up` turned a cycle away and requeued it.
+    pub(crate) requeues: AtomicU64,
+}
+
+/// Admission hooks for tests; no-ops outside `cfg(test)`. Kept off
+/// `WatchSession`'s impl because they only touch the test probe.
+pub(crate) mod admission_probe {
+    use super::WatchSession;
+    #[cfg(test)]
+    use std::sync::atomic::Ordering;
+
+    /// The driver is about to wait for the build lock with a drained batch.
+    #[cfg_attr(not(test), allow(unused_variables))]
+    pub(crate) fn lock_wait(session: &WatchSession) {
+        #[cfg(test)]
+        session.probe.lock_waits.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// A change landed in the pending set during a watch wait.
+    #[cfg_attr(not(test), allow(unused_variables))]
+    pub(crate) fn change_while_waiting(session: &WatchSession) {
+        #[cfg(test)]
+        session
+            .probe
+            .changes_while_waiting
+            .fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Cycle admission was refused and the batch requeued.
+    #[cfg_attr(not(test), allow(unused_variables))]
+    pub(crate) fn requeue(session: &WatchSession) {
+        #[cfg(test)]
+        session.probe.requeues.fetch_add(1, Ordering::AcqRel);
+    }
 }
 
 impl WatchSession {
@@ -51,6 +99,8 @@ impl WatchSession {
             rebuild_generation: AtomicU64::new(0),
             #[cfg(test)]
             completed_cycles: AtomicU64::new(0),
+            #[cfg(test)]
+            probe: AdmissionProbe::default(),
         }))
     }
 
@@ -233,7 +283,7 @@ pub(crate) async fn build_reused_worker_run_context(
         .iter()
         .find(|package| package.path == workspace_root)
         .map(|package| package.name.clone());
-    let package_graph = PackageGraph::build(packages.clone())
+    let package_graph = PackageGraph::build_for_workspace(packages.clone(), workspace_root)
         .map_err(|error| miette::miette!("failed to build package graph: {}", error))?;
     let package_graph = if let Some(root_package) = root_package {
         package_graph.with_root_package(root_package)

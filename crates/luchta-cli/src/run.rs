@@ -256,7 +256,7 @@ pub async fn prepare_workspace(
         .iter()
         .find(|package| package.path == workspace_root)
         .map(|package| package.name.clone());
-    let package_graph = PackageGraph::build(packages.clone())
+    let package_graph = PackageGraph::build_for_workspace(packages.clone(), workspace_root)
         .map_err(|error| miette::miette!("failed to build package graph: {}", error))?;
     let package_graph = if let Some(root_package) = root_package {
         package_graph.with_root_package(root_package)

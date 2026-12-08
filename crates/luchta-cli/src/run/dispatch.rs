@@ -693,7 +693,7 @@ fn cache_pkg_dep_pairs(
 
     match gather_pkg_dep_pairs_filtered(
         package,
-        cache_package.package.map(|_| ctx.package_graph.as_ref()),
+        ctx.package_graph.as_ref(),
         &ctx.workspace_root,
         ctx.lockfile.as_ref(),
         &task_def.dependencies,

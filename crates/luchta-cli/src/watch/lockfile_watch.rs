@@ -10,6 +10,7 @@ use crate::cache_ctx::{gather_pkg_dep_pairs, load_lockfile_state, LockfileState}
 
 pub(crate) struct LockfileWatchState {
     lockfile_path: PathBuf,
+    root_manifest_path: PathBuf,
     baseline: HashMap<PackageName, Vec<(String, String)>>,
 }
 
@@ -20,6 +21,7 @@ impl LockfileWatchState {
             .unwrap_or_else(|_| workspace_root.to_path_buf());
         Self {
             lockfile_path: canonical_root.join("yarn.lock"),
+            root_manifest_path: canonical_root.join("package.json"),
             baseline: HashMap::new(),
         }
     }
@@ -27,56 +29,96 @@ impl LockfileWatchState {
     pub(crate) fn rebuild_baseline(
         &mut self,
         packages: &[PackageNode],
-        package_graph: Option<&PackageGraph>,
+        package_graph: &PackageGraph,
         workspace_root: &Path,
     ) {
-        let lockfile_state = load_lockfile_state(workspace_root);
-        match &lockfile_state {
-            LockfileState::Parsed(_) => {
-                self.baseline.clear();
-                for package in packages {
-                    if let Ok(dep_pairs) =
-                        gather_pkg_dep_pairs(package, package_graph, &lockfile_state)
-                    {
-                        self.baseline.insert(package.name.clone(), dep_pairs);
-                    }
-                }
-            }
-            LockfileState::Failed(_) | LockfileState::Absent => {
-                self.baseline.clear();
-            }
-        }
+        self.baseline = Self::snapshot(packages, package_graph, workspace_root).unwrap_or_default();
     }
 
+    /// Returns the packages whose resolved dependencies differ from the
+    /// baseline, then makes the current state the baseline. Both come from
+    /// one read of `yarn.lock`, so an edit landing between two reads can't
+    /// slip into the baseline without being compared.
+    pub(crate) fn advance(
+        &mut self,
+        packages: &[PackageNode],
+        package_graph: &PackageGraph,
+        workspace_root: &Path,
+    ) -> HashSet<PackageName> {
+        let current = Self::snapshot(packages, package_graph, workspace_root);
+        let affected = self.diff(packages, current.as_ref());
+        self.baseline = current.unwrap_or_default();
+        affected
+    }
+
+    #[cfg(test)]
     pub(crate) fn affected_packages(
         &self,
         packages: &[PackageNode],
-        package_graph: Option<&PackageGraph>,
+        package_graph: &PackageGraph,
         workspace_root: &Path,
     ) -> HashSet<PackageName> {
-        let lockfile_state = load_lockfile_state(workspace_root);
-        match &lockfile_state {
-            LockfileState::Parsed(_) => packages
-                .iter()
-                .filter_map(|package| {
-                    let package_name = package.name.clone();
-                    match gather_pkg_dep_pairs(package, package_graph, &lockfile_state) {
-                        Ok(dep_pairs) if self.baseline.get(&package_name) == Some(&dep_pairs) => {
-                            None
-                        }
-                        Ok(_) | Err(_) => Some(package_name),
-                    }
-                })
-                .collect(),
-            LockfileState::Failed(_) | LockfileState::Absent => packages
-                .iter()
-                .map(|package| package.name.clone())
-                .collect(),
-        }
+        self.diff(
+            packages,
+            Self::snapshot(packages, package_graph, workspace_root).as_ref(),
+        )
     }
 
+    /// Each package's resolved dependency pairs, leaving out packages whose
+    /// pairs can't be gathered. `None` when `yarn.lock` is missing or
+    /// doesn't parse.
+    fn snapshot(
+        packages: &[PackageNode],
+        package_graph: &PackageGraph,
+        workspace_root: &Path,
+    ) -> Option<HashMap<PackageName, Vec<(String, String)>>> {
+        let lockfile_state = load_lockfile_state(workspace_root);
+        let LockfileState::Parsed(_) = &lockfile_state else {
+            return None;
+        };
+        Some(
+            packages
+                .iter()
+                .filter_map(|package| {
+                    gather_pkg_dep_pairs(package, package_graph, &lockfile_state)
+                        .ok()
+                        .map(|pairs| (package.name.clone(), pairs))
+                })
+                .collect(),
+        )
+    }
+
+    /// Packages whose pairs in `current` differ from the baseline; all of
+    /// them when there is no usable lockfile or a package's pairs are
+    /// missing.
+    fn diff(
+        &self,
+        packages: &[PackageNode],
+        current: Option<&HashMap<PackageName, Vec<(String, String)>>>,
+    ) -> HashSet<PackageName> {
+        packages
+            .iter()
+            .filter(|package| {
+                current
+                    .and_then(|current| current.get(&package.name))
+                    .is_none_or(|pairs| self.baseline.get(&package.name) != Some(pairs))
+            })
+            .map(|package| package.name.clone())
+            .collect()
+    }
+
+    #[cfg(test)]
     pub(crate) fn lockfile_path(&self) -> &Path {
         &self.lockfile_path
+    }
+
+    /// Whether `changed` can move the resolved dependencies of any package:
+    /// a `yarn.lock` edit, or a root manifest edit while a lockfile exists,
+    /// since root `resolutions` pick which lockfile entry a range uses
+    /// without necessarily touching edges or package inputs.
+    pub(crate) fn needs_recheck(&self, changed: &HashSet<PathBuf>) -> bool {
+        changed.contains(&self.lockfile_path)
+            || (changed.contains(&self.root_manifest_path) && self.lockfile_path.exists())
     }
 }
 
@@ -94,11 +136,11 @@ mod tests {
         let workspace = TestWorkspace::new();
         let (packages, package_graph) = workspace.discover();
         let mut state = LockfileWatchState::new(workspace.root());
-        state.rebuild_baseline(&packages, Some(&package_graph), workspace.root());
+        state.rebuild_baseline(&packages, &package_graph, workspace.root());
 
         workspace.write_lockfile(&workspace.lockfile_with_versions("1.1.0", "4.0.0", "3.0.0"));
 
-        let affected = state.affected_packages(&packages, Some(&package_graph), workspace.root());
+        let affected = state.affected_packages(&packages, &package_graph, workspace.root());
 
         assert_eq!(affected, package_set(["@scope/a"]));
     }
@@ -120,9 +162,9 @@ mod tests {
         let workspace = TestWorkspace::new();
         let (packages, package_graph) = workspace.discover();
         let mut state = LockfileWatchState::new(workspace.root());
-        state.rebuild_baseline(&packages, Some(&package_graph), workspace.root());
+        state.rebuild_baseline(&packages, &package_graph, workspace.root());
 
-        let affected = state.affected_packages(&packages, Some(&package_graph), workspace.root());
+        let affected = state.affected_packages(&packages, &package_graph, workspace.root());
 
         assert!(
             affected.is_empty(),
@@ -135,14 +177,14 @@ mod tests {
         let workspace = TestWorkspace::new();
         let (packages, package_graph) = workspace.discover();
         let mut state = LockfileWatchState::new(workspace.root());
-        state.rebuild_baseline(&packages, Some(&package_graph), workspace.root());
+        state.rebuild_baseline(&packages, &package_graph, workspace.root());
 
         workspace.write_lockfile(
             "not: [valid
 yarn: lockfile",
         );
 
-        let affected = state.affected_packages(&packages, Some(&package_graph), workspace.root());
+        let affected = state.affected_packages(&packages, &package_graph, workspace.root());
 
         assert_eq!(affected, package_set(["@scope/a", "b"]));
     }
@@ -152,10 +194,10 @@ yarn: lockfile",
         let workspace = TestWorkspace::new();
         let (packages, package_graph) = workspace.discover();
         let mut state = LockfileWatchState::new(workspace.root());
-        state.rebuild_baseline(&packages, Some(&package_graph), workspace.root());
+        state.rebuild_baseline(&packages, &package_graph, workspace.root());
         fs::remove_file(workspace.root().join("yarn.lock")).expect("remove lockfile");
 
-        let affected = state.affected_packages(&packages, Some(&package_graph), workspace.root());
+        let affected = state.affected_packages(&packages, &package_graph, workspace.root());
 
         assert_eq!(affected, package_set(["@scope/a", "b"]));
     }
@@ -165,10 +207,10 @@ yarn: lockfile",
         let workspace = TestWorkspace::new_without_lockfile();
         let (packages, package_graph) = workspace.discover();
         let mut state = LockfileWatchState::new(workspace.root());
-        state.rebuild_baseline(&packages, Some(&package_graph), workspace.root());
+        state.rebuild_baseline(&packages, &package_graph, workspace.root());
         workspace.write_default_lockfile();
 
-        let affected = state.affected_packages(&packages, Some(&package_graph), workspace.root());
+        let affected = state.affected_packages(&packages, &package_graph, workspace.root());
 
         assert_eq!(affected, package_set(["@scope/a", "b"]));
     }
@@ -184,15 +226,77 @@ yarn: lockfile",
         let workspace = TestWorkspace::new();
         let (packages, package_graph) = workspace.discover();
         let mut state = LockfileWatchState::new(workspace.root());
-        state.rebuild_baseline(&packages, Some(&package_graph), workspace.root());
+        state.rebuild_baseline(&packages, &package_graph, workspace.root());
 
         workspace.write_lockfile(&workspace.lockfile_with_versions("1.0.0", "4.0.0", "3.0.1"));
 
-        let affected = state.affected_packages(&packages, Some(&package_graph), workspace.root());
+        let affected = state.affected_packages(&packages, &package_graph, workspace.root());
 
         // @scope/a declares left-pad; left-pad depends on repeat-string transitively.
         // When repeat-string's resolved version changes, @scope/a must be marked affected.
         assert_eq!(affected, package_set(["@scope/a"]));
+    }
+
+    /// Editing root `resolutions` swaps the lockfile entry a range resolves
+    /// to; with `yarn.lock` untouched, only the root manifest changed.
+    #[test]
+    fn root_resolutions_edit_affects_package_using_the_dependency() {
+        let workspace = TestWorkspace::new();
+        let mut lockfile = workspace.lockfile_with_versions("1.0.0", "4.0.0", "3.0.0");
+        lockfile.push_str(
+            "\nleft-pad@1.3.0:\n  version \"1.3.0\"\n  resolved \"https://registry.yarnpkg.com/left-pad/-/left-pad-1.3.0.tgz#leftpad13\"\n  integrity sha512-leftpad13\n",
+        );
+        workspace.write_lockfile(&lockfile);
+        let root = workspace.root().canonicalize().expect("canonical root");
+        let (packages, _) = workspace.discover();
+        let graph = || PackageGraph::build_for_workspace(packages.clone(), &root).expect("graph");
+        let mut state = LockfileWatchState::new(&root);
+        state.rebuild_baseline(&packages, &graph(), &root);
+
+        fs::write(
+            root.join("package.json"),
+            r#"{"name":"root","private":true,"workspaces":["packages/*"],"resolutions":{"left-pad":"1.3.0"}}"#,
+        )
+        .expect("write root package json");
+
+        let changed = HashSet::from([root.join("package.json")]);
+        assert!(state.needs_recheck(&changed));
+        let affected = state.affected_packages(&packages, &graph(), &root);
+        assert_eq!(affected, package_set(["@scope/a"]));
+    }
+
+    #[test]
+    fn advance_reports_a_change_once() {
+        let workspace = TestWorkspace::new();
+        let (packages, package_graph) = workspace.discover();
+        let mut state = LockfileWatchState::new(workspace.root());
+        state.rebuild_baseline(&packages, &package_graph, workspace.root());
+        workspace.write_lockfile(&workspace.lockfile_with_versions("1.1.0", "4.0.0", "3.0.0"));
+
+        let advance = |state: &mut LockfileWatchState| {
+            state.advance(&packages, &package_graph, workspace.root())
+        };
+        assert_eq!(advance(&mut state), package_set(["@scope/a"]));
+        assert!(advance(&mut state).is_empty());
+        fs::remove_file(workspace.root().join("yarn.lock")).expect("remove lockfile");
+        assert_eq!(advance(&mut state), package_set(["@scope/a", "b"]));
+        assert!(state.baseline.is_empty(), "no lockfile resets the baseline");
+
+        // Restoring the same lockfile is still a change against the reset
+        // baseline, reported once.
+        workspace.write_lockfile(&workspace.lockfile_with_versions("1.1.0", "4.0.0", "3.0.0"));
+        assert_eq!(advance(&mut state), package_set(["@scope/a", "b"]));
+        assert_eq!(state.baseline.len(), 2);
+        assert!(advance(&mut state).is_empty());
+    }
+
+    #[test]
+    fn root_manifest_edit_without_lockfile_needs_no_recheck() {
+        let workspace = TestWorkspace::new_without_lockfile();
+        let state = LockfileWatchState::new(workspace.root());
+        let root = workspace.root().canonicalize().expect("canonical root");
+        assert!(!state.needs_recheck(&HashSet::from([root.join("package.json")])));
+        assert!(state.needs_recheck(&HashSet::from([root.join("yarn.lock")])));
     }
 
     struct TestWorkspace {

@@ -28,6 +28,13 @@ fn shell_worker_body(done_json: &str, extra_json: &str) -> String {
     )
 }
 
+/// Writes a `luchta-config.sh` that prints `config_json`.
+fn write_config_script(temp: &assert_fs::TempDir, config_json: &str) {
+    temp.child("luchta-config.sh")
+        .write_str(&format!("#!/bin/sh\necho '{config_json}'\n"))
+        .expect("write luchta-config.sh");
+}
+
 fn setup_workspace(temp: &assert_fs::TempDir) {
     let root_pkg = temp.child("package.json");
     root_pkg
@@ -586,9 +593,7 @@ fn dry_run_assert(
     task: &str,
 ) -> assert_cmd::assert::Assert {
     setup_workspace(temp);
-    temp.child("luchta-config.sh")
-        .write_str(&format!("#!/bin/sh\necho '{config_json}'\n"))
-        .expect("write luchta-config.sh");
+    write_config_script(temp, config_json);
 
     Command::cargo_bin("luchta")
         .expect("find binary")
@@ -607,9 +612,7 @@ fn dry_run_assert_top_level(
     task: &str,
 ) -> assert_cmd::assert::Assert {
     setup_workspace(temp);
-    temp.child("luchta-config.sh")
-        .write_str(&format!("#!/bin/sh\necho '{config_json}'\n"))
-        .expect("write luchta-config.sh");
+    write_config_script(temp, config_json);
 
     Command::cargo_bin("luchta")
         .expect("find binary")
@@ -652,9 +655,7 @@ fn dry_run_global_build_excludes_named_root_tasks() {
         worker_script.path().display()
     );
 
-    temp.child("luchta-config.sh")
-        .write_str(&format!("#!/bin/sh\necho '{config}'\n"))
-        .expect("write luchta-config.sh");
+    write_config_script(&temp, &config);
 
     Command::cargo_bin("luchta")
         .expect("find binary")
@@ -721,9 +722,7 @@ fn dry_run_prints_waves_without_executing() {
         worker_script.path().display()
     );
 
-    temp.child("luchta-config.sh")
-        .write_str(&format!("#!/bin/sh\necho '{config}'\n"))
-        .expect("write luchta-config.sh");
+    write_config_script(&temp, &config);
 
     Command::cargo_bin("luchta")
         .expect("find binary")
@@ -763,5 +762,126 @@ fn dry_run_reports_unknown_task() {
         .failure()
         .stderr(predicate::str::contains("not found in task graph"));
 
+    temp.close().expect("cleanup temp dir");
+}
+
+/// Writes the #1199 layout: `@example/app` reaches `@example/fork` only
+/// through a dependency whose key isn't the fork's name. Runs
+/// `luchta run build -p @example/app --dry-run` and returns the wave numbers
+/// of `@example/fork#build` and `@example/app#build`.
+fn dry_run_alias_waves(
+    temp: &assert_fs::TempDir,
+    root_extra: &str,
+    app_dependencies: &str,
+) -> (Option<usize>, Option<usize>) {
+    temp.child("package.json")
+        .write_str(&format!(
+            r#"{{ "name": "alias-repro", "private": true, "workspaces": ["packages/*"]{root_extra} }}"#
+        ))
+        .expect("write root package.json");
+    temp.child("packages/app/package.json")
+        .write_str(&format!(
+            r#"{{ "name": "@example/app", "dependencies": {app_dependencies} }}"#
+        ))
+        .expect("write app package.json");
+    temp.child("packages/fork/package.json")
+        .write_str(r#"{ "name": "@example/fork", "version": "1.0.0" }"#)
+        .expect("write fork package.json");
+    let worker_script = make_worker_script(
+        temp,
+        "alias-worker.sh",
+        &shell_worker_body(r#"{"type":"done","id":"%s","exitCode":0}"#, ""),
+    );
+    let config = format!(
+        r#"{{"workers":{{"bash":{{"command":"{}"}}}},"tasks":{{"build":{{"dependsOn":["^build"],"worker":"bash"}}}}}}"#,
+        worker_script.path().display()
+    );
+    write_config_script(temp, &config);
+
+    let output = Command::new(env!("CARGO_BIN_EXE_luchta"))
+        .args(["run", "build", "-p", "@example/app", "--dry-run"])
+        .arg("--workspace-root")
+        .arg(temp.path())
+        .env("NO_COLOR", "1")
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let stdout = String::from_utf8(output).expect("utf-8 stdout");
+
+    let mut wave = 0;
+    let (mut fork_wave, mut app_wave) = (None, None);
+    for line in stdout.lines() {
+        if let Some(number) = line
+            .strip_prefix("Wave ")
+            .and_then(|rest| rest.strip_suffix(':'))
+        {
+            wave = number.parse().expect("wave number");
+        } else if line.contains("@example/fork#build") {
+            fork_wave = Some(wave);
+        } else if line.contains("@example/app#build") {
+            app_wave = Some(wave);
+        }
+    }
+    (fork_wave, app_wave)
+}
+
+#[test]
+fn dry_run_schedules_npm_aliased_workspace_first() {
+    let temp = assert_fs::TempDir::new().expect("create temp dir");
+
+    let (fork_wave, app_wave) =
+        dry_run_alias_waves(&temp, "", r#"{ "upstream": "npm:@example/fork@1.0.0" }"#);
+
+    assert_eq!((fork_wave, app_wave), (Some(1), Some(2)));
+    temp.close().expect("cleanup temp dir");
+}
+
+#[test]
+fn dry_run_schedules_workspace_redirected_by_resolutions_first() {
+    let temp = assert_fs::TempDir::new().expect("create temp dir");
+    // `ext` is a third-party package whose `other-pkg` dependency the root
+    // `resolutions` entry sends to the fork; only yarn.lock shows that `ext`
+    // depends on `other-pkg`.
+    temp.child("yarn.lock")
+        .write_str(
+            r#"__metadata:
+  version: 10
+  cacheKey: 10c0
+
+"@example/app@workspace:packages/app":
+  version: 0.0.0-use.local
+  resolution: "@example/app@workspace:packages/app"
+  dependencies:
+    ext: "npm:^1.0.0"
+  languageName: unknown
+  linkType: soft
+
+"@example/fork@workspace:packages/fork, other-pkg@workspace:packages/fork":
+  version: 0.0.0-use.local
+  resolution: "@example/fork@workspace:packages/fork"
+  languageName: unknown
+  linkType: soft
+
+"ext@npm:^1.0.0":
+  version: 1.0.0
+  resolution: "ext@npm:1.0.0"
+  dependencies:
+    other-pkg: "npm:^1.0.0"
+  checksum: 10c0/ext
+  languageName: node
+  linkType: hard
+"#,
+        )
+        .expect("write yarn.lock");
+
+    let (fork_wave, app_wave) = dry_run_alias_waves(
+        &temp,
+        r#", "resolutions": { "other-pkg": "workspace:packages/fork" }"#,
+        r#"{ "ext": "^1.0.0" }"#,
+    );
+
+    assert_eq!((fork_wave, app_wave), (Some(1), Some(2)));
     temp.close().expect("cleanup temp dir");
 }

@@ -12,9 +12,11 @@ use luchta_cache::{
     ListingCache, ResolveOptions,
 };
 use luchta_engine::{expand_input_patterns, InputExpansionError};
-use luchta_lockfiles::{parse_lockfile, Lockfile};
+use luchta_lockfiles::{parse_lockfile, EdgeOverride, Lockfile};
 use luchta_types::{EnvSpec, InputPattern, PackageName, TaskDefinition};
-use luchta_workspace::{PackageGraph, PackageNode};
+use luchta_workspace::{
+    explicit_npm_alias_target, npm_alias_target, PackageGraph, PackageNode, ResolutionOverride,
+};
 use miette::{IntoDiagnostic, Result};
 use serde::Deserialize;
 
@@ -149,7 +151,7 @@ struct SelectedDependencyRoot {
 
 pub(crate) fn gather_pkg_dep_pairs(
     package: &PackageNode,
-    package_graph: Option<&PackageGraph>,
+    package_graph: &PackageGraph,
     lockfile: &LockfileState,
 ) -> Result<Vec<(String, String)>> {
     gather_pkg_dep_pairs_filtered(
@@ -163,7 +165,7 @@ pub(crate) fn gather_pkg_dep_pairs(
 
 pub(crate) fn gather_pkg_dep_pairs_filtered(
     package: &PackageNode,
-    package_graph: Option<&PackageGraph>,
+    package_graph: &PackageGraph,
     repo_root: &Path,
     lockfile: &LockfileState,
     dependency_patterns: &[String],
@@ -176,20 +178,7 @@ pub(crate) fn gather_pkg_dep_pairs_filtered(
     let package_json = read_package_json_external_deps(&package.path)?;
     let external_dependencies = collect_external_dependencies(package_json);
 
-    let mut closure = package_graph
-        .map(|graph| graph.dependencies_of(&package.name).into_diagnostic())
-        .transpose()?
-        .unwrap_or_default();
-    closure.push(package);
-
-    let workspace_names: BTreeSet<_> = closure
-        .iter()
-        .map(|node| node.name.as_str().to_owned())
-        .collect();
-    let workspace_paths: BTreeSet<_> = closure
-        .iter()
-        .map(|node| node.path.to_string_lossy().into_owned())
-        .collect();
+    let (workspace_names, workspace_paths) = workspace_closure(package, package_graph)?;
     let selected_roots = select_dependency_roots(
         package,
         package_graph,
@@ -200,13 +189,30 @@ pub(crate) fn gather_pkg_dep_pairs_filtered(
     let mut pairs = BTreeSet::new();
 
     for selected_root in selected_roots {
-        collect_dep_pairs_for_package(
+        // Root `resolutions` decide what Yarn installed for the declared
+        // range: a local workspace is covered by its task outputs, and an
+        // outside replacement is what the lockfile records.
+        let replacement = match resolution_override(package_graph, &selected_root) {
+            Some(ResolutionOverride::Workspace(_)) => continue,
+            Some(ResolutionOverride::Replacement(replacement)) => Some(replacement),
+            None => None,
+        };
+        if is_covered_elsewhere(
             lockfile,
-            &selected_root.origin_package_path,
+            &selected_root,
+            replacement.as_deref(),
             &workspace_names,
             &workspace_paths,
+        ) {
+            continue;
+        }
+        collect_dep_pairs_for_package(
+            lockfile,
+            package_graph,
+            &selected_root.origin_package_path,
             &selected_root.name,
             &selected_root.version,
+            replacement.as_deref(),
             &mut pairs,
         )?;
     }
@@ -214,23 +220,97 @@ pub(crate) fn gather_pkg_dep_pairs_filtered(
     Ok(pairs.into_iter().collect())
 }
 
+/// Names and paths of `package` and its workspace dependency closure. A
+/// package outside the graph (an unnamed root) has no workspace edges.
+fn workspace_closure(
+    package: &PackageNode,
+    package_graph: &PackageGraph,
+) -> Result<(BTreeSet<String>, BTreeSet<String>)> {
+    let mut closure = if package_graph.node(&package.name).is_ok() {
+        package_graph
+            .dependencies_of(&package.name)
+            .into_diagnostic()?
+    } else {
+        Vec::new()
+    };
+    closure.push(package);
+    let names = closure
+        .iter()
+        .map(|node| node.name.as_str().to_owned())
+        .collect();
+    let paths = closure
+        .iter()
+        .map(|node| node.path.to_string_lossy().into_owned())
+        .collect();
+    Ok((names, paths))
+}
+
+/// Returns whether `selected` installs something with nothing to hash: a
+/// workspace in the closure, whose task outputs cover it, or a linked
+/// directory. A `file:` replacement is hashed: Yarn fetches it like a
+/// registry package and records its checksum and dependencies. A `portal:`
+/// is hashed for the dependencies the lockfile records for it.
+fn is_covered_elsewhere(
+    lockfile: &dyn luchta_lockfiles::Lockfile,
+    selected: &SelectedDependencyRoot,
+    replacement: Option<&str>,
+    workspace_names: &BTreeSet<String>,
+    workspace_paths: &BTreeSet<String>,
+) -> bool {
+    match replacement {
+        // The graph already ruled the replacement out as a workspace, so the
+        // declared name also being a workspace in the closure (through
+        // another edge) says nothing about what was installed here.
+        Some(replacement) => is_linked_directory(replacement),
+        None => {
+            should_skip_dependency_spec(
+                &selected.name,
+                &selected.version,
+                workspace_names,
+                workspace_paths,
+            ) && !installed_from_registry(
+                lockfile,
+                &selected.origin_package_path,
+                &selected.name,
+                &selected.version,
+            )
+        }
+    }
+}
+
+/// Returns how root `resolutions` override `selected`, as declared by the
+/// workspace it came from. `None` without a matching entry.
+fn resolution_override(
+    package_graph: &PackageGraph,
+    selected: &SelectedDependencyRoot,
+) -> Option<ResolutionOverride> {
+    package_graph.resolution_override_at(
+        &selected.origin_package_path,
+        &selected.name,
+        &selected.version,
+    )
+}
+
 fn read_package_json_external_deps(package_path: &Path) -> Result<PackageJsonExternalDeps> {
     let package_json = fs::read_to_string(package_path.join("package.json")).into_diagnostic()?;
     serde_json::from_str(&package_json).into_diagnostic()
 }
 
+/// The manifest's dependencies, with `devDependencies` winning over
+/// `dependencies` as in the package graph, plus `optionalDependencies`.
 fn collect_external_dependencies(package_json: PackageJsonExternalDeps) -> Vec<(String, String)> {
-    package_json
-        .dependencies
-        .into_iter()
-        .chain(package_json.dev_dependencies)
-        .chain(package_json.optional_dependencies)
-        .collect()
+    luchta_workspace::effective_dependencies(
+        &package_json.dependencies,
+        &package_json.dev_dependencies,
+    )
+    .map(|(name, range)| (name.clone(), range.clone()))
+    .chain(package_json.optional_dependencies)
+    .collect()
 }
 
 fn select_dependency_roots(
     package: &PackageNode,
-    package_graph: Option<&PackageGraph>,
+    package_graph: &PackageGraph,
     repo_root: &Path,
     dependency_patterns: &[String],
     external_dependencies: &[(String, String)],
@@ -245,27 +325,24 @@ fn select_dependency_roots(
                 insert_matching_dependency_roots(&mut selected, &source_candidates, &glob)?;
             }
             InputPattern::DirectUpstream(glob) => {
-                let graph = package_graph.ok_or_else(|| {
-                    miette::miette!("dependency pattern '^{}' requires package graph", glob)
-                })?;
                 let mut candidates = BTreeSet::new();
-                for upstream in graph.dependencies_of(&package.name).into_diagnostic()? {
+                for upstream in package_graph
+                    .dependencies_of(&package.name)
+                    .into_diagnostic()?
+                {
                     candidates.extend(read_external_dependency_roots(&upstream.path)?);
                 }
                 insert_matching_dependency_roots(&mut selected, &candidates, &glob)?;
             }
             InputPattern::TransitiveUpstream(glob) => {
-                let graph = package_graph.ok_or_else(|| {
-                    miette::miette!("dependency pattern '^^{}' requires package graph", glob)
-                })?;
                 let mut candidates = BTreeSet::new();
-                for upstream_name in graph
+                for upstream_name in package_graph
                     .transitive_dependencies_of(&package.name)
                     .into_diagnostic()?
                     .into_iter()
                     .filter(|upstream_name| upstream_name != &package.name)
                 {
-                    let upstream = graph.node(&upstream_name).into_diagnostic()?;
+                    let upstream = package_graph.node(&upstream_name).into_diagnostic()?;
                     candidates.extend(read_external_dependency_roots(&upstream.path)?);
                 }
                 insert_matching_dependency_roots(&mut selected, &candidates, &glob)?;
@@ -325,7 +402,7 @@ fn dependency_roots_from_pairs(
 }
 
 fn specific_package_path(
-    package_graph: Option<&PackageGraph>,
+    package_graph: &PackageGraph,
     repo_root: &Path,
     package_name: &PackageName,
     pattern: &str,
@@ -334,14 +411,7 @@ fn specific_package_path(
         return Ok(repo_root.to_path_buf());
     }
 
-    let graph = package_graph.ok_or_else(|| {
-        miette::miette!(
-            "unknown package '{}' in dependency pattern '{}'",
-            package_name,
-            pattern
-        )
-    })?;
-    graph
+    package_graph
         .node(package_name)
         .map(|node| node.path.clone())
         .map_err(|_| {
@@ -355,28 +425,36 @@ fn specific_package_path(
 
 fn collect_dep_pairs_for_package(
     lockfile: &dyn luchta_lockfiles::Lockfile,
+    package_graph: &PackageGraph,
     package_path: &Path,
-    workspace_names: &BTreeSet<String>,
-    workspace_paths: &BTreeSet<String>,
     name: &str,
     version: &str,
+    replacement: Option<&str>,
     pairs: &mut BTreeSet<(String, String)>,
 ) -> Result<()> {
-    if should_skip_dependency_spec(name, version, workspace_names, workspace_paths) {
-        return Ok(());
-    }
-
-    let Some(resolved) = lockfile
-        .resolve_package(&package_path.to_string_lossy(), name, version)
-        .into_diagnostic()?
-    else {
+    let resolved = lockfile
+        .resolve_replaced(&package_path.to_string_lossy(), name, version, replacement)
+        .into_diagnostic()?;
+    let Some(resolved) = resolved else {
         return Ok(());
     };
 
     pairs.insert((name.to_owned(), resolved.lock_identity.clone()));
+    // Root `resolutions` apply below the selected package too, such as
+    // `"ext/leaf": "3.0.0"` replacing the `leaf` range `ext` records.
+    let edge_override = |parent: &str, name: &str, range: &str| {
+        package_graph
+            .dependency_override(parent, name, range)
+            .map(|found| match found {
+                ResolutionOverride::Workspace(_) => EdgeOverride::Workspace,
+                ResolutionOverride::Replacement(replacement) => {
+                    EdgeOverride::Replacement(replacement)
+                }
+            })
+    };
     pairs.extend(
         lockfile
-            .transitive_dependencies(&resolved.key)
+            .transitive_dependencies_with(name, &resolved, &edge_override)
             .into_diagnostic()?,
     );
 
@@ -406,19 +484,61 @@ pub fn build_current_state<'a>(
     }
 }
 
+/// Returns whether the lockfile shows a declaration that names a workspace
+/// was installed from outside the project. Yarn links a workspace only when
+/// its version satisfies the range, so next to a local `has-flag@1.0.0`,
+/// both `hf: npm:has-flag@^4` and a plain `has-flag: ^4` install the
+/// registry package, which must be hashed like any other. The name can
+/// enter the closure through another package's edge (such as `app`'s
+/// `hf1: npm:has-flag@^1`), so a plain range is checked too. Local protocols
+/// never resolve to the registry.
+fn installed_from_registry(
+    lockfile: &dyn luchta_lockfiles::Lockfile,
+    package_path: &Path,
+    name: &str,
+    version: &str,
+) -> bool {
+    !is_local_protocol(version)
+        && lockfile.resolves_outside_workspaces(&package_path.to_string_lossy(), name, version)
+}
+
+/// Specifiers Yarn resolves to a directory on disk rather than a package it
+/// downloads; there is nothing in the lockfile worth hashing for them.
+fn is_local_protocol(version: &str) -> bool {
+    ["workspace:", "link:", "portal:", "file:"]
+        .iter()
+        .any(|protocol| version.starts_with(protocol))
+}
+
+/// Replacement specifiers Yarn links in place with nothing in the lockfile
+/// to hash. A `portal:` is linked too, but Yarn resolves its dependencies
+/// and records them under its entry, so it's hashed like `file:`.
+fn is_linked_directory(replacement: &str) -> bool {
+    ["workspace:", "link:"]
+        .iter()
+        .any(|protocol| replacement.starts_with(protocol))
+}
+
 fn should_skip_dependency_spec(
     name: &str,
     version: &str,
     workspace_names: &BTreeSet<String>,
     workspace_paths: &BTreeSet<String>,
 ) -> bool {
-    version.starts_with("workspace:")
-        || version.starts_with("link:")
-        || version.starts_with("portal:")
-        || version.starts_with("file:")
+    // `"@example/a": "npm:lodash@4"` installs lodash even when `@example/a`
+    // is a workspace, so an explicit alias decides by its target alone.
+    if let Some(target) = explicit_npm_alias_target(version) {
+        return workspace_names.contains(target);
+    }
+    is_local_protocol(version)
         || workspace_names.contains(name)
+        || npm_alias_target(version).is_some_and(|target| workspace_names.contains(target))
         || workspace_paths.iter().any(|path| version.contains(path))
 }
+
+#[cfg(test)]
+#[path = "cache_ctx_resolution_tests.rs"]
+mod resolution_tests;
 
 #[cfg(test)]
 mod tests {
@@ -511,8 +631,10 @@ left-pad@^1.0.0:
         let base = parse_lockfile_content(BERRY_CHECKSUM_FIXTURE);
         let changed = BERRY_CHECKSUM_FIXTURE.replace(checksum, "10/changed");
         let head = parse_lockfile_content(&changed);
-        let base_pairs = gather_pkg_dep_pairs(&package, None, &base).expect("base pairs");
-        let head_pairs = gather_pkg_dep_pairs(&package, None, &head).expect("head pairs");
+        let base_pairs =
+            gather_pkg_dep_pairs(&package, &lone_graph(&package), &base).expect("base pairs");
+        let head_pairs =
+            gather_pkg_dep_pairs(&package, &lone_graph(&package), &head).expect("head pairs");
 
         assert_eq!(base_pairs.len(), 2);
         assert_eq!(head_pairs.len(), 2);
@@ -574,7 +696,7 @@ left-pad@^1.0.0:
         let dir = TempDir::new().unwrap();
         let package = make_package(dir.path());
         write_package_json(dir.path(), "{}\n");
-        let pairs = gather_pkg_dep_pairs(&package, None, &LockfileState::Absent)
+        let pairs = gather_pkg_dep_pairs(&package, &lone_graph(&package), &LockfileState::Absent)
             .expect("absent lockfile should not error");
         assert!(pairs.is_empty());
     }
@@ -584,8 +706,12 @@ left-pad@^1.0.0:
         let dir = TempDir::new().unwrap();
         let package = make_package(dir.path());
         write_package_json(dir.path(), "{}\n");
-        let err = gather_pkg_dep_pairs(&package, None, &LockfileState::Failed("boom".into()))
-            .expect_err("failed lockfile should error");
+        let err = gather_pkg_dep_pairs(
+            &package,
+            &lone_graph(&package),
+            &LockfileState::Failed("boom".into()),
+        )
+        .expect_err("failed lockfile should error");
         assert!(format!("{err}").contains("boom"));
     }
 
@@ -617,7 +743,7 @@ left-pad@^1.0.0:
 
         let selected = select_dependency_roots(
             &source,
-            Some(&graph),
+            &graph,
             source_dir.path(),
             &["^chalk".to_string()],
             &[("left-pad".to_string(), "^1.0.0".to_string())],
@@ -635,6 +761,7 @@ left-pad@^1.0.0:
     fn select_dependency_roots_default_parity_matches_source_dependencies() {
         let dir = TempDir::new().unwrap();
         let package = make_package(dir.path());
+        write_package_json(dir.path(), "{}\n");
         let external_dependencies = vec![
             ("left-pad".to_string(), "^1.0.0".to_string()),
             ("chalk".to_string(), "^5.0.0".to_string()),
@@ -642,7 +769,7 @@ left-pad@^1.0.0:
 
         let selected = select_dependency_roots(
             &package,
-            None,
+            &lone_graph(&package),
             dir.path(),
             &["**/*".to_string()],
             &external_dependencies,
@@ -691,7 +818,7 @@ left-pad@^1.0.0:
 
         let selected = select_dependency_roots(
             &source,
-            Some(&graph),
+            &graph,
             source_dir.path(),
             &["^^*".to_string()],
             &[("left-pad".to_string(), "^1.0.0".to_string())],
@@ -726,8 +853,211 @@ left-pad@^1.0.0:
         assert!(should_skip_dependency_spec("foo", "1.0.0", &names, &paths));
     }
 
+    #[test]
+    fn should_skip_dependency_spec_skips_npm_alias_to_workspace_only() {
+        let names = BTreeSet::from(["@example/fork".to_owned()]);
+        let paths = BTreeSet::new();
+        assert!(should_skip_dependency_spec(
+            "upstream",
+            "npm:@example/fork@1.0.0",
+            &names,
+            &paths,
+        ));
+        assert!(!should_skip_dependency_spec(
+            "upstream",
+            "npm:@example/elsewhere@1.0.0",
+            &names,
+            &paths,
+        ));
+        // A workspace-named key aliased to an outside package is external.
+        assert!(!should_skip_dependency_spec(
+            "@example/fork",
+            "npm:lodash@4",
+            &names,
+            &paths,
+        ));
+        assert!(should_skip_dependency_spec(
+            "@example/fork",
+            "npm:^1.0.0",
+            &names,
+            &paths,
+        ));
+    }
+
+    /// Lockfile Yarn 4.14.1 writes when `hf: npm:has-flag@^4` sits beside a
+    /// local `has-flag@1.0.0` workspace: the alias installs the registry
+    /// package, so it is hashed, while `hf1: npm:has-flag@^1` links the
+    /// workspace and is not.
+    #[test]
+    fn gather_pkg_dep_pairs_hashes_alias_installed_from_registry() {
+        let root = TempDir::new().unwrap();
+        write_package_json(
+            root.path(),
+            r#"{"name":"root","private":true,"workspaces":["packages/*"]}"#,
+        );
+        let app_dir = root.path().join("packages/app");
+        let fork_dir = root.path().join("packages/fork");
+        fs::create_dir_all(&app_dir).unwrap();
+        fs::create_dir_all(&fork_dir).unwrap();
+        write_package_json(
+            &app_dir,
+            r#"{"name":"app","dependencies":{"hf":"npm:has-flag@^4","hf1":"npm:has-flag@^1"}}"#,
+        );
+        write_package_json(&fork_dir, r#"{"name":"has-flag","version":"1.0.0"}"#);
+        const LOCKFILE: &str = r#"__metadata:
+  version: 9
+  cacheKey: 10c0
+
+"app@workspace:packages/app":
+  version: 0.0.0-use.local
+  resolution: "app@workspace:packages/app"
+  dependencies:
+    hf: "npm:has-flag@^4"
+    hf1: "npm:has-flag@^1"
+
+"has-flag@workspace:packages/fork, hf1@npm:has-flag@^1":
+  version: 0.0.0-use.local
+  resolution: "has-flag@workspace:packages/fork"
+
+"hf@npm:has-flag@^4":
+  version: 4.0.0
+  resolution: "has-flag@npm:4.0.0"
+  checksum: 10c0/hf4
+"#;
+        fs::write(root.path().join("yarn.lock"), LOCKFILE).unwrap();
+        let app = PackageNode::new(PackageName::from("app"), app_dir);
+        let fork = PackageNode::new(PackageName::from("has-flag"), fork_dir);
+        let graph =
+            PackageGraph::build_for_workspace(vec![app.clone(), fork], root.path()).expect("graph");
+        assert!(graph
+            .dependencies_of(&PackageName::from("app"))
+            .expect("app deps")
+            .iter()
+            .any(|package| package.name.as_str() == "has-flag"));
+
+        let lockfile = parse_lockfile_content(LOCKFILE);
+        let pairs = gather_pkg_dep_pairs(&app, &graph, &lockfile).expect("pairs");
+
+        assert_eq!(pairs.len(), 1, "{pairs:?}");
+        assert_eq!(pairs[0].0, "hf");
+        assert!(pairs[0].1.starts_with("4.0.0"), "{pairs:?}");
+    }
+
+    /// Berry lockfile as Yarn writes it for the root manifest below: the
+    /// redirected `other-pkg` has no entry of its own, and `left-pad` is
+    /// keyed by its replacement. The stale `other-pkg@npm:^1.0.0` entry stands
+    /// in for a lockfile not yet updated, which must still not be hashed.
+    const RESOLUTIONS_LOCKFILE: &str = r#"__metadata:
+  version: 8
+  cacheKey: 10
+
+"app@workspace:packages/app":
+  version: 0.0.0-use.local
+  resolution: "app@workspace:packages/app"
+  dependencies:
+    left-pad: "npm:^1.0.0"
+    other-pkg: "npm:^1.0.0"
+
+"fork@workspace:packages/fork, other-pkg@workspace:packages/fork":
+  version: 0.0.0-use.local
+  resolution: "fork@workspace:packages/fork"
+
+"left-pad@npm:1.3.0":
+  version: 1.3.0
+  resolution: "left-pad@npm:1.3.0"
+  checksum: 10/leftpad13
+
+"other-pkg@npm:^1.0.0":
+  version: 1.0.0
+  resolution: "other-pkg@npm:1.0.0"
+  checksum: 10/other1
+"#;
+
+    #[test]
+    fn gather_pkg_dep_pairs_applies_root_resolutions() {
+        let root = TempDir::new().unwrap();
+        write_package_json(
+            root.path(),
+            r#"{"name":"root","private":true,"workspaces":["packages/*"],
+                "packageManager":"yarn@4.14.1",
+                "resolutions":{"other-pkg":"workspace:packages/fork","left-pad":"1.3.0"}}"#,
+        );
+        let app_dir = root.path().join("packages/app");
+        let fork_dir = root.path().join("packages/fork");
+        fs::create_dir_all(&app_dir).unwrap();
+        fs::create_dir_all(&fork_dir).unwrap();
+        write_package_json(
+            &app_dir,
+            r#"{"name":"app","dependencies":{"other-pkg":"^1.0.0","left-pad":"^1.0.0"}}"#,
+        );
+        write_package_json(&fork_dir, r#"{"name":"fork","version":"1.0.0"}"#);
+        let app = PackageNode::new(PackageName::from("app"), app_dir);
+        let fork = PackageNode::new(PackageName::from("fork"), fork_dir);
+        let graph =
+            PackageGraph::build_for_workspace(vec![app.clone(), fork], root.path()).expect("graph");
+
+        let lockfile = parse_lockfile_content(RESOLUTIONS_LOCKFILE);
+        let pairs = gather_pkg_dep_pairs(&app, &graph, &lockfile).expect("pairs");
+
+        assert_eq!(
+            pairs,
+            vec![(
+                "left-pad".to_string(),
+                "1.3.0 resolution=left-pad@npm:1.3.0 checksum=10/leftpad13".to_string()
+            )]
+        );
+    }
+
+    /// A root manifest without `name` isn't a graph node, but Yarn still
+    /// applies root `resolutions` to its own dependencies.
+    #[test]
+    fn gather_pkg_dep_pairs_applies_root_resolutions_to_unnamed_root() {
+        let root = TempDir::new().unwrap();
+        write_package_json(
+            root.path(),
+            r#"{"private":true,"workspaces":["packages/*"],
+                "dependencies":{"left-pad":"^1.0.0"},
+                "resolutions":{"left-pad":"1.3.0"}}"#,
+        );
+        let fork_dir = root.path().join("packages/fork");
+        fs::create_dir_all(&fork_dir).unwrap();
+        write_package_json(&fork_dir, r#"{"name":"fork","version":"1.0.0"}"#);
+        let fork = PackageNode::new(PackageName::from("fork"), fork_dir);
+        let graph =
+            PackageGraph::build_for_workspace(vec![fork.clone()], root.path()).expect("graph");
+
+        let lockfile = parse_lockfile_content(RESOLUTIONS_LOCKFILE);
+        let pairs = gather_pkg_dep_pairs_filtered(
+            &fork,
+            &graph,
+            root.path(),
+            &lockfile,
+            &["#left-pad".to_string()],
+        )
+        .expect("pairs");
+        // A root task gets a node that isn't in the graph.
+        let root_task = PackageNode::new(PackageName::from("root"), root.path().to_path_buf());
+        assert_eq!(
+            gather_pkg_dep_pairs(&root_task, &graph, &lockfile).expect("root pairs"),
+            pairs
+        );
+
+        assert_eq!(
+            pairs,
+            vec![(
+                "left-pad".to_string(),
+                "1.3.0 resolution=left-pad@npm:1.3.0 checksum=10/leftpad13".to_string()
+            )]
+        );
+    }
+
     fn make_package(path: &Path) -> PackageNode {
         PackageNode::new(PackageName::from("pkg"), path.to_path_buf())
+    }
+
+    /// A graph holding only `package`, rooted at its own directory.
+    fn lone_graph(package: &PackageNode) -> PackageGraph {
+        PackageGraph::build_for_workspace(vec![package.clone()], &package.path).expect("graph")
     }
 
     fn write_package_json(dir: &Path, contents: &str) {
@@ -767,11 +1097,12 @@ chalk@^5.0.0:
         fs::write(dir.path().join("yarn.lock"), lockfile_content).unwrap();
 
         let lockfile_state = load_lockfile_state(dir.path());
-        let pairs_unfiltered = gather_pkg_dep_pairs(&package, None, &lockfile_state)
-            .expect("gather unfiltered should succeed");
+        let pairs_unfiltered =
+            gather_pkg_dep_pairs(&package, &lone_graph(&package), &lockfile_state)
+                .expect("gather unfiltered should succeed");
         let pairs_default_filtered = gather_pkg_dep_pairs_filtered(
             &package,
-            None,
+            &lone_graph(&package),
             dir.path(),
             &lockfile_state,
             &["**/*".to_string()],
@@ -824,11 +1155,12 @@ chalk@^5.0.0:
         fs::write(dir.path().join("yarn.lock"), lockfile_content).unwrap();
 
         let lockfile_state = load_lockfile_state(dir.path());
-        let pairs_unfiltered = gather_pkg_dep_pairs(&package, None, &lockfile_state)
-            .expect("gather unfiltered should succeed");
+        let pairs_unfiltered =
+            gather_pkg_dep_pairs(&package, &lone_graph(&package), &lockfile_state)
+                .expect("gather unfiltered should succeed");
         let pairs_default_filtered = gather_pkg_dep_pairs_filtered(
             &package,
-            None,
+            &lone_graph(&package),
             dir.path(),
             &lockfile_state,
             &["**/*".to_string()],
@@ -900,7 +1232,7 @@ chalk@^5.0.0:
         let lockfile_state = load_lockfile_state(dir.path());
         let pairs_base = gather_pkg_dep_pairs_filtered(
             &package,
-            None,
+            &lone_graph(&package),
             dir.path(),
             &lockfile_state,
             &["left-pad".to_string()],
@@ -912,7 +1244,7 @@ chalk@^5.0.0:
         let lockfile_state_matched = load_lockfile_state(dir.path());
         let pairs_leftpad_bump = gather_pkg_dep_pairs_filtered(
             &package,
-            None,
+            &lone_graph(&package),
             dir.path(),
             &lockfile_state_matched,
             &["left-pad".to_string()],
@@ -928,7 +1260,7 @@ chalk@^5.0.0:
         let lockfile_state_unmatched = load_lockfile_state(dir.path());
         let pairs_chalk_bump = gather_pkg_dep_pairs_filtered(
             &package,
-            None,
+            &lone_graph(&package),
             dir.path(),
             &lockfile_state_unmatched,
             &["left-pad".to_string()],
@@ -989,7 +1321,7 @@ repeat-string@^3.0.0:
         let lockfile_state = load_lockfile_state(dir.path());
         let pairs_v300 = gather_pkg_dep_pairs_filtered(
             &package,
-            None,
+            &lone_graph(&package),
             dir.path(),
             &lockfile_state,
             &["left-pad".to_string()],
@@ -1001,7 +1333,7 @@ repeat-string@^3.0.0:
         let lockfile_state_v301 = load_lockfile_state(dir.path());
         let pairs_v301 = gather_pkg_dep_pairs_filtered(
             &package,
-            None,
+            &lone_graph(&package),
             dir.path(),
             &lockfile_state_v301,
             &["left-pad".to_string()],
@@ -1089,7 +1421,7 @@ repeat-string@^3.0.0:
         let lockfile_state = load_lockfile_state(dir.path());
         let pairs_v300 = gather_pkg_dep_pairs_filtered(
             &package,
-            None,
+            &lone_graph(&package),
             dir.path(),
             &lockfile_state,
             &["left-pad".to_string()],
@@ -1100,7 +1432,7 @@ repeat-string@^3.0.0:
         let lockfile_state_v301 = load_lockfile_state(dir.path());
         let pairs_v301 = gather_pkg_dep_pairs_filtered(
             &package,
-            None,
+            &lone_graph(&package),
             dir.path(),
             &lockfile_state_v301,
             &["left-pad".to_string()],
@@ -1167,7 +1499,7 @@ chalk@^5.0.0:
         // ^chalk selects chalk from upstream's package.json
         let pairs = gather_pkg_dep_pairs_filtered(
             &source,
-            Some(&graph),
+            &graph,
             source_dir.path(),
             &lockfile_state,
             &["^chalk".to_string()],
@@ -1252,7 +1584,7 @@ chalk@^5.0.0:
         // ^^glob selects glob from transitive upstream (upstream2/@repo/core)
         let pairs = gather_pkg_dep_pairs_filtered(
             &source,
-            Some(&graph),
+            &graph,
             source_dir.path(),
             &lockfile_state,
             &["^^glob".to_string()],
@@ -1309,7 +1641,7 @@ chalk@^5.0.0:
 
         let pairs = gather_pkg_dep_pairs_filtered(
             &package,
-            None,
+            &lone_graph(&package),
             dir.path(),
             &lockfile_state,
             &definition.dependencies,
@@ -1382,7 +1714,7 @@ chalk@^5.0.0:
 
         let pairs = gather_pkg_dep_pairs_filtered(
             &package,
-            None,
+            &lone_graph(&package),
             dir.path(),
             &lockfile_state,
             &definition.dependencies,

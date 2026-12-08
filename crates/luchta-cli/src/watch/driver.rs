@@ -33,7 +33,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::lockfile_watch::LockfileWatchState;
 use super::registry::dirty_packages_for_changes;
-use super::session::WatchSession;
+use super::session::{admission_probe, WatchSession};
 use super::watcher::{WatchBatch, WatcherHandle};
 use crate::build_lock;
 use crate::cli::OutputMode;
@@ -73,6 +73,21 @@ impl RecoveryRetry {
         self.consecutive_failures = 0;
         self.retry_at = None;
     }
+}
+
+/// State carried from one watch iteration to the next.
+#[derive(Debug, Default)]
+struct IterationState {
+    recovery_retry: RecoveryRetry,
+    /// Package graph from before the first structural rebuild whose changes
+    /// haven't been drained yet. Kept across recovery retries, which rebuild
+    /// again: diffing only against the latest rebuild would lose the packages
+    /// the first one rewired.
+    graph_baseline: Option<Arc<PackageGraph>>,
+    /// Packages selected for a cycle that `begin_cycle_if_caught_up` turned
+    /// away. What selected them (a rewired edge, a `yarn.lock` diff) is used
+    /// up when computed, so the retry adds them back.
+    requeued_affected: HashSet<PackageName>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -474,7 +489,7 @@ where
     let mut initial_lockfile_state = LockfileWatchState::new(workspace_root.as_ref());
     initial_lockfile_state.rebuild_baseline(
         &package_nodes,
-        Some(package_graph.as_ref()),
+        package_graph.as_ref(),
         workspace_root.as_ref(),
     );
     let lockfile_state = Arc::new(Mutex::new(initial_lockfile_state));
@@ -517,9 +532,9 @@ where
         return Ok(());
     }
 
-    let mut recovery_retry = RecoveryRetry::default();
+    let mut state = IterationState::default();
     loop {
-        if should_stop(run_one_iteration(context, &mut recovery_retry, signals).await?) {
+        if should_stop(run_one_iteration(context, &mut state, signals).await?) {
             return Ok(());
         }
     }
@@ -612,6 +627,9 @@ where
             }
             _ = context.wake.notified() => {
                 check_watcher_failure(context.pending)?;
+                if context.pending.has_changes() {
+                    admission_probe::change_while_waiting(context.session);
+                }
             }
             _ = &mut signals.shutdown => {
                 context.ui.shutting_down();
@@ -631,7 +649,7 @@ fn check_watcher_failure(pending: &PendingChanges) -> Result<()> {
 
 async fn run_one_iteration<F, G>(
     context: WatchIterationContext<'_>,
-    recovery_retry: &mut RecoveryRetry,
+    state: &mut IterationState,
     signals: &mut WatchSignals<F, G>,
 ) -> Result<WatchControl>
 where
@@ -655,7 +673,7 @@ where
     let rescan_pending = context.pending.take_rescan();
     let structural_pending = context.pending.take_structural();
     if structural_pending || rescan_pending {
-        let retry_delay = recovery_retry.remaining_delay();
+        let retry_delay = state.recovery_retry.remaining_delay();
         if !retry_delay.is_zero()
             && wait_for_watch_operation(context, signals, tokio::time::sleep(retry_delay))
                 .await?
@@ -665,6 +683,9 @@ where
         }
     }
     if structural_pending || rescan_pending {
+        state
+            .graph_baseline
+            .get_or_insert_with(|| context.session.current_package_graph());
         let Some(recovery) =
             wait_for_watch_operation(context, signals, recover_structural_watch_state(context))
                 .await?
@@ -672,7 +693,7 @@ where
             return Ok(WatchControl::Stop);
         };
         match recovery {
-            RecoveryOutcome::Complete => recovery_retry.reset(),
+            RecoveryOutcome::Complete => state.recovery_retry.reset(),
             RecoveryOutcome::Retry { requires_rescan } => {
                 // Reconciliation may have partially changed backend coverage. Retry the
                 // structure update and force a full scan once coverage is restored.
@@ -680,7 +701,7 @@ where
                 if rescan_pending || requires_rescan {
                     context.pending.mark_rescan();
                 }
-                let delay = recovery_retry.record_failure();
+                let delay = state.recovery_retry.record_failure();
                 watch_warning(&format!(
                     "workspace watch recovery will retry in {} ms",
                     delay.as_millis()
@@ -704,6 +725,7 @@ where
             .collect::<HashSet<_>>(),
         None => return Ok(WatchControl::Continue),
     };
+    let graph_before = state.graph_baseline.take();
 
     if rescan_pending {
         watch_warning(
@@ -728,6 +750,8 @@ where
             );
             return Ok(WatchControl::Continue);
         };
+        // The full selection covers anything an earlier requeue held back.
+        state.requeued_affected.clear();
         return run_cycle_with_status(
             context.session,
             cycle_request(&cycle_selection, None, context.config),
@@ -738,38 +762,8 @@ where
         )
         .await;
     }
-    // Only real changes to a task's declared inputs (verified by size/mtime, then
-    // content hash) — or new files matching a task's input globs — dirty a package.
-    // Cache outputs, restore staging dirs, and touch-only events are ignored, which
-    // is what breaks the watch rebuild loop (#161).
-    let mut affected = dirty_packages_for_changes(&context.session.task_watch_registry(), &changed);
-    let workspace_root = context.session.repo_root();
-    let lockfile_path = {
-        let state = context
-            .lockfile_state
-            .lock()
-            .expect("lockfile watch state mutex poisoned");
-        state.lockfile_path().to_path_buf()
-    };
-    let lockfile_changed = changed.iter().any(|path| path == &lockfile_path);
-    if lockfile_changed {
-        let packages = context.session.current_package_nodes();
-        let package_graph = context.session.current_package_graph();
-        let mut lockfile_state = context
-            .lockfile_state
-            .lock()
-            .expect("lockfile watch state mutex poisoned");
-        affected.extend(lockfile_state.affected_packages(
-            &packages,
-            Some(package_graph.as_ref()),
-            workspace_root.as_ref(),
-        ));
-        lockfile_state.rebuild_baseline(
-            &packages,
-            Some(package_graph.as_ref()),
-            workspace_root.as_ref(),
-        );
-    }
+    let mut affected = affected_packages_for_changes(&context, &changed, graph_before.as_deref());
+    affected.extend(std::mem::take(&mut state.requeued_affected));
     if affected.is_empty() {
         context.ui.up_to_date();
         return Ok(WatchControl::Continue);
@@ -783,9 +777,10 @@ where
     // Package-only view: the watch affected set comes from per-task input dirty
     // tracking and dependency expansion, with no root-task input analysis, so
     // every root task keeps its bypass here.
-    let since_affected = SinceAffected::from_packages(affected);
+    let since_affected = SinceAffected::from_packages(affected.clone());
     let cycle_selection = context.selection.as_task_selection();
     let cache_dir = resolve_cache_dir(context.session.repo_root().as_ref());
+    admission_probe::lock_wait(context.session);
     let Some(lock) =
         wait_for_watch_operation(context, signals, build_lock::acquire(&cache_dir)).await?
     else {
@@ -795,12 +790,14 @@ where
         return Ok(WatchControl::Stop);
     };
     let Some(cancel) = begin_cycle_if_caught_up(context.active_cycle, context.pending) else {
+        admission_probe::requeue(context.session);
         requeue_processed_changes(
             context.pending,
             &changed,
             structural_pending,
             rescan_pending,
         );
+        state.requeued_affected = affected;
         return Ok(WatchControl::Continue);
     };
     run_cycle_with_status(
@@ -837,6 +834,88 @@ where
     }
 
     Ok(true)
+}
+
+/// Returns the packages a batch of changes dirties.
+///
+/// Only real changes to a task's declared inputs (verified by size/mtime, then
+/// content hash) — or new files matching a task's input globs — dirty a package.
+/// Cache outputs, restore staging dirs, and touch-only events are ignored, which
+/// is what breaks the watch rebuild loop (#161). A `yarn.lock` edit adds the
+/// packages whose resolved dependencies changed. After a structural rebuild,
+/// `graph_before` is the graph it replaced: packages whose edges changed are
+/// added too, since a root `resolutions` edit rewires them without touching
+/// any task input.
+fn affected_packages_for_changes(
+    context: &WatchIterationContext<'_>,
+    changed: &HashSet<PathBuf>,
+    graph_before: Option<&PackageGraph>,
+) -> HashSet<PackageName> {
+    let mut affected = dirty_packages_for_changes(&context.session.task_watch_registry(), changed);
+    affected.extend(rewired_packages(context, graph_before));
+    affected.extend(lockfile_affected_packages(context, changed));
+    affected
+}
+
+/// Packages whose direct workspace edges differ from `graph_before`.
+fn rewired_packages(
+    context: &WatchIterationContext<'_>,
+    graph_before: Option<&PackageGraph>,
+) -> HashSet<PackageName> {
+    // Cloning the current graph is only worth it when there is one to compare.
+    graph_before
+        .map(|before| {
+            packages_with_changed_dependencies(before, &context.session.current_package_graph())
+        })
+        .unwrap_or_default()
+}
+
+/// Packages whose resolved dependencies changed when `yarn.lock` or the root
+/// manifest (its `resolutions`) is in `changed`; also moves the lockfile
+/// baseline forward.
+fn lockfile_affected_packages(
+    context: &WatchIterationContext<'_>,
+    changed: &HashSet<PathBuf>,
+) -> HashSet<PackageName> {
+    // A poisoned lock only means an earlier holder panicked. Its baseline may
+    // be stale, which can over-report affected packages once; it is rebuilt
+    // below either way.
+    let mut lockfile_state = context
+        .lockfile_state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !lockfile_state.needs_recheck(changed) {
+        return HashSet::new();
+    }
+    let workspace_root = context.session.repo_root();
+    let packages = context.session.current_package_nodes();
+    let package_graph = context.session.current_package_graph();
+    lockfile_state.advance(&packages, package_graph.as_ref(), workspace_root.as_ref())
+}
+
+/// Returns packages present in both graphs whose direct workspace
+/// dependencies differ, so their `^` tasks run against the new edges.
+fn packages_with_changed_dependencies(
+    before: &PackageGraph,
+    after: &PackageGraph,
+) -> HashSet<PackageName> {
+    let dependency_names = |graph: &PackageGraph, name: &PackageName| {
+        graph.dependencies_of(name).ok().map(|dependencies| {
+            dependencies
+                .into_iter()
+                .map(|package| package.name.clone())
+                .collect::<HashSet<_>>()
+        })
+    };
+    after
+        .as_graph()
+        .node_weights()
+        .filter(|package| {
+            dependency_names(before, &package.name)
+                .is_some_and(|old| Some(old) != dependency_names(after, &package.name))
+        })
+        .map(|package| package.name.clone())
+        .collect()
 }
 
 fn expand_affected_with_dependents(
@@ -1547,6 +1626,54 @@ mod tests {
                 PackageName::new("app".to_owned()),
             ])
         );
+    }
+
+    #[test]
+    fn packages_with_changed_dependencies_reports_rewired_packages_only() {
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        let repo_root = temp_dir.path();
+        let write = |relative: &str, contents: &str| {
+            let path = repo_root.join(relative);
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("create dir");
+            std::fs::write(path, contents).expect("write manifest");
+        };
+        write("packages/fork/package.json", r#"{"name":"fork"}"#);
+        write("packages/lib/package.json", r#"{"name":"lib"}"#);
+        write(
+            "packages/app/package.json",
+            r#"{"name":"app","dependencies":{"other-pkg":"^1.0.0","lib":"*"}}"#,
+        );
+        write(
+            "packages/new/package.json",
+            r#"{"name":"new","dependencies":{"lib":"*"}}"#,
+        );
+        let node = |name: &str| {
+            luchta_workspace::PackageNode::new(
+                PackageName::new(name.to_owned()),
+                repo_root.join("packages").join(name),
+            )
+        };
+        let graph = |names: &[&str]| {
+            PackageGraph::build_for_workspace(
+                names.iter().map(|name| node(name)).collect(),
+                repo_root,
+            )
+            .expect("build package graph")
+        };
+
+        write("package.json", r#"{"name":"root"}"#);
+        let before = graph(&["fork", "lib", "app"]);
+        write(
+            "package.json",
+            r#"{"name":"root","packageManager":"yarn@4.14.1","resolutions":{"other-pkg":"workspace:packages/fork"}}"#,
+        );
+        let after = graph(&["fork", "lib", "app", "new"]);
+
+        assert_eq!(
+            packages_with_changed_dependencies(&before, &after),
+            HashSet::from([PackageName::new("app".to_owned())])
+        );
+        assert!(packages_with_changed_dependencies(&after, &after).is_empty());
     }
 
     #[test]

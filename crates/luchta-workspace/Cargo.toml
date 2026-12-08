@@ -16,6 +16,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 globset = { workspace = true }
 walkdir = { workspace = true }
+luchta-lockfiles = { path = "../luchta-lockfiles" }
 luchta-types = { path = "../luchta-types" }
 luchta-glob = { path = "../luchta-glob" }
 

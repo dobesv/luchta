@@ -33,8 +33,8 @@ pub(crate) fn packages_with_changed_dep_closures<'a>(
         .into_iter()
         .filter(|package| {
             match (
-                gather_pkg_dep_pairs(package, Some(package_graph), base),
-                gather_pkg_dep_pairs(package, Some(package_graph), head),
+                gather_pkg_dep_pairs(package, package_graph, base),
+                gather_pkg_dep_pairs(package, package_graph, head),
             ) {
                 (Ok(mut base_pairs), Ok(mut head_pairs)) => {
                     base_pairs.sort();

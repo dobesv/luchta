@@ -647,3 +647,82 @@ async fn lockfile_change_reruns_only_affected_package() {
 
     harness.shutdown().await;
 }
+
+/// Initial cycle builds both packages once and `app` has no workspace edge.
+async fn start_unwired_dependency_watch() -> E2eHarness {
+    let harness = E2eHarness::start_with_workspace(write_unwired_dependency_workspace).await;
+    harness.wait_for_completed_cycles(1).await;
+    assert_eq!(read_marker_count_for(&harness.workspace_root, "app"), 1);
+    assert!(harness.app_dependency_names().is_empty());
+    harness
+}
+
+async fn wait_for_app_rerun(harness: &E2eHarness) {
+    harness
+        .wait_until(
+            Duration::from_secs(10),
+            || "timed out waiting for rewired app to rerun".to_string(),
+            || read_marker_count_for(&harness.workspace_root, "app") >= 2,
+        )
+        .await;
+}
+
+#[tokio::test]
+async fn resolutions_rewire_reruns_rewired_package() {
+    let harness = start_unwired_dependency_watch().await;
+
+    harness.rewire_app_to_api().await;
+    wait_for_app_rerun(&harness).await;
+
+    assert_eq!(harness.app_dependency_names(), vec!["api".to_string()]);
+    harness.shutdown().await;
+}
+
+/// A change landing between the drain and cycle admission makes
+/// `begin_cycle_if_caught_up` requeue the batch. The retry rebuilds the graph
+/// again and finds no rewired edge against the already rewired graph, so the
+/// rerun depends on `requeued_affected` carrying `app` across the requeue.
+#[tokio::test]
+async fn resolutions_rewire_reruns_rewired_package_after_requeue() {
+    let harness = start_unwired_dependency_watch().await;
+
+    let parked = harness.park_next_cycle().await;
+    harness.rewire_app_to_api().await;
+    harness.requeue_parked_cycle(parked).await;
+
+    wait_for_app_rerun(&harness).await;
+    assert_eq!(harness.app_dependency_names(), vec!["api".to_string()]);
+    harness.shutdown().await;
+}
+
+/// The `yarn.lock` diff moves its baseline forward when computed, so a
+/// requeued batch would find no change on retry; `requeued_affected` carries
+/// the selected packages over instead.
+#[tokio::test]
+async fn lockfile_change_reruns_affected_package_after_requeue() {
+    let harness = E2eHarness::start_two_package_lockfile().await;
+    harness.wait_for_jobs(1).await;
+    harness.release_first_cycle();
+    harness.wait_for_completed_cycles(1).await;
+    assert_eq!(read_marker_count_for(&harness.workspace_root, "a"), 1);
+
+    let parked = harness.park_next_cycle().await;
+    std::fs::write(
+        harness.workspace_root.join("yarn.lock"),
+        two_package_lockfile_contents("1.1.0", "4.0.0"),
+    )
+    .expect("rewrite yarn.lock");
+    harness.send_lockfile_change().await;
+    harness.requeue_parked_cycle(parked).await;
+
+    harness
+        .wait_until(
+            Duration::from_secs(10),
+            || "timed out waiting for package a rerun after requeue".to_string(),
+            || read_marker_count_for(&harness.workspace_root, "a") >= 2,
+        )
+        .await;
+    assert_eq!(read_marker_count_for(&harness.workspace_root, "b"), 1);
+    assert_eq!(harness.requeue_count(), 1);
+    harness.shutdown().await;
+}

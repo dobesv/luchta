@@ -104,10 +104,7 @@ pub(crate) fn build_live_task_state(
     };
     let package_dependencies = gather_pkg_dep_pairs_filtered(
         package,
-        package_context
-            .node
-            .is_some()
-            .then_some(context.package_graph.as_ref()),
+        context.package_graph.as_ref(),
         context.workspace_root,
         context.lockfile_state,
         &task_definition.dependencies,

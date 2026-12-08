@@ -88,7 +88,7 @@ See the [Project Automation (xtask)](#project-automation-xtask) section for more
 The project is organized into a multi-crate Cargo workspace under `crates/`:
 
 - `luchta-types`: Shared types such as `PackageName`, `TaskId`, and `TaskDefinition`.
-- `luchta-lockfiles`: `Lockfile` trait abstraction and Yarn v1 implementation.
+- `luchta-lockfiles`: `Lockfile` trait abstraction and Yarn v1 / Yarn Berry implementations.
 - `luchta-workspace`: Workspace discovery and Package Graph construction.
 - `luchta-engine`: Task Graph construction and the weighted task executor.
 - `luchta-cli`: Entry point, `clap` CLI, and executable config script loading.
@@ -997,6 +997,12 @@ Luchta supports flexible dependency definitions:
 - `task`: Same-scope task. Inside a package task, targets the same package; inside a `#task`, targets the top-level.
 - `pkg#task`: Specific package and task.
 - `#task`: Specific top-level (workspace root) task.
+
+Upstream (`^`/`^^`) edges follow `dependencies` and `devDependencies` (not
+`peerDependencies` or `optionalDependencies`), including `npm:`/`workspace:`
+aliases and root `resolutions` redirects to local workspaces. Redirects inside
+third-party packages are traced through `yarn.lock` for Yarn Berry workspaces
+(Yarn 1 handles direct manifest dependencies only).
 
 
 ### Environment Variables

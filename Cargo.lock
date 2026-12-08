@@ -3013,6 +3013,7 @@ version = "0.3.11"
 dependencies = [
  "globset",
  "luchta-glob",
+ "luchta-lockfiles",
  "luchta-types",
  "petgraph 0.8.3",
  "serde",
