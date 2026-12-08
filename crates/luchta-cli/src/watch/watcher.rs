@@ -30,7 +30,8 @@ use notify_debouncer_full::NoCache as WatcherCache;
 #[cfg(not(target_os = "macos"))]
 use notify_debouncer_full::RecommendedCache as WatcherCache;
 use notify_debouncer_full::{
-    new_debouncer_opt, DebounceEventHandler, DebounceEventResult, DebouncedEvent, Debouncer,
+    new_debouncer_opt, Config as DebouncerConfig, DebounceEventHandler, DebounceEventResult,
+    DebouncedEvent, Debouncer,
 };
 use thiserror::Error;
 use tokio::sync::{mpsc, oneshot, Notify};
@@ -738,13 +739,18 @@ fn backend_error_batch(errors: Vec<notify::Error>) -> WatchBatch {
 }
 
 fn is_terminal_backend_error(error: &notify::Error) -> bool {
+    // `ErrorKind` is non-exhaustive: treat kinds added later as terminal, so the
+    // watcher fails loudly instead of rescanning against a backend that may never
+    // deliver another event.
     match &error.kind {
-        notify::ErrorKind::Generic(_)
-        | notify::ErrorKind::MaxFilesWatch
-        | notify::ErrorKind::InvalidConfig(_) => true,
         notify::ErrorKind::Io(_)
         | notify::ErrorKind::PathNotFound
         | notify::ErrorKind::WatchNotFound => false,
+        notify::ErrorKind::Generic(_)
+        | notify::ErrorKind::MaxFilesWatch
+        | notify::ErrorKind::InvalidConfig(_)
+        | notify::ErrorKind::WatchStartFailed
+        | _ => true,
     }
 }
 
@@ -778,11 +784,11 @@ fn create_debouncer(
     event_handler: impl DebounceEventHandler,
 ) -> notify::Result<Debouncer<RecommendedWatcher, WatcherCache>> {
     new_debouncer_opt::<_, RecommendedWatcher, WatcherCache>(
-        timeout,
-        None,
+        DebouncerConfig::default()
+            .with_timeout(timeout)
+            .with_notify_config(watcher_config()),
         event_handler,
         WatcherCache::new(),
-        watcher_config(),
     )
 }
 
