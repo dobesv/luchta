@@ -137,13 +137,13 @@ serde-sarif = "0.8.0"
 url = "2.5.8"
 
 # tsrs crates are unpublished. Keep all crates at this exact upstream revision.
-tsrs_ast = { git = "https://github.com/oxc-project/tsrs.git", rev = "cb2d7948f3686cba8448963a5147b0840bb53e5e" }
-tsrs_compiler = { git = "https://github.com/oxc-project/tsrs.git", rev = "cb2d7948f3686cba8448963a5147b0840bb53e5e" }
-tsrs_core = { git = "https://github.com/oxc-project/tsrs.git", rev = "cb2d7948f3686cba8448963a5147b0840bb53e5e" }
-tsrs_diagnostics = { git = "https://github.com/oxc-project/tsrs.git", rev = "cb2d7948f3686cba8448963a5147b0840bb53e5e" }
-tsrs_module = { git = "https://github.com/oxc-project/tsrs.git", rev = "cb2d7948f3686cba8448963a5147b0840bb53e5e" }
-tsrs_tsoptions = { git = "https://github.com/oxc-project/tsrs.git", rev = "cb2d7948f3686cba8448963a5147b0840bb53e5e" }
-tsrs_vfs = { git = "https://github.com/oxc-project/tsrs.git", rev = "cb2d7948f3686cba8448963a5147b0840bb53e5e" }
+tsrs_ast = { git = "https://github.com/oxc-project/tsrs.git", rev = "3ce815c38ce93a1749422cf84d0d0b3232d44a7e" }
+tsrs_compiler = { git = "https://github.com/oxc-project/tsrs.git", rev = "3ce815c38ce93a1749422cf84d0d0b3232d44a7e" }
+tsrs_core = { git = "https://github.com/oxc-project/tsrs.git", rev = "3ce815c38ce93a1749422cf84d0d0b3232d44a7e" }
+tsrs_diagnostics = { git = "https://github.com/oxc-project/tsrs.git", rev = "3ce815c38ce93a1749422cf84d0d0b3232d44a7e" }
+tsrs_module = { git = "https://github.com/oxc-project/tsrs.git", rev = "3ce815c38ce93a1749422cf84d0d0b3232d44a7e" }
+tsrs_tsoptions = { git = "https://github.com/oxc-project/tsrs.git", rev = "3ce815c38ce93a1749422cf84d0d0b3232d44a7e" }
+tsrs_vfs = { git = "https://github.com/oxc-project/tsrs.git", rev = "3ce815c38ce93a1749422cf84d0d0b3232d44a7e" }
 
 # swc pinned exact — SWC breaks public API on minor bumps. See plan note a394e139 (probe).
 swc_core = { version = "=80.0.1", features = ["base_module", "common", "ecma_ast", "ecma_parser", "ecma_helpers_inline"] }
