@@ -382,7 +382,6 @@ mod tests {
     use super::*;
     use crate::shared::tests::write_fixture;
     use crate::shared::{open_shared_paths, write_outputs_blob};
-    use filetime::FileTime;
     use std::sync::Arc;
     use std::thread;
     use tempfile::{tempdir, TempDir};
@@ -864,7 +863,7 @@ mod tests {
     }
 
     fn set_mtime(path: &Path, modified: SystemTime) {
-        let seconds = modified.duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
-        filetime::set_file_mtime(path, FileTime::from_unix_time(seconds, 0)).unwrap();
+        let file = std::fs::File::options().write(true).open(path).unwrap();
+        file.set_modified(modified).unwrap();
     }
 }
