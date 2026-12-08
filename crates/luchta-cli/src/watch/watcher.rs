@@ -287,12 +287,12 @@ impl WatcherHandle {
     pub async fn reconcile_watch_roots(
         &self,
         workspace_root: &Path,
-        _packages: &[PackageNode],
+        packages: &[PackageNode],
     ) -> Result<(), WatcherError> {
         let workspace_root = workspace_root.to_path_buf();
+        let package_dirs = package_dirs(packages);
         let (next_filter, desired_dirs) = run_backend_job(&self.backend_jobs, move || {
-            let workspace_root = canonicalize_workspace_root(&workspace_root)?;
-            prepare_watch_state(&workspace_root)
+            prepare_watch_state_for_packages(&workspace_root, &package_dirs)
         })
         .await??;
         let debouncer = self.debouncer.clone();
@@ -427,15 +427,21 @@ impl WatchBatch {
     }
 }
 
+/// Starts watching `workspace_root`. `packages` are the session's current
+/// workspace members; in-place edits to their `package.json` mark a batch
+/// structural so the driver rebuilds the package graph.
 pub async fn spawn_watcher(
     workspace_root: &Path,
+    packages: &[PackageNode],
     debounce_ms: u64,
 ) -> Result<(WatcherHandle, mpsc::Receiver<WatchBatch>), WatcherError> {
     let workspace_root = workspace_root.to_path_buf();
-    let initialized =
-        tokio::task::spawn_blocking(move || initialize_watcher(&workspace_root, debounce_ms))
-            .await
-            .map_err(WatcherError::BackendTask)??;
+    let package_dirs = package_dirs(packages);
+    let initialized = tokio::task::spawn_blocking(move || {
+        initialize_watcher(&workspace_root, &package_dirs, debounce_ms)
+    })
+    .await
+    .map_err(WatcherError::BackendTask)??;
     let WatcherInitialization {
         debouncer,
         watched_dirs,
@@ -477,10 +483,11 @@ pub async fn spawn_watcher(
 
 fn initialize_watcher(
     workspace_root: &Path,
+    package_dirs: &[PathBuf],
     debounce_ms: u64,
 ) -> Result<WatcherInitialization, WatcherError> {
-    let workspace_root = canonicalize_workspace_root(workspace_root)?;
-    let (ignore_filter, initial_dirs) = prepare_watch_state(&workspace_root)?;
+    let (ignore_filter, initial_dirs) =
+        prepare_watch_state_for_packages(workspace_root, package_dirs)?;
     let ignore_filter = Arc::new(RwLock::new(ignore_filter));
     let (raw_tx, raw_rx) = mpsc::channel(DEFAULT_CHANNEL_CAPACITY);
     let raw_overflowed = Arc::new(AtomicBool::new(false));
@@ -536,6 +543,61 @@ fn canonicalize_workspace_root(workspace_root: &Path) -> Result<PathBuf, Watcher
             path: workspace_root.to_path_buf(),
             source,
         })
+}
+
+fn package_dirs(packages: &[PackageNode]) -> Vec<PathBuf> {
+    packages
+        .iter()
+        .map(|package| package.path.clone())
+        .collect()
+}
+
+/// Canonicalizes the root, scans it, and records the member manifests the
+/// returned filter treats as package-graph inputs.
+fn prepare_watch_state_for_packages(
+    workspace_root: &Path,
+    package_dirs: &[PathBuf],
+) -> Result<(IgnoreFilter, HashSet<PathBuf>), WatcherError> {
+    let workspace_root = canonicalize_workspace_root(workspace_root)?;
+    let (mut filter, dirs) = prepare_watch_state(&workspace_root)?;
+    filter.member_manifests = member_manifest_paths(package_dirs);
+    Ok((filter, dirs))
+}
+
+/// Event paths are under the canonical workspace root, so member directories
+/// are canonicalized the same way before `package.json` is appended.
+fn member_manifest_paths(package_dirs: &[PathBuf]) -> HashSet<PathBuf> {
+    let mut manifests = HashSet::new();
+    for dir in package_dirs
+        .iter()
+        .filter_map(|dir| canonical_member_dir(dir))
+    {
+        let manifest = dir.join("package.json");
+        // A symlinked manifest reports in-place edits under its target's path.
+        // A missing file or a failed resolve keeps just the directory-join path.
+        if let Ok(target) = manifest.canonicalize() {
+            manifests.insert(target);
+        }
+        manifests.insert(manifest);
+    }
+    manifests
+}
+
+/// A member directory that no longer exists is skipped quietly: the rebuild
+/// its removal triggers refreshes the member set. Any other failure leaves
+/// that member's manifest edits non-structural, so it is reported.
+fn canonical_member_dir(dir: &Path) -> Option<PathBuf> {
+    match dir.canonicalize() {
+        Ok(dir) => Some(dir),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => {
+            eprintln!(
+                "[watch] warning: failed to resolve package directory '{}'; in-place edits to its package.json won't rebuild the package graph: {error}",
+                dir.display()
+            );
+            None
+        }
+    }
 }
 
 fn spawn_bridge_task(params: BridgeTaskParams) -> JoinHandle<()> {
@@ -824,15 +886,15 @@ fn record_changed_path(
     if ignore_filter.should_ignore(&path) {
         return;
     }
-    batch.structural |= is_structural_path(kind, &path)
-        || is_package_graph_input(&ignore_filter.workspace_root, &path);
+    batch.structural |=
+        is_structural_path(kind, &path) || ignore_filter.is_package_graph_input(&path);
     batch.changed_paths.insert(path);
 }
 
 /// Root files the package graph reads beyond workspace manifests: root
 /// `resolutions` in `package.json` and the redirects `yarn.lock` resolves.
 /// Editing them in place can add or drop edges, so the graph is rebuilt.
-fn is_package_graph_input(workspace_root: &Path, path: &Path) -> bool {
+fn is_root_package_graph_input(workspace_root: &Path, path: &Path) -> bool {
     path.parent() == Some(workspace_root)
         && path
             .file_name()
@@ -897,9 +959,19 @@ fn is_always_ignored(workspace_root: &Path, path: &Path) -> bool {
 struct IgnoreFilter {
     workspace_root: PathBuf,
     gitignores: Vec<(PathBuf, Gitignore)>,
+    /// `package.json` paths of the session's current workspace members.
+    member_manifests: HashSet<PathBuf>,
 }
 
 impl IgnoreFilter {
+    /// Member manifests feed package nodes and graph edges (`dependencies`,
+    /// `devDependencies`, `scripts`, `name`), so an in-place edit to one needs
+    /// the same rebuild as the root manifest and lockfile.
+    fn is_package_graph_input(&self, path: &Path) -> bool {
+        self.member_manifests.contains(path)
+            || is_root_package_graph_input(&self.workspace_root, path)
+    }
+
     #[cfg(any(target_os = "macos", test))]
     fn new(workspace_root: &Path) -> Result<Self, WatcherError> {
         Self::scan(workspace_root, false).map(|(filter, _)| filter)
@@ -915,6 +987,7 @@ impl IgnoreFilter {
                 workspace_root.to_path_buf(),
                 build_root_ignore_matcher(workspace_root)?,
             )],
+            member_manifests: HashSet::new(),
         };
         let mut watch_dirs = HashSet::new();
         let mut pending_dirs = vec![workspace_root.to_path_buf()];
@@ -974,6 +1047,7 @@ impl IgnoreFilter {
         Ok(Self {
             workspace_root: workspace_root.clone(),
             gitignores: vec![(workspace_root, root_matcher)],
+            member_manifests: HashSet::new(),
         })
     }
 
@@ -1284,15 +1358,40 @@ fn register_created_directories(
     warnings
 }
 
+/// Classifies in-place content edits to `paths` the way the live watcher
+/// would for a session whose members are `packages`, so driver tests that use
+/// [`WatcherHandle::noop`] still exercise the real structural decision.
+#[cfg(test)]
+pub(crate) fn data_edit_batch_for_test(
+    workspace_root: &Path,
+    packages: &[PackageNode],
+    paths: Vec<PathBuf>,
+) -> Result<WatchBatch, WatcherError> {
+    let (filter, _) = prepare_watch_state_for_packages(workspace_root, &package_dirs(packages))?;
+    let event = notify::Event {
+        kind: EventKind::Modify(ModifyKind::Data(notify::event::DataChange::Content)),
+        paths,
+        attrs: Default::default(),
+    };
+    Ok(collect_watch_batch(
+        &filter,
+        vec![DebouncedEvent {
+            event,
+            time: std::time::Instant::now(),
+        }],
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         backend_error_batch, collect_watch_batch, create_debouncer, created_directories,
-        discover_watch_dirs, pending_watch_dirs, reconcile_watched_dirs, spawn_bridge_task,
-        spawn_watcher, watcher_config, BridgeTaskParams, DebouncedEvent, IgnoreFilter,
-        RawEventForwarder, RawWatchMessage, WatchBatch, WatcherCache, WatcherError,
-        DEFAULT_DEBOUNCE_MS,
+        discover_watch_dirs, pending_watch_dirs, prepare_watch_state_for_packages,
+        reconcile_watched_dirs, spawn_bridge_task, spawn_watcher, watcher_config, BridgeTaskParams,
+        DebouncedEvent, IgnoreFilter, RawEventForwarder, RawWatchMessage, WatchBatch, WatcherCache,
+        WatcherError, DEFAULT_DEBOUNCE_MS,
     };
+    use luchta_workspace::PackageNode;
     use notify::event::{AccessKind, AccessMode, CreateKind, Flag, ModifyKind};
     use notify::{Event, EventKind, EventKindMask, RecommendedWatcher};
     use notify_debouncer_full::Debouncer;
@@ -1494,7 +1593,7 @@ mod tests {
     async fn spawn_watcher_emits_absolute_changed_file_path() {
         let temp = tempdir().expect("create tempdir");
         let root = temp.path();
-        let (handle, mut rx) = spawn_watcher(root, DEFAULT_DEBOUNCE_MS)
+        let (handle, mut rx) = spawn_watcher(root, &[], DEFAULT_DEBOUNCE_MS)
             .await
             .expect("spawn watcher");
 
@@ -1514,7 +1613,7 @@ mod tests {
         let root = temp.path();
         let file_path = root.join("tsconfig.base.json");
         fs::write(&file_path, "{}\n").expect("write file");
-        let (handle, mut rx) = spawn_watcher(root, DEFAULT_DEBOUNCE_MS)
+        let (handle, mut rx) = spawn_watcher(root, &[], DEFAULT_DEBOUNCE_MS)
             .await
             .expect("spawn watcher");
 
@@ -1534,7 +1633,7 @@ mod tests {
     async fn spawn_watcher_filters_ignored_node_modules_paths() {
         let temp = tempdir().expect("create tempdir");
         let root = temp.path();
-        let (handle, mut rx) = spawn_watcher(root, DEFAULT_DEBOUNCE_MS)
+        let (handle, mut rx) = spawn_watcher(root, &[], DEFAULT_DEBOUNCE_MS)
             .await
             .expect("spawn watcher");
 
@@ -1551,7 +1650,7 @@ mod tests {
     #[tokio::test]
     async fn watcher_shutdown_completes_while_output_receiver_is_alive() {
         let temp = tempdir().expect("create tempdir");
-        let (handle, _rx) = spawn_watcher(temp.path(), DEFAULT_DEBOUNCE_MS)
+        let (handle, _rx) = spawn_watcher(temp.path(), &[], DEFAULT_DEBOUNCE_MS)
             .await
             .expect("spawn watcher");
 
@@ -1725,21 +1824,150 @@ mod tests {
     fn collect_watch_batch_sets_structural_for_root_manifest_and_lockfile_edits() {
         let temp = tempdir().expect("create tempdir");
         let root = canonical(temp.path());
-        let package_manifest = root.join("packages/app/package.json");
-        fs::create_dir_all(package_manifest.parent().expect("manifest parent"))
-            .expect("create package dir");
-        for path in [
-            root.join("package.json"),
-            root.join("yarn.lock"),
-            package_manifest.clone(),
-        ] {
+        for path in [root.join("package.json"), root.join("yarn.lock")] {
             fs::write(&path, "{}\n").expect("write file");
         }
         let data_edit = || EventKind::Modify(ModifyKind::Data(notify::event::DataChange::Any));
 
         assert_collect_watch_batch(&root, data_edit(), root.join("package.json"), true);
         assert_collect_watch_batch(&root, data_edit(), root.join("yarn.lock"), true);
-        assert_collect_watch_batch(&root, data_edit(), package_manifest, false);
+    }
+
+    fn assert_member_filter_batch(
+        filter: &IgnoreFilter,
+        changed_path: PathBuf,
+        expected_structural: bool,
+    ) {
+        let batch = collect_watch_batch(
+            filter,
+            vec![debounced_event(
+                EventKind::Modify(ModifyKind::Data(notify::event::DataChange::Any)),
+                vec![changed_path.clone()],
+            )],
+        );
+        assert_eq!(batch.structural, expected_structural, "{changed_path:?}");
+        assert_eq!(batch.changed_paths, HashSet::from([changed_path]));
+    }
+
+    #[test]
+    fn collect_watch_batch_sets_structural_for_member_manifest_data_edit() {
+        let temp = tempdir().expect("create tempdir");
+        let root = canonical(temp.path());
+        let member_manifest = root.join("packages/app/package.json");
+        let nested_manifest = root.join("packages/app/fixtures/package.json");
+        let unknown_manifest = root.join("packages/unknown/package.json");
+        let member_source = root.join("packages/app/index.js");
+        for path in [
+            &member_manifest,
+            &nested_manifest,
+            &unknown_manifest,
+            &member_source,
+        ] {
+            fs::create_dir_all(path.parent().expect("parent")).expect("create parent");
+            fs::write(path, "{}\n").expect("write file");
+        }
+        // Member dirs come from the session uncanonicalized; the filter must
+        // still match the canonical paths the backend reports.
+        let member_dir = temp.path().join("packages/app/../app");
+        let (filter, _) =
+            prepare_watch_state_for_packages(temp.path(), &[member_dir]).expect("prepare state");
+
+        assert_member_filter_batch(&filter, member_manifest, true);
+        assert_member_filter_batch(&filter, nested_manifest, false);
+        assert_member_filter_batch(&filter, unknown_manifest, false);
+        assert_member_filter_batch(&filter, member_source, false);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn collect_watch_batch_sets_structural_for_symlinked_member_manifest_target_edit() {
+        let temp = tempdir().expect("create tempdir");
+        let root = canonical(temp.path());
+        let target = root.join("shared/a-package.json");
+        let link = root.join("packages/a/package.json");
+        fs::create_dir_all(target.parent().expect("target parent")).expect("create target dir");
+        fs::create_dir_all(link.parent().expect("link parent")).expect("create member dir");
+        fs::write(&target, "{}\n").expect("write target");
+        std::os::unix::fs::symlink(&target, &link).expect("symlink manifest");
+        let unrelated = root.join("shared/other.json");
+        fs::write(&unrelated, "{}\n").expect("write unrelated");
+
+        let (filter, _) = prepare_watch_state_for_packages(temp.path(), &[root.join("packages/a")])
+            .expect("prepare state");
+
+        assert_member_filter_batch(&filter, target, true);
+        assert_member_filter_batch(&filter, link, true);
+        assert_member_filter_batch(&filter, unrelated, false);
+    }
+
+    /// Waits for the batch that reports `path` and returns its structural flag.
+    async fn structural_flag_for_edit(
+        rx: &mut mpsc::Receiver<WatchBatch>,
+        path: &Path,
+        contents: &str,
+    ) -> bool {
+        fs::write(path, contents).expect("rewrite manifest in place");
+        let expected_path = canonical(path);
+        let structural = timeout(RECEIVE_TIMEOUT, async {
+            loop {
+                let batch = rx.recv().await.expect("watcher channel open");
+                if batch.changed_paths.contains(&expected_path) {
+                    return batch.structural;
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for manifest edit");
+        drain_batches(rx).await;
+        structural
+    }
+
+    /// Late events for one edit must not land in the batch checked for the next.
+    async fn drain_batches(rx: &mut mpsc::Receiver<WatchBatch>) {
+        while let Ok(batch) = timeout(QUIET_TIMEOUT, rx.recv()).await {
+            batch.expect("watcher channel open");
+        }
+    }
+
+    fn member(root: &Path, name: &str) -> PackageNode {
+        PackageNode::new(name.into(), root.join("packages").join(name))
+    }
+
+    /// The live watcher learns members at spawn and replaces them on
+    /// `reconcile_watch_roots`: an in-place edit is structural only for a
+    /// manifest of the current member set.
+    #[tokio::test]
+    async fn spawn_watcher_tracks_member_manifests_across_reconcile() {
+        let temp = tempdir().expect("create tempdir");
+        // Left uncanonicalized, as the session passes it.
+        let root = temp.path();
+        let manifest = |name: &str| root.join("packages").join(name).join("package.json");
+        for name in ["a", "b", "c"] {
+            fs::create_dir_all(root.join("packages").join(name)).expect("create package dir");
+            fs::write(manifest(name), "{}\n").expect("write manifest");
+        }
+        let (handle, mut rx) = spawn_watcher(
+            root,
+            &[member(root, "a"), member(root, "b")],
+            DEFAULT_DEBOUNCE_MS,
+        )
+        .await
+        .expect("spawn watcher");
+        drain_batches(&mut rx).await;
+
+        assert!(!structural_flag_for_edit(&mut rx, &manifest("c"), "{\"v\":1}\n").await);
+        assert!(structural_flag_for_edit(&mut rx, &manifest("a"), "{\"v\":1}\n").await);
+
+        handle
+            .reconcile_watch_roots(root, &[member(root, "b"), member(root, "c")])
+            .await
+            .expect("reconcile watch roots");
+        drain_batches(&mut rx).await;
+
+        assert!(structural_flag_for_edit(&mut rx, &manifest("c"), "{\"v\":2}\n").await);
+        assert!(!structural_flag_for_edit(&mut rx, &manifest("a"), "{\"v\":2}\n").await);
+
+        handle.shutdown().await;
     }
 
     #[test]

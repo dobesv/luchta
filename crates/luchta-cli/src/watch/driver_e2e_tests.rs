@@ -579,11 +579,7 @@ async fn rerun_upstream_change_reruns_dependent_task() {
 }
 
 async fn rerun_api_and_wait_for_app(harness: &E2eHarness, source: &str, app_runs: usize) {
-    let api_src = harness.workspace_root.join("packages/api/src/lib.rs");
-    std::fs::write(&api_src, source).expect("rewrite api src");
-    harness
-        .send_batch(std::collections::HashSet::from([api_src]), false)
-        .await;
+    edit_api_source(harness, source).await;
     harness
         .wait_until(
             Duration::from_secs(10),
@@ -724,5 +720,88 @@ async fn lockfile_change_reruns_affected_package_after_requeue() {
         .await;
     assert_eq!(read_marker_count_for(&harness.workspace_root, "b"), 1);
     assert_eq!(harness.requeue_count(), 1);
+    harness.shutdown().await;
+}
+
+fn last_job(workspace_root: &std::path::Path, package: &str) -> usize {
+    read_marker_entries_for(workspace_root, package)
+        .last()
+        .and_then(|entry| entry.split(':').next()?.parse().ok())
+        .unwrap_or_else(|| panic!("no {package} job recorded"))
+}
+
+async fn edit_api_source(harness: &E2eHarness, contents: &str) {
+    let api_src = harness.workspace_root.join("packages/api/src/lib.rs");
+    std::fs::write(&api_src, contents).expect("rewrite api src");
+    harness
+        .send_batch(std::collections::HashSet::from([api_src]), false)
+        .await;
+}
+
+/// An in-place `Modify(Data)` edit to a member manifest is structural, so the
+/// graph picks up an added workspace dependency: `api#build` orders before
+/// `app#build` and later `api` edits rerun `app`.
+#[tokio::test]
+async fn member_manifest_in_place_edit_adds_workspace_dependency() {
+    let harness = start_unwired_dependency_watch().await;
+    let generation = harness.rebuild_generation();
+
+    harness
+        .edit_app_manifest_in_place(r#"{"api": "workspace:*"}"#)
+        .await;
+    harness.wait_for_rebuild_after(generation).await;
+    wait_for_app_rerun(&harness).await;
+    assert_eq!(harness.app_dependency_names(), vec!["api".to_string()]);
+
+    rerun_api_and_wait_for_app(&harness, "pass-again\n", 3).await;
+    assert!(
+        last_job(&harness.workspace_root, "api") < last_job(&harness.workspace_root, "app"),
+        "expected api#build before app#build: api {:?}, app {:?}",
+        read_marker_entries_for(&harness.workspace_root, "api"),
+        read_marker_entries_for(&harness.workspace_root, "app"),
+    );
+    harness.shutdown().await;
+}
+
+/// Removing the dependency with another in-place edit drops the edge, so a
+/// later `api` edit reruns only `api`.
+#[tokio::test]
+async fn member_manifest_in_place_edit_removes_workspace_dependency() {
+    let harness = start_unwired_dependency_watch().await;
+    // Each step samples the cycle count before sending its batch, so the wait
+    // can't be satisfied by the previous step's cycle still finishing.
+    let cycles = harness.completed_cycles();
+    harness
+        .edit_app_manifest_in_place(r#"{"api": "workspace:*"}"#)
+        .await;
+    harness.wait_for_completed_cycles(cycles + 1).await;
+    assert_eq!(read_marker_count_for(&harness.workspace_root, "app"), 2);
+    assert_eq!(harness.app_dependency_names(), vec!["api".to_string()]);
+
+    let generation = harness.rebuild_generation();
+    let cycles = harness.completed_cycles();
+    harness
+        .edit_app_manifest_in_place(r#"{"other-pkg": "^1.0.0"}"#)
+        .await;
+    harness.wait_for_rebuild_after(generation).await;
+    // The restored manifest matches the initial one, so app may be a cache
+    // hit here; wait for the cycle rather than for another app run.
+    harness.wait_for_completed_cycles(cycles + 1).await;
+    assert!(harness.app_dependency_names().is_empty());
+    let app_runs = read_marker_count_for(&harness.workspace_root, "app");
+    let api_runs = read_marker_count_for(&harness.workspace_root, "api");
+
+    let cycles = harness.completed_cycles();
+    edit_api_source(&harness, "pass-again\n").await;
+    harness.wait_for_completed_cycles(cycles + 1).await;
+    assert_eq!(
+        read_marker_count_for(&harness.workspace_root, "api"),
+        api_runs + 1
+    );
+    assert_eq!(
+        read_marker_count_for(&harness.workspace_root, "app"),
+        app_runs,
+        "expected app to stay idle after api edit once the edge was removed"
+    );
     harness.shutdown().await;
 }

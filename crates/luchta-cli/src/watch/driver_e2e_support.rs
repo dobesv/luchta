@@ -681,6 +681,10 @@ impl E2eHarness {
         self.session.run_context_for_test().max_weight
     }
 
+    pub(super) fn completed_cycles(&self) -> u64 {
+        self.session.completed_cycles()
+    }
+
     pub(super) fn rebuild_generation(&self) -> u64 {
         self.session.rebuild_generation()
     }
@@ -776,6 +780,36 @@ impl E2eHarness {
         )
         .expect("rewrite root package.json");
         self.send_structural_change_for_path(root_manifest).await;
+    }
+
+    /// Rewrites `packages/app/package.json` in place (no rename) and sends the
+    /// batch the watcher would classify for that edit.
+    pub(super) async fn edit_app_manifest_in_place(&self, dependencies: &str) {
+        let manifest = self.workspace_root.join("packages/app/package.json");
+        std::fs::write(
+            &manifest,
+            format!(
+                r#"{{"name": "app", "version": "1.0.0", "dependencies": {dependencies}, "scripts": {{"build": "echo build"}}}}"#
+            ),
+        )
+        .expect("rewrite app package.json");
+        let batch = crate::watch::watcher::data_edit_batch_for_test(
+            &self.workspace_root,
+            &self.session.current_package_nodes(),
+            vec![manifest],
+        )
+        .expect("classify manifest edit");
+        assert!(batch.structural, "member manifest edit must be structural");
+        self.changes_tx.send(batch).await.expect("send watch batch");
+    }
+
+    pub(super) async fn wait_for_rebuild_after(&self, generation: u64) {
+        self.wait_until(
+            Duration::from_secs(10),
+            || format!("timed out waiting for rebuild after generation {generation}"),
+            || self.rebuild_generation() > generation,
+        )
+        .await;
     }
 
     pub(super) fn app_dependency_names(&self) -> Vec<String> {
