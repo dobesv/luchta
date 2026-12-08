@@ -994,7 +994,7 @@ impl CandidateLister for GitTrackedInputLister {
                 let repo_relative_path = normalize_path(worktree_relative_path);
                 let is_excluded = excludes
                     .at_entry(repo_relative_path.as_bytes().as_bstr(), None)
-                    .map_err(CacheError::Io)?
+                    .map_err(|err| CacheError::Git(err.to_string()))?
                     .is_excluded();
                 if is_excluded {
                     if entry.file_type().is_dir() {

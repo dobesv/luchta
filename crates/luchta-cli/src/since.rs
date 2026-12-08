@@ -601,7 +601,7 @@ fn collect_committed_changes(
                     changed_paths.insert(bstr_to_path(location));
                 }
             }
-            Ok::<Action, std::convert::Infallible>(Action::Continue(()))
+            Ok::<Action, gix::Error>(Action::Continue(()))
         })
         .map_err(|error| SinceError::Diff(error.to_string()))?;
 
@@ -668,7 +668,7 @@ fn collect_staged_changes(
         gix::status::tree_index::TrackRenames::Disabled,
         |change, _, _| {
             changed_paths.insert(bstr_to_path(change.location()));
-            Ok::<_, std::convert::Infallible>(gix::diff::index::Action::Continue(()))
+            Ok::<_, gix::Error>(gix::diff::index::Action::Continue(()))
         },
     )
     .map_err(map_status_error)?;
@@ -707,13 +707,11 @@ impl WorktreeSubmodules {
 
 impl SubmoduleStatus for WorktreeSubmodules {
     type Output = <BuiltinSubmoduleStatus as SubmoduleStatus>::Output;
-    type Error = <BuiltinSubmoduleStatus as SubmoduleStatus>::Error;
-
     fn status(
         &mut self,
         entry: &gix::index::Entry,
         rela_path: &BStr,
-    ) -> Result<Option<Self::Output>, Self::Error> {
+    ) -> gix::Result<Option<Self::Output>> {
         match &mut self.0 {
             Some(status) => status.status(entry, rela_path),
             None => Ok(None),
