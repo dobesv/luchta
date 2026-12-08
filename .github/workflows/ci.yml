@@ -36,6 +36,14 @@ jobs:
           - os: windows-latest
             targets_flag: ""
     steps:
+      # Cargo's git checkouts (libgit2) honour core.longpaths. Without it, a
+      # git dependency whose files are nested past Windows' 260-character
+      # limit fails to load, as oxc's oxfmt conformance snapshots do.
+      # No-op on Linux/macOS.
+      - name: Enable git long paths (Windows)
+        shell: bash
+        run: git config --global core.longpaths true
+
       - name: Checkout repository
         uses: actions/checkout@v7
 

@@ -4,7 +4,7 @@ use std::{path::Path, sync::Arc};
 
 use oxc_allocator::Allocator;
 use oxc_formatter::{
-    format_with_session, CssInJsTemplate, JsFormatOptions, QuoteStyle, TrailingCommas,
+    format_with_session, CssInJsTemplate, JsFormatOptions, QuoteStyle, Source, TrailingCommas,
 };
 use oxc_formatter_core::{
     DispatchRequest, DispatchResponse, FormatDispatcher, FormatSession, InputKind, SessionServices,
@@ -26,41 +26,7 @@ pub fn format_path(
     options: &JsFormatOptions,
 ) -> Result<FormatResult, String> {
     let allocator = Allocator::default();
-    let css_options = css_format_options(options);
-    let dispatcher: FormatDispatcher = Arc::new(
-        move |session: &FormatSession<'_>, request: DispatchRequest<'_>| {
-            // CSS-in-JS is the only embedded language this worker serves. Any
-            // other request is a deliberate "do not format", and the JS
-            // formatter keeps the template literal exactly as written.
-            //
-            // The pre-session API reached the same outcome for this worker when
-            // the closure answered `Err`, though not by one uniform rule: most
-            // embed sites bailed out on `Err`, while html-in-js instead fell
-            // through to a string-based fallback. That fallback is inert here
-            // only because it starts by calling the string-embedding callback,
-            // which this worker never installed (it set a dispatcher and nothing
-            // else) — so it bailed out in turn.
-            if !matches!(request.language, "css" | "scss" | "less") {
-                return Ok(DispatchResponse::PreserveOriginal);
-            }
-            // `${...}` interpolations reach the child as `` `PLACEHOLDER-N` ``
-            // markers, which parse only in the css-in-js mode. Translate the
-            // parent formatter's context into the CSS formatter's embed mode.
-            let embedded_in = request
-                .parent_context
-                .and_then(|context| context.downcast_ref::<CssInJsTemplate>())
-                .map(|_| CssEmbeddedIn::CssInJsTemplate);
-            match oxc_formatter_css::format_to_ir(session, request.text, css_options, embedded_in) {
-                Ok(embedded) => Ok(DispatchResponse::Formatted(embedded)),
-                // `format_to_ir` currently errors only when child CSS will not parse or a
-                // fragment contains front matter; both are deliberate preserve-as-is cases.
-                // `DispatchResponse` reserves `Result::Err` for operational/transport failures
-                // and says not to conflate them. Revisit this blanket match if `format_to_ir`
-                // gains such an error.
-                Err(_) => Ok(DispatchResponse::PreserveOriginal),
-            }
-        },
-    );
+    let dispatcher = css_in_js_dispatcher(css_format_options(options));
     // Only the IR dispatcher is installed, matching the single
     // `ExternalCallbacks::with_dispatcher` of the pre-session API: no string
     // embedder (JSDoc fences stay as-is) and no Tailwind sorter (classes print
@@ -78,7 +44,9 @@ pub fn format_path(
             luchta_worker::paths::repo_relative(path, repo_root)
         )
     })?;
-    let formatted: String = format_with_session(&session, source, source_type, options.clone())
+    let source_text = Source::from_str(source, source_type, &allocator);
+    let formatted: String = format_with_session(&session, source_text, options.clone())
+        .result
         .map_err(|error| format_diagnostic(path, repo_root, &error.to_string()))?
         .print()
         .map_err(|error| format_diagnostic(path, repo_root, &error.to_string()))?
@@ -88,6 +56,44 @@ pub fn format_path(
         changed: formatted.as_bytes() != source.as_bytes(),
         formatted,
     })
+}
+
+/// The embedded-language dispatcher this worker installs: CSS-in-JS only.
+fn css_in_js_dispatcher(css_options: CssFormatOptions) -> FormatDispatcher {
+    Arc::new(
+        move |session: &FormatSession<'_>, request: DispatchRequest<'_, '_>| {
+            // CSS-in-JS is the only embedded language this worker serves. Any
+            // other request is a deliberate "do not format", and the JS
+            // formatter keeps the template literal exactly as written.
+            //
+            // The pre-session API reached the same outcome for this worker when
+            // the closure answered `Err`, though not by one uniform rule: most
+            // embed sites bailed out on `Err`, while html-in-js instead fell
+            // through to a string-based fallback. That fallback is inert here
+            // only because it starts by calling the string-embedding callback,
+            // which this worker never installed (it set a dispatcher and nothing
+            // else) — so it bailed out in turn.
+            if !matches!(request.language, "css" | "scss" | "less") {
+                return Ok(DispatchResponse::PreserveOriginal);
+            }
+            // `${...}` interpolations reach the child as the parent's
+            // `CssInJsTemplate::PLACEHOLDER` markers, which parse only in the
+            // css-in-js mode. Translate the parent formatter's context into the
+            // CSS formatter's embed mode, naming the same marker.
+            let embedded_in = request
+                .parent_context_as::<CssInJsTemplate>()
+                .map(|_| CssEmbeddedIn::CssInJsTemplate(CssInJsTemplate::PLACEHOLDER));
+            match oxc_formatter_css::format_to_ir(session, request.text, css_options, embedded_in) {
+                Ok(embedded) => Ok(DispatchResponse::Formatted(embedded)),
+                // `format_to_ir` currently errors only when child CSS will not parse or a
+                // fragment contains front matter; both are deliberate preserve-as-is cases.
+                // `DispatchResponse` reserves `Result::Err` for operational/transport failures
+                // and says not to conflate them. Revisit this blanket match if `format_to_ir`
+                // gains such an error.
+                Err(_) => Ok(DispatchResponse::PreserveOriginal),
+            }
+        },
+    )
 }
 
 fn css_format_options(options: &JsFormatOptions) -> CssFormatOptions {
