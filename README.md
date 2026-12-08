@@ -72,7 +72,7 @@ If you prefer to install manually, download the appropriate archive for your pla
 
 ### From source
 
-To build and install Luchta from source, you will need the Rust toolchain (workspace MSRV is 1.99) and Go 1.26+ (for the TypeScript worker).
+To build and install Luchta from source, you will need the Rust toolchain (workspace MSRV is 1.100) and Go 1.26+ (for the TypeScript worker).
 
 ```bash
 # Ensure submodules are initialized

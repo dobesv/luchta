@@ -61,7 +61,7 @@ fn fixture_program(host: ConfigHost) -> &'static Program {
     options.checker_regions = true;
     options.checker_diagnostic_regions = true;
     options.regions = Some(Arc::default());
-    new_program(options)
+    new_program(&Context::default(), options).expect("a background context is never cancelled")
 }
 
 fn with_program(

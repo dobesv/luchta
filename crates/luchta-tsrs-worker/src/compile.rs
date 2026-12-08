@@ -131,6 +131,7 @@ fn compile_config(
     check_and_emit(program.program, system, repo_root, result);
 }
 
+// qual:allow(complexity, error_handling) reason: "new_program fails only on a cancelled Context; this background one never is"
 fn create_program(
     system: &CompilerSystem,
     parsed: tsrs_tsoptions::ParsedCommandLine,
@@ -152,7 +153,8 @@ fn create_program(
     OwnedProgram {
         // A panic before new_program returns leaks upstream: no Program pointer
         // reaches this guard to free. See https://github.com/oxc-project/tsrs/issues/646.
-        program: new_program(options),
+        program: new_program(&Context::default(), options)
+            .expect("a background context is never cancelled"),
         _regions: regions,
     }
 }
@@ -203,7 +205,8 @@ fn check_and_emit(
         },
     );
     result.outputs.extend(paths.into_inner().unwrap());
-    diagnostics.extend(emitted.diagnostics);
+    // `None` only when `ctx` is cancelled, which a background context never is.
+    diagnostics.extend(emitted.into_iter().flat_map(|emitted| emitted.diagnostics));
     // noEmitOnError returns pre-emit diagnostics again when emission is skipped.
     let diagnostics = sort_and_deduplicate_diagnostics(&diagnostics);
     if !diagnostics.is_empty() {

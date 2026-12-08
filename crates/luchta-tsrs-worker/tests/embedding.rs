@@ -63,7 +63,7 @@ fn fixture_program() -> &'static tsrs_compiler::Program {
     options.checker_regions = true;
     options.checker_diagnostic_regions = true;
     options.regions = Some(Arc::default());
-    new_program(options)
+    new_program(&Context::default(), options).expect("background context")
 }
 
 #[test]
@@ -97,13 +97,15 @@ fn tsrs_embedding_parses_checks_emits_and_frees_program() {
                 .insert(path.to_owned(), text.to_owned());
             Ok(())
         };
-        let emitted = program.emit(
-            &ctx,
-            &EmitOptions {
-                write_file: Some(&write_file),
-                ..Default::default()
-            },
-        );
+        let emitted = program
+            .emit(
+                &ctx,
+                &EmitOptions {
+                    write_file: Some(&write_file),
+                    ..Default::default()
+                },
+            )
+            .expect("background context");
         assert!(!emitted.emit_skipped);
         assert!(
             emitted.diagnostics.is_empty(),

@@ -283,7 +283,7 @@ fn compile(system: &CompilerSystem, check: impl FnOnce(&'static tsrs_compiler::P
     options.checker_regions = true;
     options.checker_diagnostic_regions = true;
     options.regions = Some(Arc::default());
-    let program = new_program(options);
+    let program = new_program(&Context::default(), options).expect("background context");
     let result = catch_unwind(AssertUnwindSafe(|| check(program)));
     // SAFETY: check's diagnostics and source-file pointers have gone out of scope.
     // This standalone program doesn't share arenas with another program.
