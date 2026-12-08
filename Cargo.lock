@@ -2896,7 +2896,6 @@ dependencies = [
  "blake3",
  "bytes",
  "dirs",
- "filetime",
  "gix",
  "globset",
  "http-body-util",
