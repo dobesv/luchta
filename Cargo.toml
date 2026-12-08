@@ -42,10 +42,10 @@ edition = "2021"
 version = "0.3.11"
 license = "MIT"
 authors = ["Luchta Contributors"]
-# Rust 1.99 required by tsrs at pinned rev cb2d7948f3686cba8448963a5147b0840bb53e5e,
+# Rust 1.100 required by tsrs at pinned rev 3ce815c38ce93a1749422cf84d0d0b3232d44a7e,
 # which is the binding constraint. OXC at pinned rev
 # fa492d66e0df5d88ef68cf4c20d40f676611e547 requires Rust >= 1.97.0.
-rust-version = "1.99"
+rust-version = "1.100"
 repository = "https://example.com/luchta"
 homepage = "https://example.com/luchta"
 description = "Rust monorepo build orchestration tool"
@@ -65,7 +65,7 @@ oxc_allocator = { git = "https://github.com/oxc-project/oxc.git", rev = "fa492d6
 # relaxes that constraint; identifiers may include newer Unicode 16/17 characters.
 # Rebase the fork on the upstream revision below whenever tsrs is bumped.
 [patch."https://github.com/oxc-project/tsrs.git"]
-tsrs_core = { git = "https://github.com/dobesv/tsrs.git", rev = "b16b8c00e7a3cb3b33727d488df76fb26d7fd5da" }
+tsrs_core = { git = "https://github.com/dobesv/tsrs.git", rev = "73d6c46b8ccb3ebcdcb495cb1a19c6179e639359" }
 
 [workspace.dependencies]
 petgraph = "0.8.3"
@@ -137,13 +137,13 @@ serde-sarif = "0.8.0"
 url = "2.5.8"
 
 # tsrs crates are unpublished. Keep all crates at this exact upstream revision.
-tsrs_ast = { git = "https://github.com/oxc-project/tsrs.git", rev = "cb2d7948f3686cba8448963a5147b0840bb53e5e" }
-tsrs_compiler = { git = "https://github.com/oxc-project/tsrs.git", rev = "cb2d7948f3686cba8448963a5147b0840bb53e5e" }
-tsrs_core = { git = "https://github.com/oxc-project/tsrs.git", rev = "cb2d7948f3686cba8448963a5147b0840bb53e5e" }
-tsrs_diagnostics = { git = "https://github.com/oxc-project/tsrs.git", rev = "cb2d7948f3686cba8448963a5147b0840bb53e5e" }
-tsrs_module = { git = "https://github.com/oxc-project/tsrs.git", rev = "cb2d7948f3686cba8448963a5147b0840bb53e5e" }
-tsrs_tsoptions = { git = "https://github.com/oxc-project/tsrs.git", rev = "cb2d7948f3686cba8448963a5147b0840bb53e5e" }
-tsrs_vfs = { git = "https://github.com/oxc-project/tsrs.git", rev = "cb2d7948f3686cba8448963a5147b0840bb53e5e" }
+tsrs_ast = { git = "https://github.com/oxc-project/tsrs.git", rev = "3ce815c38ce93a1749422cf84d0d0b3232d44a7e" }
+tsrs_compiler = { git = "https://github.com/oxc-project/tsrs.git", rev = "3ce815c38ce93a1749422cf84d0d0b3232d44a7e" }
+tsrs_core = { git = "https://github.com/oxc-project/tsrs.git", rev = "3ce815c38ce93a1749422cf84d0d0b3232d44a7e" }
+tsrs_diagnostics = { git = "https://github.com/oxc-project/tsrs.git", rev = "3ce815c38ce93a1749422cf84d0d0b3232d44a7e" }
+tsrs_module = { git = "https://github.com/oxc-project/tsrs.git", rev = "3ce815c38ce93a1749422cf84d0d0b3232d44a7e" }
+tsrs_tsoptions = { git = "https://github.com/oxc-project/tsrs.git", rev = "3ce815c38ce93a1749422cf84d0d0b3232d44a7e" }
+tsrs_vfs = { git = "https://github.com/oxc-project/tsrs.git", rev = "3ce815c38ce93a1749422cf84d0d0b3232d44a7e" }
 
 # swc pinned exact — SWC breaks public API on minor bumps. See plan note a394e139 (probe).
 swc_core = { version = "=80.0.1", features = ["base_module", "common", "ecma_ast", "ecma_parser", "ecma_helpers_inline"] }
