@@ -619,6 +619,50 @@ mod tests {
     }
 
     #[test]
+    fn escape_control_chars_escapes_every_bidi_control() {
+        let bidi_controls = [
+            '\u{061c}', // arabic letter mark
+            '\u{200e}', // left-to-right mark
+            '\u{200f}', // right-to-left mark
+            '\u{202a}', // embeddings and overrides: lower bound
+            '\u{202b}', '\u{202c}', '\u{202d}', '\u{202e}', // upper bound
+            '\u{2066}', // isolates: lower bound
+            '\u{2067}', '\u{2068}', '\u{2069}', // upper bound
+        ];
+        for ch in bidi_controls {
+            assert_eq!(
+                escape_control_chars(&format!("a{ch}b")),
+                format!("a\\u{{{:x}}}b", u32::from(ch)),
+                "U+{:04X} must be escaped",
+                u32::from(ch)
+            );
+        }
+    }
+
+    #[test]
+    fn escape_control_chars_keeps_neighbours_of_bidi_ranges() {
+        let neighbours = [
+            '\u{061b}', // before U+061C
+            '\u{061d}', // after U+061C
+            '\u{200d}', // before U+200E (zero-width joiner)
+            '\u{2010}', // after U+200F
+            '\u{2029}', // before U+202A
+            '\u{202f}', // after U+202E
+            '\u{2065}', // before U+2066
+            '\u{206a}', // after U+2069
+        ];
+        for ch in neighbours {
+            let text = format!("a{ch}b");
+            assert_eq!(
+                escape_control_chars(&text),
+                text,
+                "U+{:04X} must not be escaped",
+                u32::from(ch)
+            );
+        }
+    }
+
+    #[test]
     fn submodule_matched_by_workspace_glob_fails_the_base_side() {
         let files: &[(&str, &[u8])] = &[
             ("package.json", ROOT.as_bytes()),
