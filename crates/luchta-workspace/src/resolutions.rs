@@ -12,10 +12,7 @@
 //! alone. Redirects that apply to a third-party package's dependencies need
 //! the resolved external graph, which `lockfile_redirects` walks.
 
-use std::{
-    fs,
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 
 use globset::{GlobBuilder, GlobMatcher};
 use luchta_lockfiles::Lockfile;
@@ -27,7 +24,7 @@ use root_manifest::{Dialect, RootManifest};
 
 use crate::{
     dependency_spec::{normalize_path, split_descriptor, WorkspaceTargets},
-    yarn_classic,
+    yarn_classic, ManifestSource,
 };
 
 /// One root `resolutions` entry.
@@ -163,12 +160,17 @@ impl Redirects {
     /// manifest yields no entries: discovery already reports a broken root
     /// manifest. `lockfile` is one the caller supplied in place of the root
     /// `yarn.lock`; its format picks the Yarn dialect when `packageManager`
-    /// doesn't.
-    pub(crate) fn read(targets: &WorkspaceTargets, lockfile: Option<&dyn Lockfile>) -> Self {
+    /// doesn't. Files are read from `source`.
+    pub(crate) fn read(
+        targets: &WorkspaceTargets,
+        lockfile: Option<&dyn Lockfile>,
+        source: &dyn ManifestSource,
+    ) -> Self {
         let Some(root) = targets.root() else {
             return Self::default();
         };
-        let manifest = fs::read_to_string(root.join("package.json"))
+        let manifest = source
+            .read_to_string(&root.join("package.json"))
             .ok()
             .and_then(|contents| serde_json::from_str::<RootManifest>(&contents).ok())
             .unwrap_or_default();
@@ -176,6 +178,7 @@ impl Redirects {
             root,
             manifest.package_manager.as_deref(),
             lockfile.map(|lockfile| lockfile.format()),
+            source,
         );
         let mut redirects = Self::from_entries(
             targets,

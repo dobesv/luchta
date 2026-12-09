@@ -723,7 +723,9 @@ impl LockfileSinceFixture {
         assert_eq!(actual, expected, "unexpected dry-run task set: {stdout}");
     }
 
-    fn assert_list_tasks(&self, expected: ExpectedTasks) {
+    /// Runs `luchta list build --since <base> --json`, asserts the task ids
+    /// it selects and returns its stderr.
+    fn assert_list_tasks(&self, expected: ExpectedTasks) -> String {
         let result = AssertCommand::cargo_bin("luchta")
             .unwrap()
             .env("NO_COLOR", "1")
@@ -738,13 +740,20 @@ impl LockfileSinceFixture {
             .arg(self.temp.path())
             .assert()
             .success();
+        let output = result.get_output();
         let tasks: Vec<serde_json::Value> =
-            serde_json::from_slice(&result.get_output().stdout).unwrap();
+            serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+                panic!(
+                    "stdout is not JSON ({error}): {}",
+                    String::from_utf8_lossy(&output.stdout)
+                )
+            });
         let actual: Vec<_> = tasks
             .iter()
             .map(|task| task["task_id"].as_str().unwrap())
             .collect();
         assert_eq!(actual, expected.task_ids());
+        String::from_utf8(output.stderr.clone()).unwrap()
     }
 
     fn assert_selection(&self, expected: ExpectedTasks) {
@@ -823,6 +832,181 @@ fn since_lockfile_unchanged_with_readme_change_selects_nothing() {
         fixture.base
     )));
     fixture.assert_selection(ExpectedTasks::None);
+}
+
+/// Issue #1204: a root `resolutions` entry that redirects `a`'s registry
+/// dependency to a workspace changes what `a` installs even though yarn.lock
+/// and `a`'s own files are untouched. The base closure has to come from the
+/// base commit's graph for the diff to see it.
+#[test]
+fn since_root_resolution_redirect_to_workspace_selects_dependents() {
+    let fixture = LockfileSinceFixture::new(common::YARN_BERRY_DEP_CLOSURES);
+    let root = fixture.temp.child("package.json");
+    let mut manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(root.path()).unwrap()).unwrap();
+    manifest["resolutions"] = serde_json::json!({"left-pad": "workspace:packages/c"});
+    root.write_str(&manifest.to_string()).unwrap();
+    git_commit_paths(
+        fixture.temp.path(),
+        &["package.json"],
+        "redirect left-pad to a workspace",
+    );
+
+    fixture.assert_selection(ExpectedTasks::AAndB);
+}
+
+/// A root `resolutions` entry retargeted from one workspace to another
+/// leaves yarn.lock and `a`'s files alone, and `a` has no external
+/// dependency left to diff. Only the graph edge moves, so the comparison
+/// has to include workspace edges.
+#[test]
+fn since_root_resolution_retarget_between_workspaces_selects_dependents() {
+    let mut fixture = LockfileSinceFixture::new(common::YARN_BERRY_DEP_CLOSURES);
+    fixture
+        .temp
+        .child("packages/d/package.json")
+        .write_str(r#"{"name":"d","version":"1.0.0","scripts":{"build":"echo build-d"}}"#)
+        .unwrap();
+    let set_resolution = |target: &str| {
+        let root = fixture.temp.child("package.json");
+        let mut manifest: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(root.path()).unwrap()).unwrap();
+        manifest["resolutions"] = serde_json::json!({"left-pad": target});
+        root.write_str(&manifest.to_string()).unwrap();
+    };
+    set_resolution("workspace:packages/c");
+    git_commit_paths(
+        fixture.temp.path(),
+        &["package.json", "packages/d/package.json"],
+        "redirect left-pad to c",
+    );
+    fixture.base = git_stdout(&fixture.temp, &["rev-parse", "HEAD"]);
+    set_resolution("workspace:packages/d");
+    git_commit_paths(
+        fixture.temp.path(),
+        &["package.json"],
+        "redirect left-pad to d",
+    );
+
+    fixture.assert_selection(ExpectedTasks::AAndB);
+}
+
+/// With no yarn.lock at the base ref the base workspace is still read, so an
+/// unreadable base manifest selects everything instead of comparing HEAD's
+/// lockfile against a guessed base.
+#[test]
+fn since_absent_base_lockfile_with_unreadable_base_workspace_selects_all_packages() {
+    let mut fixture = LockfileSinceFixture::new(common::YARN_BERRY_DEP_CLOSURES);
+    fixture
+        .temp
+        .child("packages/broken/package.json")
+        .write_str("{ not json")
+        .unwrap();
+    git_stdout(&fixture.temp, &["rm", "-q", "yarn.lock"]);
+    git_stdout(&fixture.temp, &["add", "packages/broken/package.json"]);
+    git_stdout(
+        &fixture.temp,
+        &[
+            "commit",
+            "-q",
+            "-m",
+            "drop the lockfile, add an invalid manifest",
+        ],
+    );
+    fixture.base = git_stdout(&fixture.temp, &["rev-parse", "HEAD"]);
+    git_stdout(&fixture.temp, &["rm", "-q", "packages/broken/package.json"]);
+    fixture
+        .temp
+        .child("yarn.lock")
+        .write_str(common::YARN_BERRY_DEP_CLOSURES)
+        .unwrap();
+    git_stdout(&fixture.temp, &["add", "yarn.lock"]);
+    git_stdout(
+        &fixture.temp,
+        &[
+            "commit",
+            "-q",
+            "-m",
+            "restore the lockfile, drop the invalid manifest",
+        ],
+    );
+
+    let stderr = fixture.assert_list_tasks(ExpectedTasks::AllNonRoot);
+    assert!(
+        stderr.contains("could not read the workspace at the base ref"),
+        "{stderr}"
+    );
+}
+
+/// A base commit whose workspace can't be read (here, an invalid manifest
+/// matched by the workspace globs) selects every package and says why on
+/// stderr, leaving `--json` stdout parseable.
+#[test]
+fn since_unreadable_base_workspace_warns_and_selects_all_packages() {
+    let mut fixture = LockfileSinceFixture::new(common::YARN_BERRY_DEP_CLOSURES);
+    let broken = fixture.temp.child("packages/broken/package.json");
+    broken.write_str("{ not json").unwrap();
+    git_commit_paths(
+        fixture.temp.path(),
+        &["packages/broken/package.json"],
+        "add an invalid manifest",
+    );
+    fixture.base = git_stdout(&fixture.temp, &["rev-parse", "HEAD"]);
+    git_stdout(&fixture.temp, &["rm", "-q", "packages/broken/package.json"]);
+    git_stdout(
+        &fixture.temp,
+        &["commit", "-q", "-m", "remove the invalid manifest"],
+    );
+
+    let stderr = fixture.assert_list_tasks(ExpectedTasks::AllNonRoot);
+    let warning = "warning: --since could not read the workspace at the base ref, so every \
+                   package counts as changed";
+    assert_eq!(stderr.matches(warning).count(), 1, "{stderr}");
+    let broken_manifest = std::path::Path::new("packages")
+        .join("broken")
+        .join("package.json");
+    assert!(
+        stderr.contains(&broken_manifest.display().to_string()),
+        "{stderr}"
+    );
+
+    fixture.assert_dry_run_tasks(ExpectedTasks::AllNonRoot);
+}
+
+/// The base-ref warning quotes repository paths, so a directory name holding
+/// a terminal escape must reach stderr escaped rather than raw.
+#[cfg(unix)]
+#[test]
+fn since_unreadable_base_workspace_warning_escapes_control_characters() {
+    let mut fixture = LockfileSinceFixture::new(common::YARN_BERRY_DEP_CLOSURES);
+    let manifest = "packages/broken\u{1b}[31m\u{202e}/package.json";
+    fixture
+        .temp
+        .child(manifest)
+        .write_str("{ not json")
+        .unwrap();
+    git_commit_paths(fixture.temp.path(), &[manifest], "add an invalid manifest");
+    fixture.base = git_stdout(&fixture.temp, &["rev-parse", "HEAD"]);
+    git_stdout(&fixture.temp, &["rm", "-q", manifest]);
+    git_stdout(
+        &fixture.temp,
+        &["commit", "-q", "-m", "remove the invalid manifest"],
+    );
+
+    let stderr = fixture.assert_list_tasks(ExpectedTasks::AllNonRoot);
+    assert!(
+        stderr.contains("could not read the workspace at the base ref"),
+        "{stderr:?}"
+    );
+    assert!(!stderr.contains('\u{1b}'), "raw ESC on stderr: {stderr:?}");
+    assert!(
+        !stderr.contains('\u{202e}'),
+        "raw bidi control on stderr: {stderr:?}"
+    );
+    assert!(
+        stderr.contains("packages/broken\\u{1b}[31m\\u{202e}/package.json"),
+        "{stderr:?}"
+    );
 }
 
 #[test]

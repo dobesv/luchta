@@ -1,9 +1,11 @@
 //! The root manifest fields `resolutions` reads, and which Yarn reads them.
 
-use std::{fs, io::Read, path::Path};
+use std::path::Path;
 
 use luchta_lockfiles::LockfileFormat;
 use serde::Deserialize;
+
+use crate::ManifestSource;
 
 #[derive(Debug, Default, Deserialize)]
 pub(super) struct RootManifest {
@@ -40,11 +42,12 @@ impl Dialect {
     /// and an outside match removes edges, so accepting patterns one Yarn
     /// ignores is not the safe side.
     ///
-    /// A lockfile the caller supplied stands in for the one on disk.
+    /// A lockfile the caller supplied stands in for the one in `source`.
     pub(super) fn detect(
         root: &Path,
         package_manager: Option<&str>,
         lockfile: Option<LockfileFormat>,
+        source: &dyn ManifestSource,
     ) -> Self {
         if let Some(version) = package_manager.and_then(|pm| pm.strip_prefix("yarn@")) {
             return if version.starts_with("1.") {
@@ -61,10 +64,9 @@ impl Dialect {
         }
         // Bytes, not a string: the prefix can end inside a multibyte
         // character.
-        let mut head = Vec::new();
-        let berry_lockfile = fs::File::open(root.join("yarn.lock"))
-            .and_then(|file| file.take(LOCKFILE_SNIFF_BYTES).read_to_end(&mut head))
-            .is_ok_and(|_| {
+        let berry_lockfile = source
+            .read_prefix(&root.join("yarn.lock"), LOCKFILE_SNIFF_BYTES)
+            .is_ok_and(|head| {
                 head.windows(LOCKFILE_MARKER.len())
                     .any(|window| window == LOCKFILE_MARKER)
             });
@@ -127,35 +129,50 @@ mod tests {
     use luchta_lockfiles::LockfileFormat;
 
     use super::Dialect;
+    use crate::FileSystemManifests;
 
     #[test]
     fn dialect_follows_package_manager_then_lockfile() {
         let dir = tempfile::tempdir().expect("tempdir");
         let root = dir.path();
         assert_eq!(
-            Dialect::detect(root, Some("yarn@4.14.1"), None),
+            Dialect::detect(root, Some("yarn@4.14.1"), None, &FileSystemManifests),
             Dialect::Berry
         );
         assert_eq!(
-            Dialect::detect(root, Some("yarn@1.22.22"), None),
+            Dialect::detect(root, Some("yarn@1.22.22"), None, &FileSystemManifests),
             Dialect::Classic
         );
-        assert_eq!(Dialect::detect(root, None, None), Dialect::Classic);
+        assert_eq!(
+            Dialect::detect(root, None, None, &FileSystemManifests),
+            Dialect::Classic
+        );
         std::fs::write(
             root.join("yarn.lock"),
             "# generated\n\n__metadata:\n  version: 8\n",
         )
         .expect("write lockfile");
-        assert_eq!(Dialect::detect(root, None, None), Dialect::Berry);
+        assert_eq!(
+            Dialect::detect(root, None, None, &FileSystemManifests),
+            Dialect::Berry
+        );
         // `packageManager` wins over the lockfile format.
         assert_eq!(
-            Dialect::detect(root, Some("yarn@1.22.22"), None),
+            Dialect::detect(root, Some("yarn@1.22.22"), None, &FileSystemManifests),
             Dialect::Classic
         );
         // A non-Yarn `packageManager` says nothing; the lockfile decides.
-        assert_eq!(Dialect::detect(root, Some("pnpm@9"), None), Dialect::Berry);
         assert_eq!(
-            Dialect::detect(Path::new("/nonexistent"), Some("pnpm@9"), None),
+            Dialect::detect(root, Some("pnpm@9"), None, &FileSystemManifests),
+            Dialect::Berry
+        );
+        assert_eq!(
+            Dialect::detect(
+                Path::new("/nonexistent"),
+                Some("pnpm@9"),
+                None,
+                &FileSystemManifests
+            ),
             Dialect::Classic
         );
     }
@@ -168,15 +185,30 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let root = dir.path();
         assert_eq!(
-            Dialect::detect(root, None, Some(LockfileFormat::YarnBerry)),
+            Dialect::detect(
+                root,
+                None,
+                Some(LockfileFormat::YarnBerry),
+                &FileSystemManifests
+            ),
             Dialect::Berry
         );
         assert_eq!(
-            Dialect::detect(root, None, Some(LockfileFormat::Yarn1)),
+            Dialect::detect(
+                root,
+                None,
+                Some(LockfileFormat::Yarn1),
+                &FileSystemManifests
+            ),
             Dialect::Classic
         );
         assert_eq!(
-            Dialect::detect(root, Some("yarn@1.22.22"), Some(LockfileFormat::YarnBerry)),
+            Dialect::detect(
+                root,
+                Some("yarn@1.22.22"),
+                Some(LockfileFormat::YarnBerry),
+                &FileSystemManifests
+            ),
             Dialect::Classic
         );
 
@@ -186,6 +218,9 @@ mod tests {
         lockfile.push_str("\u{2603}\n");
         assert!(!lockfile.is_char_boundary(4096));
         std::fs::write(root.join("yarn.lock"), lockfile).expect("write lockfile");
-        assert_eq!(Dialect::detect(root, None, None), Dialect::Berry);
+        assert_eq!(
+            Dialect::detect(root, None, None, &FileSystemManifests),
+            Dialect::Berry
+        );
     }
 }

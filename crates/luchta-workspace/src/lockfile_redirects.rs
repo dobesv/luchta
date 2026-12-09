@@ -8,7 +8,6 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    fs,
     path::Path,
 };
 
@@ -18,7 +17,7 @@ use luchta_types::PackageName;
 use crate::{
     dependency_spec::WorkspaceTargets,
     resolutions::{ranges_match, workspace_relative_path, Override, Parent, Redirects},
-    PackageNode,
+    ManifestSource, PackageNode,
 };
 
 /// Returns `(dependent, workspace)` pairs for workspaces that root
@@ -64,8 +63,11 @@ pub(crate) fn lockfile_redirect_edges<'a>(
 /// Parses `<root>/yarn.lock`, or returns `None` when it is absent or
 /// unparsable. Graph edges from the lockfile are a refinement, so a bad
 /// lockfile must not stop the build; cache keying reports it separately.
-pub(crate) fn load_root_lockfile(root: &Path) -> Option<Box<dyn Lockfile>> {
-    let contents = fs::read_to_string(root.join("yarn.lock")).ok()?;
+pub(crate) fn load_root_lockfile(
+    root: &Path,
+    source: &dyn ManifestSource,
+) -> Option<Box<dyn Lockfile>> {
+    let contents = source.read_to_string(&root.join("yarn.lock")).ok()?;
     parse_lockfile(&contents).ok()
 }
 

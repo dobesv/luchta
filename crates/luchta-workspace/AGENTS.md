@@ -1,6 +1,6 @@
 # luchta-workspace
 
-Scoped invariants for workspace discovery and `PackageGraph` construction (`#1199`).
+Scoped invariants for workspace discovery and `PackageGraph` construction (`#1199`, `#1204`).
 See root `AGENTS.md` for workspace-wide validation, `walkdir` error rules, and rustqual gates.
 
 ## PackageGraph entry points and manifest scope
@@ -11,6 +11,32 @@ See root `AGENTS.md` for workspace-wide validation, `walkdir` error rules, and r
   `build_with`). `PackageGraph::build` omits `workspace_root`, so root-relative
   `workspace:<path>` specifiers and root `resolutions` (including the `yarn.lock`
   walk) are skipped.
+- Discovery and graph construction read `package.json` and `yarn.lock` through
+  `ManifestSource` (`src/manifest_source.rs`). `YarnWorkspace::discover` and
+  `PackageGraph::build_with` / `build_for_workspace` are thin wrappers passing
+  `&FileSystemManifests`, while `YarnWorkspace::discover_from` and
+  `PackageGraph::build_with_source` take `&dyn ManifestSource` (used by `--since`
+  to read the base commit's git tree). Any new manifest or lockfile read in
+  discovery, `package_graph.rs`, `resolutions`, `manifest_dependencies.rs`, or
+  `lockfile_redirects.rs` must go through `source` rather than `std::fs`;
+  direct filesystem reads silently leak HEAD's working tree into `--since` base
+  comparisons.
+- `WorkspaceTargets::new` normalizes workspace paths lexically via
+  `normalize_path` (`src/dependency_spec.rs`, re-exported at crate root).
+  Non-filesystem `ManifestSource` implementations must normalize path keys and
+  lookups the same way so non-canonical `workspace_root` paths (for example
+  `packages/../.`) still resolve root manifests and `resolutions`.
+- `YarnWorkspace::discover_from(source, manifest_dirs, opaque_dirs)` fails
+  discovery when any entry in `opaque_dirs` (such as base-tree git submodules)
+  matches a workspace glob or when a non-negated glob could match strictly below
+  it (`glob_could_match_below` in `src/discovery.rs`). Component-wise prefix
+  matching treats `**`, brace groups containing `/`, any glob with an unescaped
+  `[` (character class), and uncompilable glob components as potential matches,
+  and skips `node_modules`. The `is_workspace_dir` pre-check decides whether
+  the opaque directory itself matches the full workspace matcher and is
+  required; `negations_exclude_subtree` only excludes paths strictly below it.
+  A `!prefix/**` whose prefix matches the directory or an ancestor, or `!**`,
+  excludes those paths. Partial exclusions still fail closed.
 - Edges come only from `dependencies` and `devDependencies`
   (`PackageJsonDependencies` in `src/manifest_dependencies.rs`), not
   `peerDependencies` or `optionalDependencies`. A name also listed in
@@ -160,7 +186,18 @@ See root `AGENTS.md` for workspace-wide validation, `walkdir` error rules, and r
   for every specifier that isn't `workspace:`, `link:`, `portal:` or `file:`,
   plain ranges included. The graph checks only `npm:` declarations (see
   above); keep the rest of the classification in step with
-  `manifest_dependencies.rs`.
+  `manifest_dependencies.rs`. `gather_pkg_dep_pairs` wraps
+  `gather_pkg_dep_pairs_from_source` (`&dyn ManifestSource`), which `--since`
+  uses for both base and HEAD dependency closures.
+- `--since` builds the base commit's `PackageGraph` and `TreeManifests` via
+  `crates/luchta-cli/src/base_workspace.rs` and diffs `ClosureSide`s in
+  `dep_closure_diff.rs`. Each side's closure reads
+  `PackageGraph::dependencies_of` and `PackageGraph::workspace_dependency_bindings`
+  (declared dependency name to workspace, manifest-declared only: the edges
+  `lockfile_redirect_edges` adds below third-party packages have no declared
+  name and are excluded; `BTreeMap`-ordered by key). See
+  `crates/luchta-cli/AGENTS.md` for base-tree read, submodule/symlink
+  fail-closed, and one-sided package rules.
 - `crates/luchta-cli/src/watch/watcher.rs::IgnoreFilter::is_package_graph_input`
   marks in-place edits to root `package.json`, root `yarn.lock` and each
   current member's `package.json` as `structural`, so

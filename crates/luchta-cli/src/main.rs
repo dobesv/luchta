@@ -1,4 +1,5 @@
 mod await_cmd;
+mod base_workspace;
 mod build_lock;
 mod cache_ctx;
 mod cache_nonce;

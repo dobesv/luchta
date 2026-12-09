@@ -256,7 +256,7 @@ fn is_v_version_range(rest: &str) -> bool {
 /// Resolves `.` and `..` lexically so equal locations compare equal without
 /// touching the filesystem. A `..` that would climb above a relative path's
 /// start is kept; one above the filesystem root is dropped, as the OS does.
-pub(crate) fn normalize_path(path: &Path) -> PathBuf {
+pub fn normalize_path(path: &Path) -> PathBuf {
     let mut normalized = PathBuf::new();
     for component in path.components() {
         match component {

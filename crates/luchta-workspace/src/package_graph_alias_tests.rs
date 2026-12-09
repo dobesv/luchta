@@ -1120,3 +1120,75 @@ fn dependency_override_matches_installed_parents_classic() {
         None
     );
 }
+
+fn app_bindings(graph: &PackageGraph) -> Vec<(String, String)> {
+    graph
+        .workspace_dependency_bindings(&PackageName::from("@example/app"))
+        .map(|(key, target)| (key.to_owned(), target.to_string()))
+        .collect()
+}
+
+#[test]
+fn workspace_dependency_bindings_is_empty_for_unknown_package() {
+    let dir = alias_workspace(r#"{ "forked": "workspace:packages/fork" }"#, "");
+    let graph = workspace_graph(&dir);
+
+    assert_eq!(
+        graph
+            .workspace_dependency_bindings(&PackageName::from("@example/missing"))
+            .count(),
+        0
+    );
+    // A package without workspace dependencies has no bindings either.
+    assert_eq!(
+        graph
+            .workspace_dependency_bindings(&PackageName::from("@example/fork"))
+            .count(),
+        0
+    );
+}
+
+#[test]
+fn workspace_dependency_bindings_exclude_lockfile_redirect_edges() {
+    let dir = transitive_workspace();
+    write(dir.path().join("yarn.lock"), TRANSITIVE_LOCKFILE);
+
+    let graph = workspace_graph(&dir);
+
+    // The redirect below `ext` is a graph edge but has no declared name.
+    assert_eq!(app_dependencies(&graph), vec!["@example/fork"]);
+    assert!(app_bindings(&graph).is_empty());
+}
+
+#[test]
+fn workspace_dependency_bindings_keep_the_declared_alias_key() {
+    let dir = alias_workspace(r#"{ "forked": "workspace:packages/fork" }"#, "");
+
+    assert_eq!(
+        app_bindings(&workspace_graph(&dir)),
+        vec![("forked".to_owned(), "@example/fork".to_owned())]
+    );
+}
+
+#[test]
+fn workspace_dependency_bindings_keep_many_to_one_targets_in_key_order() {
+    // Declared out of order; three keys bind the same workspace.
+    let dir = alias_workspace(
+        r#"{
+            "zeta": "workspace:packages/fork",
+            "@example/fork": "^1.0.0",
+            "alpha": "npm:@example/fork@1.0.0"
+        }"#,
+        "",
+    );
+
+    let fork = "@example/fork".to_owned();
+    assert_eq!(
+        app_bindings(&workspace_graph(&dir)),
+        vec![
+            ("@example/fork".to_owned(), fork.clone()),
+            ("alpha".to_owned(), fork.clone()),
+            ("zeta".to_owned(), fork),
+        ]
+    );
+}

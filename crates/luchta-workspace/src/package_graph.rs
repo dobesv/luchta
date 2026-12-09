@@ -6,7 +6,7 @@
 //! dependents, which matches build-order semantics.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     path::{Path, PathBuf},
 };
 
@@ -21,9 +21,9 @@ use petgraph::{
 use crate::{
     dependency_spec::WorkspaceTargets,
     lockfile_redirects::{load_root_lockfile, lockfile_redirect_edges},
-    manifest_dependencies::{workspace_dependency_names, PackageJsonDependencies},
+    manifest_dependencies::{workspace_dependency_bindings, PackageJsonDependencies},
     resolutions::Redirects,
-    WorkspaceError,
+    FileSystemManifests, ManifestSource, WorkspaceError,
 };
 
 mod overrides;
@@ -74,6 +74,9 @@ pub struct PackageGraph {
     indices_by_name: HashMap<PackageName, NodeIndex>,
     root_package: Option<PackageName>,
     redirects: Redirects,
+    /// Each package's manifest-declared workspace dependencies, keyed by the
+    /// dependency name it declares.
+    bindings: HashMap<PackageName, BTreeMap<String, PackageName>>,
 }
 
 impl PackageGraph {
@@ -124,6 +127,19 @@ impl PackageGraph {
         workspace_root: Option<&Path>,
         lockfile: Option<&dyn Lockfile>,
     ) -> Result<Self, WorkspaceError> {
+        Self::build_with_source(packages, workspace_root, lockfile, &FileSystemManifests)
+    }
+
+    /// Builds graph like [`PackageGraph::build_with`], reading every
+    /// `package.json` (and `yarn.lock`, when `lockfile` is `None`) from
+    /// `source` instead of the filesystem. `--since` uses this to build the
+    /// graph a base commit had straight from its git tree.
+    pub fn build_with_source(
+        packages: Vec<PackageNode>,
+        workspace_root: Option<&Path>,
+        lockfile: Option<&dyn Lockfile>,
+        source: &dyn ManifestSource,
+    ) -> Result<Self, WorkspaceError> {
         let (mut graph, indices_by_name) = Self::insert_nodes(packages)?;
         let targets = WorkspaceTargets::new(
             graph
@@ -131,26 +147,20 @@ impl PackageGraph {
                 .map(|package| (&package.name, package.path.as_path())),
             workspace_root,
         );
-        let mut redirects = Redirects::read(&targets, lockfile);
+        let mut redirects = Redirects::read(&targets, lockfile, source);
         let manifests = graph
             .node_weights()
-            .map(PackageJsonDependencies::read)
+            .map(|package| PackageJsonDependencies::read(package, source))
             .collect::<Result<Vec<_>, _>>()?;
         let loaded = lockfile
             .is_none()
             .then(|| Self::lockfile_needed(&targets, &redirects, &manifests))
             .flatten()
-            .and_then(load_root_lockfile);
+            .and_then(|root| load_root_lockfile(root, source));
         let lockfile = lockfile.or(loaded.as_deref());
         redirects.confirm_alias_targets(lockfile);
-        let edges = Self::collect_dependency_edges(
-            &graph,
-            &manifests,
-            &indices_by_name,
-            |package, manifest| {
-                workspace_dependency_names(package, manifest, &targets, &redirects, lockfile)
-            },
-        )?;
+        let bindings = Self::bind_dependencies(&graph, &manifests, &targets, &redirects, lockfile);
+        let edges = Self::collect_dependency_edges(&graph, &indices_by_name, &bindings)?;
         let declared = manifests
             .iter()
             .map(PackageJsonDependencies::declared_ranges)
@@ -179,6 +189,7 @@ impl PackageGraph {
             indices_by_name,
             root_package: None,
             redirects,
+            bindings,
         })
     }
 
@@ -232,24 +243,42 @@ impl PackageGraph {
         targets.root().filter(|_| needed)
     }
 
-    /// Resolves intra-workspace dependency edges from each package's manifest,
-    /// using `dependencies_of` to name the workspaces one depends on.
-    fn collect_dependency_edges(
+    /// Each package's manifest-declared workspace dependencies, by the
+    /// dependency name that declares them.
+    fn bind_dependencies(
         graph: &DiGraph<PackageNode, ()>,
         manifests: &[PackageJsonDependencies],
+        targets: &WorkspaceTargets,
+        redirects: &Redirects,
+        lockfile: Option<&dyn Lockfile>,
+    ) -> HashMap<PackageName, BTreeMap<String, PackageName>> {
+        graph
+            .node_weights()
+            .zip(manifests)
+            .map(|(package, manifest)| {
+                let bound =
+                    workspace_dependency_bindings(package, manifest, targets, redirects, lockfile);
+                (package.name.clone(), bound)
+            })
+            .collect()
+    }
+
+    /// Resolves intra-workspace dependency edges from each package's manifest,
+    /// using `bindings` to name the workspaces each one depends on.
+    fn collect_dependency_edges(
+        graph: &DiGraph<PackageNode, ()>,
         indices_by_name: &HashMap<PackageName, NodeIndex>,
-        dependencies_of: impl Fn(&PackageNode, &PackageJsonDependencies) -> HashSet<PackageName>,
+        bindings: &HashMap<PackageName, BTreeMap<String, PackageName>>,
     ) -> Result<HashSet<(NodeIndex, NodeIndex)>, WorkspaceError> {
         let mut edges = HashSet::new();
 
-        for ((source_index, package), manifest) in graph
-            .node_indices()
-            .zip(graph.node_weights())
-            .zip(manifests)
-        {
-            let dependency_names = dependencies_of(package, manifest);
+        for (source_index, package) in graph.node_indices().zip(graph.node_weights()) {
+            let dependency_names = bindings
+                .get(&package.name)
+                .into_iter()
+                .flat_map(|bound| bound.values());
             for dependency_name in dependency_names {
-                let dependency_index = *indices_by_name.get(&dependency_name).ok_or_else(|| {
+                let dependency_index = *indices_by_name.get(dependency_name).ok_or_else(|| {
                     WorkspaceError::Graph(format!(
                         "workspace dependency '{}' referenced by '{}' was not discovered",
                         dependency_name, package.name
@@ -270,6 +299,22 @@ impl PackageGraph {
     /// Returns true when graph contains no package nodes.
     pub fn is_empty(&self) -> bool {
         self.graph.node_count() == 0
+    }
+
+    /// Returns the workspaces `name`'s manifest depends on, by the dependency
+    /// name it declares (`"foo": "workspace:*"` or a root `resolutions`
+    /// redirect of `foo` both bind `foo`). Edges added for redirects below
+    /// third-party packages have no declared name and aren't included; see
+    /// [`PackageGraph::dependencies_of`] for every edge. Empty for a package
+    /// the graph doesn't have.
+    pub fn workspace_dependency_bindings(
+        &self,
+        name: &PackageName,
+    ) -> impl Iterator<Item = (&str, &PackageName)> {
+        self.bindings
+            .get(name)
+            .into_iter()
+            .flat_map(|bound| bound.iter().map(|(key, target)| (key.as_str(), target)))
     }
 
     /// Returns packages that `name` directly depends on.
