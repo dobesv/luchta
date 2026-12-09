@@ -42,9 +42,8 @@ edition = "2021"
 version = "0.3.11"
 license = "MIT"
 authors = ["Luchta Contributors"]
-# Rust 1.100 required by tsrs at pinned rev 3ce815c38ce93a1749422cf84d0d0b3232d44a7e,
-# which is the binding constraint. OXC at pinned rev
-# fa492d66e0df5d88ef68cf4c20d40f676611e547 requires Rust >= 1.97.0.
+# The pinned tsrs revision requires Rust 1.100, the binding constraint; recheck
+# when tsrs or oxc is bumped. Keep the rust pin in .tool-versions at or above it.
 rust-version = "1.100"
 repository = "https://example.com/luchta"
 homepage = "https://example.com/luchta"
