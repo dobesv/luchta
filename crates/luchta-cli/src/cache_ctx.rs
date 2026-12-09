@@ -15,7 +15,8 @@ use luchta_engine::{expand_input_patterns, InputExpansionError};
 use luchta_lockfiles::{parse_lockfile, EdgeOverride, Lockfile};
 use luchta_types::{EnvSpec, InputPattern, PackageName, TaskDefinition};
 use luchta_workspace::{
-    explicit_npm_alias_target, npm_alias_target, PackageGraph, PackageNode, ResolutionOverride,
+    explicit_npm_alias_target, npm_alias_target, FileSystemManifests, ManifestSource, PackageGraph,
+    PackageNode, ResolutionOverride,
 };
 use miette::{IntoDiagnostic, Result};
 use serde::Deserialize;
@@ -154,13 +155,27 @@ pub(crate) fn gather_pkg_dep_pairs(
     package_graph: &PackageGraph,
     lockfile: &LockfileState,
 ) -> Result<Vec<(String, String)>> {
-    gather_pkg_dep_pairs_filtered(
-        package,
-        package_graph,
-        &package.path,
-        lockfile,
-        &["**/*".to_string()],
-    )
+    gather_pkg_dep_pairs_from_source(package, package_graph, lockfile, &FileSystemManifests)
+}
+
+/// The `(name, version)` pairs of `package`'s external dependencies and
+/// their lockfile closures, reading `package`'s own manifest from
+/// `manifests`. `--since` passes the base commit's git tree here so the base
+/// closure uses the manifest that commit had.
+pub(crate) fn gather_pkg_dep_pairs_from_source(
+    package: &PackageNode,
+    package_graph: &PackageGraph,
+    lockfile: &LockfileState,
+    manifests: &dyn ManifestSource,
+) -> Result<Vec<(String, String)>> {
+    let Some(lockfile) = parsed_lockfile(lockfile)? else {
+        return Ok(Vec::new());
+    };
+    let external_dependencies = collect_external_dependencies(
+        read_package_json_external_deps_from(manifests, &package.path)?,
+    );
+    let selected_roots = dependency_roots_from_pairs(&external_dependencies, &package.path);
+    pairs_for_dependency_roots(package, package_graph, lockfile, selected_roots)
 }
 
 pub(crate) fn gather_pkg_dep_pairs_filtered(
@@ -170,15 +185,11 @@ pub(crate) fn gather_pkg_dep_pairs_filtered(
     lockfile: &LockfileState,
     dependency_patterns: &[String],
 ) -> Result<Vec<(String, String)>> {
-    let lockfile = match lockfile {
-        LockfileState::Absent => return Ok(Vec::new()),
-        LockfileState::Failed(msg) => return Err(miette::miette!("{msg}")),
-        LockfileState::Parsed(lf) => lf.as_ref(),
+    let Some(lockfile) = parsed_lockfile(lockfile)? else {
+        return Ok(Vec::new());
     };
     let package_json = read_package_json_external_deps(&package.path)?;
     let external_dependencies = collect_external_dependencies(package_json);
-
-    let (workspace_names, workspace_paths) = workspace_closure(package, package_graph)?;
     let selected_roots = select_dependency_roots(
         package,
         package_graph,
@@ -186,6 +197,27 @@ pub(crate) fn gather_pkg_dep_pairs_filtered(
         dependency_patterns,
         &external_dependencies,
     )?;
+    pairs_for_dependency_roots(package, package_graph, lockfile, selected_roots)
+}
+
+/// The parsed lockfile, `None` when absent, or the failure as an error.
+fn parsed_lockfile(lockfile: &LockfileState) -> Result<Option<&dyn Lockfile>> {
+    match lockfile {
+        LockfileState::Absent => Ok(None),
+        LockfileState::Failed(msg) => Err(miette::miette!("{msg}")),
+        LockfileState::Parsed(lf) => Ok(Some(lf.as_ref())),
+    }
+}
+
+/// Hashed `(name, version)` pairs for the external dependencies in
+/// `selected_roots` and their lockfile closures.
+fn pairs_for_dependency_roots(
+    package: &PackageNode,
+    package_graph: &PackageGraph,
+    lockfile: &dyn Lockfile,
+    selected_roots: BTreeSet<SelectedDependencyRoot>,
+) -> Result<Vec<(String, String)>> {
+    let (workspace_names, workspace_paths) = workspace_closure(package, package_graph)?;
     let mut pairs = BTreeSet::new();
 
     for selected_root in selected_roots {
@@ -292,7 +324,16 @@ fn resolution_override(
 }
 
 fn read_package_json_external_deps(package_path: &Path) -> Result<PackageJsonExternalDeps> {
-    let package_json = fs::read_to_string(package_path.join("package.json")).into_diagnostic()?;
+    read_package_json_external_deps_from(&FileSystemManifests, package_path)
+}
+
+fn read_package_json_external_deps_from(
+    manifests: &dyn ManifestSource,
+    package_path: &Path,
+) -> Result<PackageJsonExternalDeps> {
+    let package_json = manifests
+        .read_to_string(&package_path.join("package.json"))
+        .into_diagnostic()?;
     serde_json::from_str(&package_json).into_diagnostic()
 }
 

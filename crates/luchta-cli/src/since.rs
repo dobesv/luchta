@@ -7,12 +7,13 @@ use gix::status::plumbing::{self, index_as_worktree::traits::SubmoduleStatus};
 use luchta_cache::PathRequestMatcher;
 use luchta_engine::{expand_input_patterns, TaskGraph};
 use luchta_types::{PackageName, TaskDefinition, TaskId, TaskName};
-use luchta_workspace::{PackageGraph, PackageNode, WorkspaceError};
+use luchta_workspace::{FileSystemManifests, PackageGraph, PackageNode, WorkspaceError};
 use miette::Diagnostic;
 use thiserror::Error;
 
+use crate::base_workspace::BaseWorkspace;
 use crate::cache_ctx::{load_lockfile_state, parse_lockfile_content, LockfileState};
-use crate::dep_closure_diff::packages_with_changed_dep_closures;
+use crate::dep_closure_diff::{packages_with_changed_dep_closures, ClosureSide};
 use crate::tool_versions::{tool_version_changes_from_tree, ToolVersionChanges};
 
 #[derive(Debug, Error, Diagnostic)]
@@ -307,22 +308,36 @@ fn packages_changed_by_paths_and_lockfile(
         affected_packages_from_paths(changed_paths, repo_root, package_graph)?;
 
     let lockfile_path = repo_relative_lockfile_path(workspace_root, repo_root)?;
+    let workspace_relative = lockfile_path.parent().unwrap_or(Path::new(""));
     let repo = discover_repo(workspace_root)?;
     let base_tree = resolve_ref_tree(&repo, since_ref)?;
-    let base = lockfile_state_from_tree(&base_tree, &lockfile_path);
-    let head = load_lockfile_state(workspace_root);
+    // The base closures use the base commit's own graph and manifests, so a
+    // dependency whose resolution changed (root `resolutions`, npm aliases,
+    // workspaces added or renamed) shows up even when yarn.lock agrees.
+    let base = BaseWorkspace::load(
+        &base_tree,
+        workspace_relative,
+        workspace_root,
+        lockfile_state_from_tree(&base_tree, &lockfile_path),
+    );
+    let head_lockfile = load_lockfile_state(workspace_root);
+    let head = ClosureSide {
+        lockfile: &head_lockfile,
+        package_graph,
+        manifests: &FileSystemManifests,
+    };
     let candidates = package_graph
         .as_graph()
         .node_weights()
         .filter(|node| Some(&node.name) != package_graph.root_package());
     // Note: no byte-equality fast path (e.g., base.blob == head.bytes) because
     // identical malformed lockfiles at both base and head must select all
-    // candidates. The Failed → all rule in packages_with_changed_dep_closures
-    // runs first.
+    // candidates, and identical lockfiles can still resolve differently when
+    // the manifests changed. The Failed → all rule in
+    // packages_with_changed_dep_closures runs first.
     changed_packages.extend(packages_with_changed_dep_closures(
         candidates,
-        package_graph,
-        &base,
+        &base.side(),
         &head,
     ));
 
@@ -750,7 +765,7 @@ mod tests {
     use tempfile::TempDir;
 
     const PKG_A_JSON: &str = "{\n  \"name\": \"@repo/a\"\n}\n";
-    const ROOT_PKG_JSON: &str = "{\n  \"name\": \"root\"\n}\n";
+    const ROOT_PKG_JSON: &str = "{\n  \"name\": \"root\",\n  \"workspaces\": [\"packages/*\"]\n}\n";
 
     /// Package-level view of [`since_affected`] over an empty task graph: no
     /// task declares inputs, so the result is purely the package analysis and
@@ -896,7 +911,9 @@ mod tests {
         // Each case: (initial files, changed file, graph builder, expected set).
         // A direct package change is attributed to that package; changes to
         // repo-root files (including the root package's own directory) map to no
-        // package and yield an empty affected set.
+        // package and yield an empty affected set. Every case has a root
+        // manifest with `workspaces`; without one the base workspace is
+        // unreadable and every package would be selected.
         struct Case {
             initial: &'static [(&'static str, &'static str)],
             changed: (&'static str, &'static str),
@@ -907,6 +924,7 @@ mod tests {
         let cases = [
             Case {
                 initial: &[
+                    ("package.json", ROOT_PKG_JSON),
                     ("packages/a/package.json", PKG_A_JSON),
                     ("packages/a/src/index.ts", "export const value = 1;\n"),
                 ],
@@ -916,6 +934,7 @@ mod tests {
             },
             Case {
                 initial: &[
+                    ("package.json", ROOT_PKG_JSON),
                     ("packages/a/package.json", PKG_A_JSON),
                     ("packages/a/src/index.ts", "export const value = 1;\n"),
                     ("README.md", "base\n"),
@@ -958,6 +977,9 @@ mod tests {
     #[test]
     fn affected_packages_include_transitive_dependents() {
         let repo = TestRepo::new();
+        // The root manifest makes the base workspace discoverable, so the
+        // base graph matches HEAD's and only the edit to `a` drives selection.
+        repo.write_file("package.json", ROOT_PKG_JSON);
         repo.write_file("packages/a/package.json", &package_json("@repo/a", &[]));
         repo.write_file(
             "packages/b/package.json",
@@ -970,18 +992,35 @@ mod tests {
 
         repo.write_file("packages/a/src/index.ts", "export const value = 2;\n");
 
-        let graph = package_graph(
+        let graph = package_graph_with_root(
             repo.path(),
-            [("@repo/a", "packages/a"), ("@repo/b", "packages/b")],
+            "root",
+            [
+                ("root", "."),
+                ("@repo/a", "packages/a"),
+                ("@repo/b", "packages/b"),
+            ],
         );
         let affected = affected_packages(repo.path(), repo.path(), &base_ref, &graph).unwrap();
 
         assert_eq!(affected, package_name_set(["@repo/a", "@repo/b"]));
+
+        // A change to `b` alone doesn't reach `a`, so the result above came
+        // from propagation rather than a whole-workspace fallback.
+        repo.git_add_and_commit_all();
+        let base_ref = repo.head_commit();
+        repo.write_file("packages/b/src/index.ts", "export const value = 2;\n");
+        let affected = affected_packages(repo.path(), repo.path(), &base_ref, &graph).unwrap();
+        assert_eq!(affected, package_name_set(["@repo/b"]));
     }
 
     #[test]
     fn affected_packages_choose_deepest_matching_package() {
         let repo = TestRepo::new();
+        repo.write_file(
+            "package.json",
+            "{\n  \"name\": \"root\",\n  \"workspaces\": [\"packages/*\", \"packages/a/nested\"]\n}\n",
+        );
         repo.write_file("packages/a/package.json", &package_json("@repo/a", &[]));
         repo.write_file(
             "packages/a/nested/package.json",
@@ -1017,6 +1056,9 @@ mod tests {
     /// invisible to plain path-to-package mapping.
     fn repo_with_root_file_workspace() -> (TestRepo, String, PackageGraph) {
         let repo = TestRepo::new();
+        // The base workspace is read from git, so it needs a real root
+        // manifest for its `@repo/b` -> `@repo/a` edge to match HEAD's.
+        repo.write_file("package.json", r#"{"workspaces":["packages/*"]}"#);
         repo.write_file("packages/a/package.json", &package_json("@repo/a", &[]));
         repo.write_file(
             "packages/b/package.json",
@@ -1202,7 +1244,16 @@ mod tests {
     #[test]
     fn root_task_upstream_inputs_resolve_when_root_package_has_workspace_deps() {
         let repo = TestRepo::new();
-        repo.write_file("package.json", &package_json("root", &["@repo/a"]));
+        repo.write_file(
+            "package.json",
+            concat!(
+                "{\n",
+                "  \"name\": \"root\",\n",
+                "  \"workspaces\": [\"packages/*\"],\n",
+                "  \"dependencies\": { \"@repo/a\": \"workspace:*\" }\n",
+                "}\n",
+            ),
+        );
         repo.write_file("packages/a/package.json", &package_json("@repo/a", &[]));
         repo.write_file(
             "packages/b/package.json",
@@ -1240,6 +1291,9 @@ mod tests {
         let affected =
             since_affected(repo.path(), repo.path(), &base_ref, &graph, &task_graph).unwrap();
         assert!(!affected.contains_affected_root_task(&TaskName::from("deploy")));
+        // The base workspace is readable and unchanged, so a README edit
+        // selects no packages; the root task isn't selected by a fallback.
+        assert!(affected.packages().is_empty());
         // The root package has @repo/a as an upstream, so `^` resolved to a
         // positive include and the task is filtered like any declared-input
         // root task instead of keeping the bypass.
@@ -1579,13 +1633,18 @@ mod tests {
   resolution: "left-pad@npm:1.0.0"
 "#;
 
+    /// The base side discovers packages from the commit's root manifest, so
+    /// lockfile fixtures need a real workspace list.
+    const WORKSPACE_ROOT_PKG_JSON: &str =
+        r#"{"name":"root","private":true,"workspaces":["packages/*"]}"#;
+
     fn lockfile_workspace(
         repo: &TestRepo,
         prefix: &Path,
         lockfile: impl AsRef<[u8]>,
     ) -> PackageGraph {
         for (path, contents) in [
-            ("package.json", ROOT_PKG_JSON.to_owned()),
+            ("package.json", WORKSPACE_ROOT_PKG_JSON.to_owned()),
             (
                 "packages/a/package.json",
                 r#"{"name":"@repo/a","dependencies":{"foo":"^2.0.0"}}"#.to_owned(),
@@ -1724,6 +1783,165 @@ mod tests {
         std::env::set_current_dir(original_dir).unwrap();
 
         assert_eq!(result.unwrap(), package_name_set(["@repo/a", "@repo/b"]));
+    }
+
+    const LEAF_LOCKFILE: &str = r#"__metadata:
+  version: 8
+  cacheKey: 10
+
+"leaf@npm:^1.0.0":
+  version: 1.0.0
+  resolution: "leaf@npm:1.0.0"
+  checksum: 10/leaf
+"#;
+
+    /// Commits `base`, applies `head` on top in the working tree and returns
+    /// the packages the dependency-closure diff alone selects, using HEAD's
+    /// graph discovered from disk as `luchta run` does.
+    fn closure_changes(base: &[(&str, &str)], head: &[(&str, &str)]) -> HashSet<PackageName> {
+        let repo = TestRepo::new();
+        for (path, contents) in base {
+            repo.write_file(path, contents);
+        }
+        repo.git_add_and_commit_all();
+        let base_ref = repo.head_commit();
+        for (path, contents) in head {
+            repo.write_file(path, contents);
+        }
+        let root = repo.path();
+        let packages = luchta_workspace::WorkspaceDiscovery::discover(
+            &luchta_workspace::YarnWorkspace::new(root),
+        )
+        .unwrap();
+        let graph = PackageGraph::build_for_workspace(packages, root)
+            .unwrap()
+            .with_root_package(PackageName::from("root"));
+        super::packages_changed_by_paths_and_lockfile(
+            root,
+            root,
+            &base_ref,
+            &graph,
+            &HashSet::new(),
+        )
+        .unwrap()
+    }
+
+    fn leaf_workspace(app_manifest: &'static str) -> Vec<(&'static str, &'static str)> {
+        vec![
+            ("package.json", WORKSPACE_ROOT_PKG_JSON),
+            ("packages/app/package.json", app_manifest),
+            (
+                "packages/leaf-fork/package.json",
+                r#"{"name":"@example/leaf-fork","version":"1.0.0"}"#,
+            ),
+            ("yarn.lock", LEAF_LOCKFILE),
+        ]
+    }
+
+    const APP_WITH_REGISTRY_LEAF: &str = r#"{"name":"app","dependencies":{"leaf":"^1.0.0"}}"#;
+
+    #[test]
+    fn root_resolution_redirecting_dependency_to_workspace_selects_dependent() {
+        let base = leaf_workspace(APP_WITH_REGISTRY_LEAF);
+        let head = [(
+            "package.json",
+            r#"{"name":"root","private":true,"workspaces":["packages/*"],"resolutions":{"leaf":"workspace:packages/leaf-fork"}}"#,
+        )];
+
+        assert_eq!(closure_changes(&base, &head), package_name_set(["app"]));
+    }
+
+    #[test]
+    fn root_resolution_removed_selects_dependent() {
+        let mut base = leaf_workspace(APP_WITH_REGISTRY_LEAF);
+        base[0].1 = r#"{"name":"root","private":true,"workspaces":["packages/*"],"resolutions":{"leaf":"workspace:packages/leaf-fork"}}"#;
+        let head = [("package.json", WORKSPACE_ROOT_PKG_JSON)];
+
+        assert_eq!(closure_changes(&base, &head), package_name_set(["app"]));
+    }
+
+    #[test]
+    fn plain_range_to_npm_alias_of_workspace_selects_package() {
+        let base = leaf_workspace(APP_WITH_REGISTRY_LEAF);
+        let head = [(
+            "packages/app/package.json",
+            r#"{"name":"app","dependencies":{"leaf":"npm:@example/leaf-fork@^1.0.0"}}"#,
+        )];
+
+        assert_eq!(closure_changes(&base, &head), package_name_set(["app"]));
+    }
+
+    #[test]
+    fn unchanged_graph_and_lockfile_select_nothing() {
+        let base = leaf_workspace(APP_WITH_REGISTRY_LEAF);
+
+        assert!(closure_changes(&base, &[]).is_empty());
+    }
+
+    #[test]
+    fn package_added_at_head_is_selected_as_base_missing() {
+        let base = leaf_workspace(APP_WITH_REGISTRY_LEAF);
+        let head = [(
+            "packages/new/package.json",
+            r#"{"name":"new","dependencies":{"leaf":"^1.0.0"}}"#,
+        )];
+
+        assert_eq!(closure_changes(&base, &head), package_name_set(["new"]));
+    }
+
+    /// A package missing from the base graph is selected by the closure diff
+    /// alone, even with no dependencies at HEAD (`closure_changes` passes no
+    /// changed paths).
+    #[test]
+    fn package_added_at_head_without_dependencies_is_selected() {
+        let base = leaf_workspace(APP_WITH_REGISTRY_LEAF);
+        let head = [("packages/new/package.json", r#"{"name":"new"}"#)];
+
+        assert_eq!(closure_changes(&base, &head), package_name_set(["new"]));
+    }
+
+    /// A tracked package can join the workspace through the root `workspaces`
+    /// field alone. None of its files change and, without a lockfile, it has
+    /// no external pairs, but it's still new to the workspace.
+    #[test]
+    fn package_joining_through_root_workspaces_change_is_selected() {
+        let repo = TestRepo::new();
+        repo.write_file("package.json", ROOT_PKG_JSON);
+        repo.write_file("packages/a/package.json", &package_json("@repo/a", &[]));
+        repo.write_file("tools/x/package.json", &package_json("@repo/x", &[]));
+        repo.git_add_and_commit_all();
+        let base_ref = repo.head_commit();
+
+        repo.write_file(
+            "package.json",
+            "{\n  \"name\": \"root\",\n  \"workspaces\": [\"packages/*\", \"tools/*\"]\n}\n",
+        );
+        let root = repo.path();
+        let packages = luchta_workspace::WorkspaceDiscovery::discover(
+            &luchta_workspace::YarnWorkspace::new(root),
+        )
+        .unwrap();
+        let graph = PackageGraph::build_for_workspace(packages, root)
+            .unwrap()
+            .with_root_package(PackageName::from("root"));
+
+        let affected = affected_packages(root, root, &base_ref, &graph).unwrap();
+        assert_eq!(affected, package_name_set(["@repo/x"]));
+    }
+
+    #[test]
+    fn unreadable_base_manifest_selects_all_non_root_packages() {
+        let mut base = leaf_workspace(APP_WITH_REGISTRY_LEAF);
+        base[2].1 = "{ not json";
+        let head = [(
+            "packages/leaf-fork/package.json",
+            r#"{"name":"@example/leaf-fork","version":"1.0.0"}"#,
+        )];
+
+        assert_eq!(
+            closure_changes(&base, &head),
+            package_name_set(["app", "@example/leaf-fork"])
+        );
     }
 
     #[test]

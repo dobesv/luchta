@@ -1,9 +1,6 @@
 //! Workspace dependencies read from member manifests.
 
-use std::{
-    collections::{HashMap, HashSet},
-    fs,
-};
+use std::collections::{BTreeMap, HashMap};
 
 use luchta_lockfiles::Lockfile;
 use luchta_types::PackageName;
@@ -12,7 +9,7 @@ use serde::Deserialize;
 use crate::{
     dependency_spec::WorkspaceTargets,
     resolutions::{Override, Redirects},
-    PackageNode, WorkspaceError,
+    ManifestSource, PackageNode, WorkspaceError,
 };
 
 /// The dependency maps of a workspace manifest that produce graph edges.
@@ -30,10 +27,13 @@ pub(crate) struct PackageJsonDependencies {
 }
 
 impl PackageJsonDependencies {
-    /// Reads the dependency maps of `package`'s manifest.
-    pub(crate) fn read(package: &PackageNode) -> Result<Self, WorkspaceError> {
+    /// Reads the dependency maps of `package`'s manifest from `source`.
+    pub(crate) fn read(
+        package: &PackageNode,
+        source: &dyn ManifestSource,
+    ) -> Result<Self, WorkspaceError> {
         let package_json_path = package.path.join("package.json");
-        let contents = fs::read_to_string(&package_json_path).map_err(|error| {
+        let contents = source.read_to_string(&package_json_path).map_err(|error| {
             WorkspaceError::Graph(format!(
                 "failed to read {}: {error}",
                 package_json_path.display()
@@ -83,20 +83,21 @@ pub fn effective_dependencies<'a>(
         .chain(dev_dependencies)
 }
 
-/// Returns the workspaces `package` depends on: by key, through an aliasing
-/// specifier, or through a root `resolutions` redirect of the key.
+/// Returns the workspaces `package` depends on, keyed by the dependency name
+/// it declares: by key, through an aliasing specifier, or through a root
+/// `resolutions` redirect of the key.
 ///
 /// Workspaces match by name alone, but Yarn links one only when its version
 /// satisfies the range: next to a local `has-flag@1.0.0`, `npm:has-flag@^4`
 /// installs the registry package. When `lockfile` records an `npm:`
 /// declaration as installed from outside the project, it adds no edge.
-pub(crate) fn workspace_dependency_names(
+pub(crate) fn workspace_dependency_bindings(
     package: &PackageNode,
     manifest: &PackageJsonDependencies,
     targets: &WorkspaceTargets,
     redirects: &Redirects,
     lockfile: Option<&dyn Lockfile>,
-) -> HashSet<PackageName> {
+) -> BTreeMap<String, PackageName> {
     let installed_externally = |key: &str, spec: &str| {
         spec.starts_with("npm:")
             && lockfile.is_some_and(|lockfile| lockfile.resolves_outside_workspaces("", key, spec))
@@ -107,17 +108,23 @@ pub(crate) fn workspace_dependency_names(
             // A matching `resolutions` entry replaces the declared dependency
             // outright: an outside replacement means no edge, not the
             // declared one.
-            match redirects.target_for_workspace(package.name.as_str(), &package.path, key, spec) {
+            let target = match redirects.target_for_workspace(
+                package.name.as_str(),
+                &package.path,
+                key,
+                spec,
+            ) {
                 Some(Override::Workspace(target)) => Some(target.clone()),
                 Some(Override::External(_)) => None,
                 None => targets
                     .dependency_target(&package.path, key, spec)
                     .filter(|_| !installed_externally(key, spec)),
-            }
+            };
+            target.map(|target| (key.clone(), target))
         })
         // A package linking itself, by redirect or by an alias such as
         // `"self": "workspace:packages/app"` in `packages/app`, is not a
         // graph edge.
-        .filter(|target| *target != package.name)
+        .filter(|(_, target)| *target != package.name)
         .collect()
 }

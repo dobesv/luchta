@@ -9,15 +9,17 @@ mod dependency_spec;
 pub mod discovery;
 mod lockfile_redirects;
 mod manifest_dependencies;
+mod manifest_source;
 pub mod package_graph;
 mod resolutions;
 mod yarn_classic;
 
 use thiserror::Error;
 
-pub use dependency_spec::{explicit_npm_alias_target, npm_alias_target};
+pub use dependency_spec::{explicit_npm_alias_target, normalize_path, npm_alias_target};
 pub use discovery::{find_package_name_at, WorkspaceDiscovery, YarnWorkspace};
 pub use manifest_dependencies::effective_dependencies;
+pub use manifest_source::{FileSystemManifests, ManifestSource};
 pub use package_graph::{PackageGraph, PackageNode, ResolutionOverride};
 
 /// Errors produced by workspace discovery and package graph operations.
