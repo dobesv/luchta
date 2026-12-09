@@ -263,3 +263,9 @@ them as workflow artifacts instead of publishing a release.
   check-runs; alongside `Test` and `Format` (the job names in
   `.github/workflows/ci.yml`). If you rename or add a CI job, update the
   `merge_conditions` in `.mergify.yml` to match.
+- A PR that leaves the Mergify queue (failed checks, `checks_timeout`, or a
+  conflict) is not queued again when it later goes green, even after a new
+  push. Comment `@mergifyio requeue` on it. The queue tests PRs in batches
+  and squashes each one separately, so two PRs that only build together,
+  such as a crate and the companion bump that adapts to it, can both merge.
+  The first one's commit on `main` then doesn't build on its own.
