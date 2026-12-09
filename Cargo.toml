@@ -39,7 +39,7 @@ members = [
 
 [workspace.package]
 edition = "2021"
-version = "0.3.11"
+version = "0.3.12"
 license = "MIT"
 authors = ["Luchta Contributors"]
 # The pinned tsrs revision requires Rust 1.100, the binding constraint; recheck
