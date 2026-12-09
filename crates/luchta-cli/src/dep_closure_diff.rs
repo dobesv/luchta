@@ -80,11 +80,12 @@ impl ClosureSide<'_> {
 /// new to the workspace and always counts: it may have joined through a
 /// root `workspaces` change alone, with none of its own files changed.
 ///
-/// Failed states on either side or per-package resolution errors count as changes
-/// because the closures cannot be diffed. An Absent side has no external
-/// pairs, but its workspace edges are still compared. Unlike
-/// `LockfileWatchState::affected_packages`, which treats a missing lockfile as
-/// everything changed, an Absent base here means no external dependencies at that ref.
+/// A failed lockfile state on either side, or a per-package resolution error,
+/// counts every supplied package (or just that package) as changed, because
+/// the closures cannot be diffed. An Absent lockfile contributes no external
+/// pairs, so it is compared like any other side: workspace edges and
+/// dependency-name bindings still count. An Absent base therefore means "no
+/// external dependencies at that ref", not "everything changed".
 pub(crate) fn packages_with_changed_dep_closures<'a>(
     packages: impl IntoIterator<Item = &'a PackageNode>,
     base: &ClosureSide<'_>,
