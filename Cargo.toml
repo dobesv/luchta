@@ -145,8 +145,8 @@ tsrs_tsoptions = { git = "https://github.com/oxc-project/tsrs.git", rev = "3ce81
 tsrs_vfs = { git = "https://github.com/oxc-project/tsrs.git", rev = "3ce815c38ce93a1749422cf84d0d0b3232d44a7e" }
 
 # swc pinned exact — SWC breaks public API on minor bumps. See plan note a394e139 (probe).
-swc_core = { version = "=80.0.1", features = ["base_module", "common", "ecma_ast", "ecma_parser", "ecma_helpers_inline"] }
-styled_components = "=18.0.0"
+swc_core = { version = "=86.0.2", features = ["base_module", "common", "ecma_ast", "ecma_parser", "ecma_helpers_inline"] }
+styled_components = "=27.0.0"
 
 # Match oxlint's own release settings (fat LTO, one codegen unit) so the
 # bundled oxc crates run at full speed; without this the workers lint
