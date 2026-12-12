@@ -2,7 +2,7 @@
 //!
 //! [`YarnWorkspace`] discovers workspace packages from the root `package.json`,
 //! and [`PackageGraph`] builds the workspace dependency graph from manifest
-//! declarations, `npm:`/`workspace:` aliases, and root `resolutions` redirects
+//! declarations, `npm:`/`workspace:`/`portal:` aliases, and root `resolutions` redirects
 //! (walking `yarn.lock` via `luchta-lockfiles` when needed).
 
 mod dependency_spec;

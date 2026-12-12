@@ -13,6 +13,13 @@ use crate::resolutions::{Override, Parent};
 pub enum ResolutionOverride {
     /// The dependency installs this workspace instead.
     Workspace(PackageName),
+    /// The directory is registered as `target`, but Yarn installs the portal
+    /// through `replacement` under its own locator. Its dependency closure
+    /// still needs hashing: alias-scoped child resolutions can differ.
+    WorkspacePortal {
+        target: PackageName,
+        replacement: String,
+    },
     /// The dependency installs this replacement specifier (`2.0.0`,
     /// `npm:other@1`) instead of the declared one.
     Replacement(String),
@@ -65,12 +72,9 @@ impl PackageGraph {
         range: &str,
     ) -> Option<ResolutionOverride> {
         let parent = Parent::from_locator(parent_locator);
-        Some(match self.redirects.target_for(parent, name, range)? {
-            Override::Workspace(target) => ResolutionOverride::Workspace(target.clone()),
-            Override::External(replacement) => {
-                ResolutionOverride::Replacement(replacement.to_string())
-            }
-        })
+        self.redirects
+            .target_for(parent, name, range)
+            .map(ResolutionOverride::from)
     }
 
     fn override_for(
@@ -80,14 +84,21 @@ impl PackageGraph {
         name: &str,
         range: &str,
     ) -> Option<ResolutionOverride> {
-        match self
-            .redirects
-            .target_for_workspace(workspace_name, path, name, range)?
-        {
-            Override::Workspace(target) => Some(ResolutionOverride::Workspace(target.clone())),
-            Override::External(replacement) => {
-                Some(ResolutionOverride::Replacement(replacement.to_string()))
-            }
+        self.redirects
+            .target_for_workspace(workspace_name, path, name, range)
+            .map(ResolutionOverride::from)
+    }
+}
+
+impl From<Override<'_>> for ResolutionOverride {
+    fn from(found: Override<'_>) -> Self {
+        match found {
+            Override::Workspace(target) => Self::Workspace(target.clone()),
+            Override::WorkspacePortal(target, replacement) => Self::WorkspacePortal {
+                target: target.clone(),
+                replacement: replacement.to_owned(),
+            },
+            Override::External(replacement) => Self::Replacement(replacement.to_owned()),
         }
     }
 }

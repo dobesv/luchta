@@ -1325,3 +1325,120 @@ fn since_ignores_tool_versions_directory_with_empty_tool_declarations() {
         .unwrap();
     fixture.assert_selected(&["build"], &["a#build", "b#build"]);
 }
+
+#[test]
+fn since_portal_target_change_selects_consumers() {
+    for (dependencies, resolutions) in [
+        (
+            serde_json::json!({"@types/demo":"portal:../a"}),
+            serde_json::json!({}),
+        ),
+        (
+            serde_json::json!({"@types/demo":"workspace:packages/a"}),
+            serde_json::json!({"@types/demo":"portal:./packages/a"}),
+        ),
+        (
+            serde_json::json!({"@types/demo":"^1.0.0"}),
+            serde_json::json!({"b/@types/demo":"portal:./packages/a"}),
+        ),
+    ] {
+        let mut fixture = LockfileSinceFixture::new(common::YARN_BERRY_DEP_CLOSURES);
+        let root = fixture.temp.child("package.json");
+        let mut manifest: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(root.path()).unwrap()).unwrap();
+        manifest["packageManager"] = serde_json::json!("yarn@4.18.1");
+        manifest["resolutions"] = resolutions;
+        root.write_str(&manifest.to_string()).unwrap();
+        fixture
+            .temp
+            .child("packages/b/package.json")
+            .write_str(&serde_json::json!({"name":"b","dependencies":dependencies}).to_string())
+            .unwrap();
+        git_commit_all(fixture.temp.path(), "link b to a through a portal");
+        fixture.base = git_stdout(&fixture.temp, &["rev-parse", "HEAD"]);
+        fixture.assert_selection(ExpectedTasks::None);
+        fixture
+            .temp
+            .child("packages/a/src/index.ts")
+            .write_str("export const changed = true;")
+            .unwrap();
+        git_commit_paths(
+            fixture.temp.path(),
+            &["packages/a/src/index.ts"],
+            "change portal target source",
+        );
+        fixture.assert_selection(ExpectedTasks::AAndB);
+    }
+}
+
+/// Alias identity selects ~4 for has-flag; c@workspace still installs ^4.
+fn portal_since_fixture(dependency_field: &str, child_resolution: &str) -> LockfileSinceFixture {
+    let mut fixture = LockfileSinceFixture::new(include_str!("common/portal-workspace.lock"));
+    let root = fixture.temp.child("package.json");
+    let mut manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(root.path()).unwrap()).unwrap();
+    manifest["resolutions"] = serde_json::json!({
+        "left-pad": "portal:./packages/c",
+        "left-pad/has-flag": child_resolution,
+    });
+    root.write_str(&manifest.to_string()).unwrap();
+    fixture
+        .temp
+        .child("packages/a/package.json")
+        .write_str(&serde_json::json!({"name":"a",dependency_field:{"left-pad":"^1"}}).to_string())
+        .unwrap();
+    fixture
+        .temp
+        .child("packages/c/package.json")
+        .write_str(r#"{"name":"c","dependencies":{"has-flag":"^4"}}"#)
+        .unwrap();
+    git_commit_all(
+        fixture.temp.path(),
+        "install portal with alias-scoped child resolution",
+    );
+    fixture.base = git_stdout(&fixture.temp, &["rev-parse", "HEAD"]);
+    fixture
+}
+
+#[test]
+fn since_portal_alias_child_lockfile_bump_selects_consumers() {
+    for dependency_field in ["dependencies", "optionalDependencies"] {
+        let fixture = portal_since_fixture(dependency_field, "~4");
+        fixture.assert_selection(ExpectedTasks::None);
+        fixture.change_lockfile(
+            &include_str!("common/portal-workspace.lock").replace("4.0.1", "4.0.2"),
+            true,
+        );
+        // c's own installed closure remains unchanged. Optional portals do
+        // not add scheduling edges, but their installed children still hash.
+        fixture.assert_selection(ExpectedTasks::AAndB);
+    }
+}
+
+#[test]
+fn since_portal_alias_workspace_child_source_change_selects_consumer() {
+    let mut fixture = portal_since_fixture("dependencies", "workspace:packages/b");
+    // b is now the alias-specific prerequisite, not a consumer of a.
+    fixture
+        .temp
+        .child("packages/b/package.json")
+        .write_str(r#"{"name":"b"}"#)
+        .unwrap();
+    git_commit_all(
+        fixture.temp.path(),
+        "set alias-specific workspace prerequisite",
+    );
+    fixture.base = git_stdout(&fixture.temp, &["rev-parse", "HEAD"]);
+    fixture.assert_selection(ExpectedTasks::None);
+    fixture
+        .temp
+        .child("packages/b/src/index.ts")
+        .write_str("export const changed = true;")
+        .unwrap();
+    git_commit_paths(
+        fixture.temp.path(),
+        &["packages/b/src/index.ts"],
+        "change portal alias child source",
+    );
+    fixture.assert_selection(ExpectedTasks::AAndB);
+}

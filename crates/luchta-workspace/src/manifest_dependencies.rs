@@ -114,7 +114,9 @@ pub(crate) fn workspace_dependency_bindings(
                 key,
                 spec,
             ) {
-                Some(Override::Workspace(target)) => Some(target.clone()),
+                Some(Override::Workspace(target) | Override::WorkspacePortal(target, _)) => {
+                    Some(target.clone())
+                }
                 Some(Override::External(_)) => None,
                 None => targets
                     .dependency_target(&package.path, key, spec)

@@ -123,6 +123,9 @@ impl<'a> Parent<'a> {
 pub(crate) enum Override<'a> {
     /// The dependency installs this workspace.
     Workspace(&'a PackageName),
+    /// The directory is a workspace, but Yarn installs it under a portal
+    /// locator whose dependency resolutions can differ from the workspace's.
+    WorkspacePortal(&'a PackageName, &'a str),
     /// The dependency installs this replacement specifier instead, which
     /// resolves outside the workspace.
     External(&'a str),
@@ -269,6 +272,9 @@ impl Redirects {
             .iter()
             .find(|redirect| redirect.matches(parent, name, range))
             .map(|redirect| match &redirect.target {
+                Some(target) if redirect.replacement.starts_with("portal:") => {
+                    Override::WorkspacePortal(target, &redirect.replacement)
+                }
                 Some(target) => Override::Workspace(target),
                 None => Override::External(&redirect.replacement),
             })
