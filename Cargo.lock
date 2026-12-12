@@ -3156,6 +3156,7 @@ dependencies = [
  "luchta-glob",
  "luchta-lockfiles",
  "luchta-types",
+ "percent-encoding",
  "petgraph 0.8.3",
  "serde",
  "serde_json",

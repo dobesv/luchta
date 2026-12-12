@@ -746,3 +746,74 @@ fn yarn1_walk_skips_edge_redirected_to_a_workspace() {
     assert_eq!(has_flag_versions(&pairs), Vec::<&str>::new(), "{pairs:?}");
     assert!(pairs.iter().any(|(name, _)| name == "supports-color"));
 }
+
+// The same directory has two installed identities: c@workspace and
+// left-pad@portal. Only the latter matches left-pad/has-flag.
+#[test]
+fn portal_workspace_replacement_hashes_installed_children() {
+    for dependency_field in ["dependencies", "optionalDependencies"] {
+        let root = TempDir::new().unwrap();
+        let packages = workspace(
+            root.path(),
+            r#"{"left-pad":"portal:./packages/c","left-pad/has-flag":"~4"}"#,
+            &[
+                (
+                    "a",
+                    &format!(r#"{{"name":"a","{dependency_field}":{{"left-pad":"^1"}}}}"#),
+                ),
+                ("c", r#"{"name":"c","dependencies":{"has-flag":"^4"}}"#),
+            ],
+        );
+        let lockfile = include_str!("../tests/common/portal-workspace.lock");
+        let graph = graph_with_lockfile(root.path(), &packages, lockfile);
+        let dependencies = graph.dependencies_of(&packages[0].name).unwrap();
+        assert_eq!(
+            dependencies.len(),
+            usize::from(dependency_field == "dependencies")
+        );
+        let base =
+            gather_pkg_dep_pairs(&packages[0], &graph, &parse_lockfile_content(lockfile)).unwrap();
+        assert_eq!(has_flag_versions(&base), ["4.0.1"], "{base:?}");
+        let head = lockfile.replace("4.0.1", "4.0.2");
+        assert_ne!(
+            base,
+            gather_pkg_dep_pairs(&packages[0], &graph, &parse_lockfile_content(&head)).unwrap()
+        );
+        assert_eq!(
+            gather_pkg_dep_pairs(&packages[1], &graph, &parse_lockfile_content(lockfile)).unwrap(),
+            gather_pkg_dep_pairs(&packages[1], &graph, &parse_lockfile_content(&head)).unwrap(),
+            "workspace identity's installed closure did not change"
+        );
+    }
+}
+
+#[test]
+fn portal_workspace_replacement_below_external_package_hashes_children() {
+    let root = TempDir::new().unwrap();
+    let packages = workspace(
+        root.path(),
+        r#"{"left-pad":"portal:./packages/c","left-pad/has-flag":"~4"}"#,
+        &[
+            ("a", r#"{"name":"a","dependencies":{"ext":"^1"}}"#),
+            ("c", r#"{"name":"c","dependencies":{"has-flag":"^4"}}"#),
+        ],
+    );
+    let lockfile = format!(
+        "{}\n\"ext@npm:^1\":\n  version: 1.0.0\n  resolution: \"ext@npm:1.0.0\"\n  dependencies:\n    left-pad: \"npm:^1\"\n",
+        include_str!("../tests/common/portal-workspace.lock")
+            .replacen("left-pad: \"npm:^1\"", "ext: \"npm:^1\"", 1)
+    );
+    let graph = graph_with_lockfile(root.path(), &packages, &lockfile);
+    let base =
+        gather_pkg_dep_pairs(&packages[0], &graph, &parse_lockfile_content(&lockfile)).unwrap();
+    assert_eq!(has_flag_versions(&base), ["4.0.1"], "{base:?}");
+    assert_ne!(
+        base,
+        gather_pkg_dep_pairs(
+            &packages[0],
+            &graph,
+            &parse_lockfile_content(&lockfile.replace("4.0.1", "4.0.2"))
+        )
+        .unwrap()
+    );
+}

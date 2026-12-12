@@ -10,6 +10,7 @@ homepage.workspace = true
 description.workspace = true
 
 [dependencies]
+percent-encoding = "2.3.2"
 petgraph = { workspace = true }
 thiserror = { workspace = true }
 serde = { workspace = true }

@@ -885,3 +885,21 @@ fn dry_run_schedules_workspace_redirected_by_resolutions_first() {
     assert_eq!((fork_wave, app_wave), (Some(1), Some(2)));
     temp.close().expect("cleanup temp dir");
 }
+
+#[test]
+fn dry_run_schedules_portal_workspace_before_consumer() {
+    for (dependencies, root_extra) in [
+        (r#"{"@types/demo":"portal:../fork"}"#, ""),
+        (
+            r#"{"@types/demo":"workspace:packages/fork"}"#,
+            r#", "packageManager":"yarn@4.18.1", "resolutions":{"@types/demo":"portal:./packages/fork"}"#,
+        ),
+    ] {
+        let temp = assert_fs::TempDir::new().expect("create temp dir");
+        assert_eq!(
+            dry_run_alias_waves(&temp, root_extra, dependencies),
+            (Some(1), Some(2))
+        );
+        temp.close().expect("cleanup temp dir");
+    }
+}
