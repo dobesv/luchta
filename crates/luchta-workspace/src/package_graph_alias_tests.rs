@@ -1192,3 +1192,137 @@ fn workspace_dependency_bindings_keep_many_to_one_targets_in_key_order() {
         ]
     );
 }
+
+/// Portal aliases use the target manifest name, not the declared install key.
+#[test]
+fn portal_workspace_dependencies_preserve_declared_bindings() {
+    for (dependencies, root_extra) in [
+        (r#"{"@types/demo":"portal:../fork"}"#, ""),
+        (
+            r#"{"@types/demo":"workspace:packages/fork"}"#,
+            r#", "packageManager":"yarn@4.18.1", "resolutions":{"@types/demo":"portal:./packages/fork"}"#,
+        ),
+        (
+            r#"{"@types/demo":"^1.0.0"}"#,
+            r#", "packageManager":"yarn@4.18.1", "resolutions":{"@example/app/@types/demo":"portal:./packages/fork"}"#,
+        ),
+    ] {
+        let dir = alias_workspace(dependencies, root_extra);
+        let graph = workspace_graph(&dir);
+        assert_eq!(app_dependencies(&graph), ["@example/fork"]);
+        assert_eq!(
+            app_bindings(&graph),
+            [("@types/demo".to_owned(), "@example/fork".to_owned())]
+        );
+    }
+}
+
+#[test]
+fn portal_to_ordinary_directory_does_not_use_workspace_named_key() {
+    for (dependencies, root_extra) in [
+        (r#"{"@example/fork":"portal:../../vendor/fork"}"#, ""),
+        (
+            r#"{"@example/fork":"workspace:*"}"#,
+            r#", "packageManager":"yarn@4.18.1", "resolutions":{"@example/fork":"portal:./vendor/fork"}"#,
+        ),
+    ] {
+        let dir = alias_workspace(dependencies, root_extra);
+        write(
+            dir.path().join("vendor/fork/package.json"),
+            r#"{"name":"@example/fork"}"#,
+        );
+        assert!(app_dependencies(&workspace_graph(&dir)).is_empty());
+    }
+}
+
+#[test]
+fn portal_workspace_redirect_keeps_alias_context_workspace_children() {
+    let dir = alias_workspace(
+        r#"{"left-pad":"^1"}"#,
+        r#", "packageManager":"yarn@4.18.1", "resolutions":{"left-pad":"portal:./packages/fork","left-pad/other-pkg":"workspace:packages/leaf-fork"}"#,
+    );
+    write(
+        dir.path().join("packages/fork/package.json"),
+        r#"{"name":"@example/fork","dependencies":{"other-pkg":"^1"}}"#,
+    );
+    write(
+        dir.path().join("packages/leaf-fork/package.json"),
+        r#"{"name":"@example/leaf-fork"}"#,
+    );
+    write(
+        dir.path().join("yarn.lock"),
+        r#"__metadata:
+  version: 8
+  cacheKey: 10
+
+"@example/app@workspace:packages/app":
+  version: 0.0.0-use.local
+  resolution: "@example/app@workspace:packages/app"
+  dependencies:
+    left-pad: "npm:^1"
+
+"left-pad@portal:./packages/fork::locator=alias-repro%40workspace%3A.":
+  version: 0.0.0-use.local
+  resolution: "left-pad@portal:./packages/fork::locator=alias-repro%40workspace%3A."
+  dependencies:
+    other-pkg: "npm:^1"
+"#,
+    );
+    let mut packages = nodes(dir.path());
+    packages.push(PackageNode::new(
+        "@example/leaf-fork".into(),
+        dir.path().join("packages/leaf-fork"),
+    ));
+    let graph = PackageGraph::build_for_workspace(packages, dir.path()).unwrap();
+    assert_eq!(
+        app_dependencies(&graph),
+        ["@example/fork", "@example/leaf-fork"]
+    );
+}
+
+#[test]
+fn encoded_portal_paths_add_manifest_named_edges() {
+    for (dependencies, root_extra) in [
+        (r#"{"@example/fork":"portal:../fork%20dir"}"#, ""),
+        (
+            r#"{"alias":"^1"}"#,
+            r#", "packageManager":"yarn@4.18.1", "resolutions":{"alias":"portal:./packages/fork%20dir"}"#,
+        ),
+    ] {
+        let dir = alias_workspace(dependencies, root_extra);
+        let renamed = dir.path().join("packages/fork dir");
+        fs::rename(dir.path().join("packages/fork"), &renamed).unwrap();
+        let mut packages = nodes(dir.path());
+        packages[1].path = renamed;
+        let graph = PackageGraph::build_for_workspace(packages, dir.path()).unwrap();
+        assert_eq!(app_dependencies(&graph), ["@example/fork"]);
+    }
+}
+
+#[test]
+fn portal_source_selector_preserves_same_name_and_resolution_edges() {
+    for (dependencies, root_extra) in [
+        (r#"{"@example/fork":"portal:ignored#../fork"}"#, ""),
+        (
+            r#"{"alias":"^1"}"#,
+            r#", "packageManager":"yarn@4.18.1", "resolutions":{"alias":"portal:ignored#./packages/fork"}"#,
+        ),
+        (
+            r#"{"@example/fork":"portal:ignored#./packages/fork::locator=alias-repro%40workspace%3A."}"#,
+            "",
+        ),
+    ] {
+        let dir = alias_workspace(dependencies, root_extra);
+        let graph = workspace_graph(&dir);
+        assert_eq!(app_dependencies(&graph), ["@example/fork"]);
+        if !root_extra.is_empty() {
+            assert_eq!(
+                graph.resolution_override(&PackageName::from("@example/app"), "alias", "^1"),
+                Some(ResolutionOverride::WorkspacePortal {
+                    target: PackageName::from("@example/fork"),
+                    replacement: "portal:ignored#./packages/fork".to_owned(),
+                })
+            );
+        }
+    }
+}

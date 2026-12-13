@@ -222,11 +222,14 @@ fn pairs_for_dependency_roots(
 
     for selected_root in selected_roots {
         // Root `resolutions` decide what Yarn installed for the declared
-        // range: a local workspace is covered by its task outputs, and an
-        // outside replacement is what the lockfile records.
+        // range. A real workspace locator is covered by its task outputs;
+        // a portal alias still needs its own installed dependency closure.
         let replacement = match resolution_override(package_graph, &selected_root) {
             Some(ResolutionOverride::Workspace(_)) => continue,
-            Some(ResolutionOverride::Replacement(replacement)) => Some(replacement),
+            Some(
+                ResolutionOverride::Replacement(replacement)
+                | ResolutionOverride::WorkspacePortal { replacement, .. },
+            ) => Some(replacement),
             None => None,
         };
         if is_covered_elsewhere(
@@ -290,9 +293,9 @@ fn is_covered_elsewhere(
     workspace_paths: &BTreeSet<String>,
 ) -> bool {
     match replacement {
-        // The graph already ruled the replacement out as a workspace, so the
-        // declared name also being a workspace in the closure (through
-        // another edge) says nothing about what was installed here.
+        // A portal may point at a workspace directory without sharing its
+        // installed identity. Neither that edge nor a workspace-named key
+        // covers the portal locator's own dependency resolutions.
         Some(replacement) => is_linked_directory(replacement),
         None => {
             should_skip_dependency_spec(
@@ -488,7 +491,8 @@ fn collect_dep_pairs_for_package(
             .dependency_override(parent, name, range)
             .map(|found| match found {
                 ResolutionOverride::Workspace(_) => EdgeOverride::Workspace,
-                ResolutionOverride::Replacement(replacement) => {
+                ResolutionOverride::Replacement(replacement)
+                | ResolutionOverride::WorkspacePortal { replacement, .. } => {
                     EdgeOverride::Replacement(replacement)
                 }
             })

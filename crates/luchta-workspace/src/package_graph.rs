@@ -90,7 +90,7 @@ impl PackageGraph {
     /// `dependencies` and `devDependencies`.
     ///
     /// A dependency counts when its key names a workspace or its specifier
-    /// aliases one (`npm:<name>@<range>`, `workspace:<path>`). Without a
+    /// aliases one (`npm:<name>@<range>`, `workspace:<path>`, `portal:<path>`). Without a
     /// workspace root, `workspace:<path>` resolves only against the declaring
     /// package's directory and root `resolutions` are not read; use
     /// [`PackageGraph::build_for_workspace`] for discovered workspaces.

@@ -108,8 +108,8 @@ impl WorkspaceTargets {
     /// Returns the workspace a dependency declared in the package at
     /// `base_dir` installs.
     ///
-    /// An explicit alias (`npm:<name>[@range]`, `workspace:<name>` or
-    /// `workspace:<path>`) decides on its own, so `"@example/a":
+    /// An explicit alias (`npm:<name>[@range]`, `workspace:<name>`,
+    /// `workspace:<path>` or `portal:<path>`) decides on its own, so `"@example/a":
     /// "npm:lodash@4"` installs lodash and adds no edge even when
     /// `@example/a` is a workspace. Any other specifier, including
     /// `workspace:*` and plain ranges, installs the package the key names.
@@ -126,7 +126,7 @@ impl WorkspaceTargets {
     }
 
     /// Returns the workspace an aliasing specifier (`npm:<name>[@range]`,
-    /// `workspace:<path>` or pnpm's `workspace:<name>@<range>`) points at.
+    /// `workspace:<path>`, `portal:<path>` or pnpm's `workspace:<name>@<range>`) points at.
     pub(crate) fn alias_target(&self, base_dir: &Path, spec: &str) -> Option<PackageName> {
         match self.classify(base_dir, spec) {
             SpecTarget::Alias(target) => target,
@@ -157,6 +157,11 @@ impl WorkspaceTargets {
         if spec.starts_with("npm:") {
             return self.classify_npm(spec);
         }
+        if let Some(relative) = spec.strip_prefix("portal:") {
+            // Yarn binds portals to the declaring locator. Unlike workspace
+            // paths, member portals must never fall back to the project root.
+            return SpecTarget::Alias(self.portal_target(base_dir, relative));
+        }
         let Some(rest) = spec
             .strip_prefix("workspace:")
             .filter(|rest| !rest.is_empty())
@@ -174,6 +179,57 @@ impl WorkspaceTargets {
             None if looks_like_range(rest) => SpecTarget::Key,
             None => SpecTarget::Alias(None),
         }
+    }
+
+    /// Yarn splits `source#selector::bindings` before decoding the selector.
+    /// Encoded delimiters belong to the pathname, not to the range grammar.
+    fn portal_target(&self, base_dir: &Path, range: &str) -> Option<PackageName> {
+        let (path, bindings) = range
+            .split_once("::")
+            .map_or((range, None), |(path, bindings)| (path, Some(bindings)));
+        let selector = path.split_once('#').map_or(path, |(_, selector)| selector);
+        let selector = percent_encoding::percent_decode_str(selector)
+            .decode_utf8()
+            .ok()?;
+        let base = if Path::new(selector.as_ref()).is_absolute() {
+            base_dir.to_path_buf()
+        } else if let Some(bindings) = bindings {
+            self.portal_binding_base(base_dir, bindings)?
+        } else {
+            base_dir.to_path_buf()
+        };
+        self.paths
+            .get(&normalize_path(&base.join(selector.as_ref())))
+            .cloned()
+    }
+
+    /// Pre-bound descriptors aren't rebound by Yarn. Only workspace locators
+    /// have a local anchor we can establish without fetching another package.
+    fn portal_binding_base(&self, base_dir: &Path, bindings: &str) -> Option<PathBuf> {
+        let mut locator = None;
+        for binding in bindings.split('&') {
+            let (key, value) = binding.split_once('=').unwrap_or((binding, ""));
+            let key = key.replace('+', " ");
+            if percent_encoding::percent_decode_str(&key).decode_utf8_lossy() == "locator" {
+                if locator.is_some() {
+                    return None;
+                }
+                let value = value.replace('+', " ");
+                locator = Some(
+                    percent_encoding::percent_decode_str(&value)
+                        .decode_utf8()
+                        .ok()?
+                        .into_owned(),
+                );
+            }
+        }
+        let locator = locator?;
+        let (_, reference) = split_descriptor(&locator);
+        let relative = reference?.strip_prefix("workspace:")?;
+        let root = self.root()?;
+        let base = normalize_path(&root.join(relative));
+        (base == root || base == normalize_path(base_dir) || self.paths.contains_key(&base))
+            .then_some(base)
     }
 
     /// `npm:<range>` and `npm:<tag>` keep the key's package; `npm:<name>@<range>`
@@ -401,6 +457,149 @@ mod tests {
             "npm:@example/other@1",
         ] {
             assert_eq!(targets.alias_target(app_dir, spec), None, "{spec}");
+        }
+    }
+
+    #[test]
+    fn portal_paths_use_only_the_declaring_directory() {
+        let targets = two_workspaces();
+        let root = Path::new("/repo");
+        let app_dir = Path::new("/repo/packages/app");
+        let fork = Some(PackageName::from("@example/fork"));
+        for spec in [
+            "portal:../fork",
+            "portal:../a/../fork/",
+            "portal:/repo/packages/fork",
+        ] {
+            assert_eq!(
+                targets.dependency_target(app_dir, "alias", spec),
+                fork,
+                "{spec}"
+            );
+        }
+        for spec in [
+            "portal:./packages/fork",
+            "portal:packages/fork",
+            "portal:@example/fork",
+            "portal:../../vendor/fork",
+        ] {
+            assert_eq!(
+                targets.dependency_target(app_dir, "@example/a", spec),
+                None,
+                "{spec}"
+            );
+        }
+        for spec in [
+            "portal:./packages/fork",
+            "portal:packages/fork",
+            "portal:./packages/fork/",
+        ] {
+            assert_eq!(
+                targets.replacement_target(root, "alias", spec),
+                fork,
+                "{spec}"
+            );
+        }
+    }
+
+    #[test]
+    fn portal_selectors_are_decoded_once_before_path_lookup() {
+        let fork = PackageName::from("fork");
+        let percent = PackageName::from("percent");
+        let app = PackageName::from("app");
+        let targets = WorkspaceTargets::new(
+            [
+                (&fork, Path::new("/repo/packages/fork dir")),
+                (&percent, Path::new("/repo/packages/fork%20dir")),
+                (&app, Path::new("/repo/packages/app")),
+            ],
+            Some(Path::new("/repo")),
+        );
+        let app_dir = Path::new("/repo/packages/app");
+        assert_eq!(
+            targets.dependency_target(app_dir, "fork", "portal:../fork%20dir"),
+            Some(fork.clone())
+        );
+        assert_eq!(
+            targets.dependency_target(app_dir, "alias", "portal:../fork%2520dir"),
+            Some(percent)
+        );
+        assert_eq!(
+            targets.replacement_target(Path::new("/repo"), "alias", "portal:./packages/fork%20dir"),
+            Some(fork)
+        );
+        assert_eq!(
+            targets.dependency_target(app_dir, "fork", "portal:./packages/fork%20dir"),
+            None
+        );
+        assert_eq!(
+            targets.dependency_target(app_dir, "alias", "portal:"),
+            Some(app)
+        );
+    }
+
+    #[test]
+    fn portal_range_grammar_is_split_before_decoding() {
+        let targets = two_workspaces();
+        let app_dir = Path::new("/repo/packages/app");
+        let fork = Some(PackageName::from("@example/fork"));
+        for spec in [
+            "portal:ignored#../fork",
+            "portal:#../fork",
+            "portal:ignored#../fork::locator=app%40workspace%3Apackages%2Fapp",
+            "portal:ignored#./packages/fork::locator=root%40workspace%3A.",
+            "portal:../fork::unused=foo#bar::baz&%6cocator=%40example%2Fa%40workspace%3Apackages%2Fa",
+            "portal:/repo/packages/fork::locator=external%40npm%3A1.0.0",
+            "portal:.::locator=%40example%2Ffork%40workspace%3Apackages%2Ffork",
+            "portal:ignored#::locator=%40example%2Ffork%40workspace%3Apackages%2Ffork",
+        ] {
+            assert_eq!(
+                targets.dependency_target(app_dir, "@example/fork", spec),
+                fork,
+                "{spec}"
+            );
+        }
+        for spec in [
+            "portal:../fork::locator=external%40npm%3A1.0.0",
+            "portal:../fork::locator=root%40workspace%3A.",
+            "portal:../fork::locator=app%40workspace%3Apackages%2Fapp&locator=other%40npm%3A1",
+            "portal:../fork::other=value",
+            // A # in bindings cannot start a path selector or erase the anchor.
+            "portal:../fork::locator=app%40workspace%3Apackages%2Fapp#ignored",
+        ] {
+            assert_eq!(
+                targets.dependency_target(app_dir, "@example/fork", spec),
+                None,
+                "{spec}"
+            );
+        }
+        assert_eq!(
+            targets.replacement_target(
+                Path::new("/repo"),
+                "alias",
+                "portal:ignored#./packages/fork"
+            ),
+            fork
+        );
+    }
+
+    #[test]
+    fn portal_encoded_delimiters_remain_literal_path_characters() {
+        let fork = PackageName::from("fork");
+        let targets = WorkspaceTargets::new(
+            [(&fork, Path::new("/repo/packages/fork#part::dir"))],
+            Some(Path::new("/repo")),
+        );
+        for spec in [
+            "portal:../fork%23part%3A%3Adir",
+            "portal:unused#../fork%23part%3a%3adir",
+            "portal:unused#../fork#part%3A%3Adir::locator=app%40workspace%3Apackages%2Fapp",
+        ] {
+            assert_eq!(
+                targets.dependency_target(Path::new("/repo/packages/app"), "alias", spec),
+                Some(fork.clone()),
+                "{spec}"
+            );
         }
     }
 

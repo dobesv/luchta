@@ -105,7 +105,10 @@ See root `AGENTS.md` for workspace-wide validation, `walkdir` error rules, and r
   1.22.22 behavior.
 - **`npm:` replacements in root `resolutions`** keep their workspace target
   only if the lockfile doesn't record them as installed from outside
-  (`Redirects::confirm_alias_targets`). Any other non-`workspace:`
+  (`Redirects::confirm_alias_targets`). `portal:` replacements resolve against
+  the root locator (unless pre-bound via `::locator=...`) and add an edge as
+  `Override::WorkspacePortal` when the path names a registered workspace. Any
+  other non-`workspace:`
   replacement, including a plain version such as `1.0.0`, is
   `Override::External` (`WorkspaceTargets::replacement_target`): no edge,
   even when Yarn would link a local workspace of that name and version.
@@ -117,7 +120,7 @@ See root `AGENTS.md` for workspace-wide validation, `walkdir` error rules, and r
   exactly, so `middle@^1.0.0/x` never matches. Yarn 1 lockfiles have no
   locators, so a Yarn 1 parent is `name@version`.
 - `src/package_graph/overrides.rs` exposes the same decision to other crates
-  as `ResolutionOverride::{Workspace, Replacement}`:
+  as `ResolutionOverride::{Workspace, WorkspacePortal, Replacement}`:
   `PackageGraph::resolution_override` takes a graph package name,
   `PackageGraph::resolution_override_at` a directory, which also matches the
   workspace root (path-normalized) when it has no `name` and so no node.
@@ -128,11 +131,25 @@ See root `AGENTS.md` for workspace-wide validation, `walkdir` error rules, and r
   locator; the CLI's cache walk calls it for every edge below the
   dependency it hashes.
 - **Explicit aliases beat keys (`src/dependency_spec.rs`):**
-  `npm:<name>[@range]`, `workspace:<path>`, and `workspace:<name>@<range>`
+  `npm:<name>[@range]`, `workspace:<path>`, `portal:<path>`, and
+  `workspace:<name>@<range>`
   decide the target on their own, even if the dependency key names another
   workspace (`"@example/a": "npm:lodash@4"` adds no edge). Non-alias specifiers
   (`^1.0.0`, `workspace:*`, `npm:^1.0.0`, `npm:<dist-tag>` unless the bare word
   names a workspace, `file:`) fall back to the key.
+- **Portal paths:** `portal:<source>#<selector>::<bindings>` splits the raw range
+  at the first `::`, then the first `#` before those bindings. Source and bindings
+  are optional. Only then are the selector's percent escapes decoded once, so
+  `%23` and `%3A%3A` stay literal path characters. Unbound paths resolve relative
+  to the declaring package (the root for root `resolutions`, including scoped
+  selectors). Explicit `locator` bindings instead anchor relative paths to that
+  workspace locator; unknown/external anchors add no workspace edge. Native
+  absolute paths (`Path::is_absolute`) don't need a local anchor; Yarn's
+  portable Windows `/C:/...` form is not normalized. Member declarations never
+  try a root-relative
+  fallback. An empty selector names the anchor directory, as in Yarn. Ordinary
+  directories add no workspace edge, even if their dependency key names a
+  workspace. Keep the original replacement unchanged for lockfile lookup.
 - **`workspace:` lookup vs range heuristic:** `WorkspaceTargets::classify`
   matches known workspace names and paths before checking `looks_like_range`, so
   workspaces named or located like versions (`7zip-bin`, `1/fork`, `v1/fork`)
@@ -151,8 +168,11 @@ See root `AGENTS.md` for workspace-wide validation, `walkdir` error rules, and r
 - Stopping at workspace boundaries relies on `Lockfile::workspace_path`
   (`crates/luchta-lockfiles/src/lib.rs`). Only `YarnBerryLockfile` implements it;
   `Yarn1Lockfile` keeps the default `Ok(None)` (and lacks workspace entries in
-  `yarn.lock`), so Yarn 1 has no third-party `resolutions` walk. Any new lockfile
-  backend that records workspaces must implement `workspace_path`.
+  `yarn.lock`), so Yarn 1 has no third-party `resolutions` walk. A portal to a
+  registered workspace adds that workspace target but continues through the
+  installed portal locator. Its alias ident can match parent-scoped child
+  resolutions that don't apply to the target's workspace locator. Any new
+  lockfile backend that records workspaces must implement `workspace_path`.
 
 ## Cross-crate CLI coupling
 
@@ -162,16 +182,21 @@ See root `AGENTS.md` for workspace-wide validation, `walkdir` error rules, and r
   package for `^`/`^^` patterns, or the root directory for `#` patterns even
   when the root has no `name` and so no graph node; root tasks get the graph
   too) whether root `resolutions` apply: a `workspace:` or `link:`
-  replacement is skipped, and any other replacement (including `file:`
-  tarballs, and `portal:`, whose dependencies Yarn records under its entry)
-  is looked up in the lockfile by the replacement first, then the declared
-  range (`Lockfile::resolve_replaced`). Berry keys the installed entry by the
-  replacement, and Yarn 1.22.22 installs the replacement's entry even beside
+  replacement is skipped, and other replacements (`file:` tarballs and all
+  `portal:` targets included) are looked up in the lockfile by the replacement
+  first, then the declared range (`Lockfile::resolve_replaced`). Portals to
+  registered workspaces report `WorkspacePortal`: scheduling uses the target,
+  but hashing still walks the installed portal's children. Its alias locator
+  can have different parent-scoped child resolutions from the workspace's own
+  locator, so workspace outputs cannot replace that hash input. This also
+  applies to optional root portal replacements: they hash without adding
+  optional scheduling edges. Berry keys the installed entry by the replacement, and Yarn 1.22.22 installs the replacement's entry even beside
   a separate declared-range entry; the fallback covers a
   lockfile written before the resolution. The transitive closure below a
   hashed dependency (`Lockfile::transitive_dependencies_with`) applies the
   same rules per edge through `PackageGraph::dependency_override`: a
-  workspace target is skipped and a replacement is resolved the same way, so
+  real workspace target is skipped and replacements (including workspace
+  portals) are resolved the same way, so
   `"ext/leaf"` or Classic `**/ext/leaf` entries reach the hash. Unlike direct
   dependencies, the closure walk doesn't skip `link:` replacements yet
   (`edge_override` in `luchta-cli/src/cache_ctx.rs`), which can cause extra

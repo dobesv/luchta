@@ -75,8 +75,10 @@ pub(crate) fn load_root_lockfile(
 ///
 /// The walk starts at the workspace's lockfile entry and follows external
 /// packages only: it stops at any dependency that is itself a workspace, since
-/// that workspace's own edges cover what lies beyond it. Missing entries end
-/// that branch quietly, so a stale or partial lockfile only loses edges.
+/// that workspace's own edges cover what lies beyond it. Workspace portals
+/// also record a target, but continue through their installed alias locator:
+/// parent-scoped child resolutions can differ from the workspace's. Missing
+/// entries end that branch quietly, so a stale or partial lockfile only loses edges.
 ///
 /// Redirects are matched against each package's resolved locator, as Yarn
 /// does: an aliased package (`alias: npm:ext@1.0.0`) is `ext@npm:1.0.0` to a
@@ -153,6 +155,12 @@ impl<'a> RedirectWalk<'a> {
                 Some(Override::Workspace(target)) => {
                     self.targets.insert(target.clone());
                     continue;
+                }
+                Some(Override::WorkspacePortal(target, replacement)) => {
+                    // The directory supplies build outputs, but this alias
+                    // locator can select additional workspace prerequisites.
+                    self.targets.insert(target.clone());
+                    replacement
                 }
                 Some(Override::External(replacement)) => replacement,
                 None => range.as_str(),

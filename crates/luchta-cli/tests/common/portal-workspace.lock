@@ -1,0 +1,37 @@
+__metadata:
+  version: 8
+  cacheKey: 10
+
+"a@workspace:packages/a":
+  version: 0.0.0-use.local
+  resolution: "a@workspace:packages/a"
+  dependencies:
+    left-pad: "npm:^1"
+
+"b@workspace:packages/b":
+  version: 0.0.0-use.local
+  resolution: "b@workspace:packages/b"
+  dependencies:
+    a: "workspace:*"
+
+"c@workspace:packages/c":
+  version: 0.0.0-use.local
+  resolution: "c@workspace:packages/c"
+  dependencies:
+    has-flag: "npm:^4"
+
+"left-pad@portal:./packages/c::locator=root%40workspace%3A.":
+  version: 0.0.0-use.local
+  resolution: "left-pad@portal:./packages/c::locator=root%40workspace%3A."
+  dependencies:
+    has-flag: "npm:^4"
+
+"has-flag@npm:^4":
+  version: 4.0.0
+  resolution: "has-flag@npm:4.0.0"
+  checksum: 10/hasflag4
+
+"has-flag@npm:~4":
+  version: 4.0.1
+  resolution: "has-flag@npm:~4"
+  checksum: 10/hasflag401

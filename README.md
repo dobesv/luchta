@@ -999,7 +999,7 @@ Luchta supports flexible dependency definitions:
 - `#task`: Specific top-level (workspace root) task.
 
 Upstream (`^`/`^^`) edges follow `dependencies` and `devDependencies` (not
-`peerDependencies` or `optionalDependencies`), including `npm:`/`workspace:`
+`peerDependencies` or `optionalDependencies`), including `npm:`/`workspace:`/`portal:`
 aliases and root `resolutions` redirects to local workspaces. Redirects inside
 third-party packages are traced through `yarn.lock` for Yarn Berry workspaces
 (Yarn 1 handles direct manifest dependencies only).
