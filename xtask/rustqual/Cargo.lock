@@ -452,9 +452,9 @@ checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
 
 [[package]]
 name = "rustqual"
-version = "1.8.3"
+version = "1.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "93575e250a5ddaa95ef119ca41f9c0eee5d5b334e78c8669c9add41ceaa592a5"
+checksum = "95839c5f3bd5f974370750c52c3166a45dfb3e1eaccfd8125acaf8d82300af13"
 dependencies = [
  "clap",
  "clap_complete",
