@@ -16,4 +16,4 @@ name = "rustqual"
 path = "src/main.rs"
 
 [dependencies]
-rustqual = "=1.8.3"
+rustqual = "=1.9.3"
