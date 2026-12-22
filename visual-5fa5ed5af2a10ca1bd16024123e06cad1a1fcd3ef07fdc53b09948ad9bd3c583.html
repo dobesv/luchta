@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>Subtask protocol v1 and delivery chain</title>
+<style>
+body{font-family:system-ui,-apple-system,Segoe UI,sans-serif;margin:24px;color:#1f2933}
+h1{font-size:20px;margin:0 0 4px}h2{font-size:16px;margin:28px 0 8px}
+p{font-size:13px;max-width:920px;color:#52606d}
+svg text{font-family:system-ui,sans-serif;font-size:12px;fill:#1f2933}
+</style></head><body>
+<h1>Subtask protocol v1 (plan D2, D3, D4)</h1>
+<p>Assumed styling: no Luchta design system applies. Check that every engine decision point matches D3. The release rule at the bottom applies to worker completions; engine cleanup at job end still releases outstanding weight (L3 deferred).</p>
+<svg width="980" height="430" viewBox="0 0 980 430" xmlns="http://www.w3.org/2000/svg">
+<defs><marker id="a" markerWidth="10" markerHeight="8" refX="9" refY="4" orient="auto"><path d="M0,0 L10,4 L0,8 z" fill="#52606d"/></marker></defs>
+<g stroke="#52606d" stroke-width="1.4" fill="none" marker-end="url(#a)">
+<path d="M490,50 V75"/><path d="M490,115 L200,150"/><path d="M490,115 L700,150"/>
+<path d="M700,195 V225"/><path d="M700,265 L520,300"/><path d="M700,265 L880,300"/>
+<path d="M520,345 V375"/>
+</g>
+<rect x="340" y="10" width="300" height="40" rx="6" fill="#e4e7eb"/><text x="490" y="35" text-anchor="middle">Engine sends run</text>
+<rect x="340" y="75" width="300" height="40" rx="6" fill="#e4e7eb"/><text x="490" y="92" text-anchor="middle">--no-worker-subtasks or</text><text x="490" y="107" text-anchor="middle">LUCHTA_NO_WORKER_SUBTASKS set?</text>
+<rect x="60" y="150" width="280" height="45" rx="6" fill="#e4e7eb"/><text x="200" y="168" text-anchor="middle">yes: run omits subtasks</text><text x="200" y="184" text-anchor="middle">worker uses local queue</text>
+<rect x="560" y="150" width="280" height="45" rx="6" fill="#e4e7eb"/><text x="700" y="168" text-anchor="middle">no: run has subtasks: 1</text><text x="700" y="184" text-anchor="middle">(old wrappers strip it → local queue)</text>
+<rect x="560" y="225" width="280" height="40" rx="6" fill="#e4e7eb"/><text x="700" y="250" text-anchor="middle">spawnSubtasks {id, version?, subtasks}</text>
+<rect x="380" y="300" width="280" height="45" rx="6" fill="#d9f2e3"/><text x="520" y="318" text-anchor="middle">version 1: admit via FIFO,</text><text x="520" y="334" text-anchor="middle">runSubtask {id, key, weight, grant}</text>
+<rect x="740" y="300" width="230" height="45" rx="6" fill="#fde8d7"/><text x="855" y="318" text-anchor="middle">missing/unsupported version:</text><text x="855" y="334" text-anchor="middle">live protocol error</text>
+<rect x="290" y="375" width="460" height="45" rx="6" fill="#d9f2e3"/><text x="520" y="393" text-anchor="middle">subtaskDone {id, key, grant} after work settles: release if (id,key,grant) matches</text><text x="520" y="409" text-anchor="middle">stale/unknown/mismatched: warn, release nothing</text>
+</svg>
+<h2>Delivery chain (plan G7, human gates D9)</h2>
+<svg width="980" height="110" viewBox="0 0 980 110" xmlns="http://www.w3.org/2000/svg">
+<defs><marker id="b" markerWidth="10" markerHeight="8" refX="9" refY="4" orient="auto"><path d="M0,0 L10,4 L0,8 z" fill="#52606d"/></marker></defs>
+<g stroke="#52606d" stroke-width="1.4" marker-end="url(#b)"><path d="M180,45 H205"/><path d="M375,45 H400"/><path d="M570,45 H595"/><path d="M765,45 H790"/></g>
+<rect x="10" y="20" width="170" height="50" rx="6" fill="#e4e7eb"/><text x="95" y="41" text-anchor="middle">T3 Luchta PR</text><text x="95" y="57" text-anchor="middle">gate: merge</text>
+<rect x="205" y="20" width="170" height="50" rx="6" fill="#e4e7eb"/><text x="290" y="41" text-anchor="middle">T5 Prepare Release</text><text x="290" y="57" text-anchor="middle">→ luchta/v0.4.0 (expected)</text>
+<rect x="400" y="20" width="170" height="50" rx="6" fill="#e4e7eb"/><text x="485" y="41" text-anchor="middle">T6 k8s-manifests PR</text><text x="485" y="57" text-anchor="middle">Prow → image tag; gate</text>
+<rect x="595" y="20" width="170" height="50" rx="6" fill="#e4e7eb"/><text x="680" y="41" text-anchor="middle">T7 app PR + pinned-image</text><text x="680" y="57" text-anchor="middle">rollout proof; gate</text>
+<rect x="790" y="20" width="180" height="50" rx="6" fill="#d9f2e3"/><text x="880" y="41" text-anchor="middle">Rollout = merged</text><text x="880" y="57" text-anchor="middle">(pins confirmed on master)</text>
+<text x="10" y="98">T4 (app port + rebenchmark gate) runs in parallel against a local build of the Luchta branch and feeds T7.</text>
+</svg>
+</body></html>
