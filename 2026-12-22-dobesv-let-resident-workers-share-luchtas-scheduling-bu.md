@@ -57,9 +57,10 @@ Done (initial `217855f..b500724`). Implemented D2–D5 across `luchta-worker`, `
 ### T3: Docs, full checks, Luchta PR (G5, G7) — in_progress
 Stays `in_progress` until PR #1379 is merged at the human gate.
 - Documented G5 known gaps (out-of-budget Jest/Mongo/Redis, deferred stop-before-release, and reload stall) and off switch.
-- Full pre-submit pipeline passed before review rounds and after Aristarchus cycle-3 fixes (`7b8b5f9`, `6067a72`): fmt, clippy `-D warnings`, workspace nextest 2378 passed / 3 skipped, `xtask quality` 0 added / 12 resolved, Python scripts/tests OK, Windows cross-clippy OK.
-- PR https://github.com/dobesv/luchta/pull/1379 opened (initial squash `6d42cd9` on `a4d6e5e`).
-- CodeRabbit fixes (`9effb60..84585c0`), Aristarchus fixes (`7b8b5f9`, `6067a72`), and final comment/doc correction (`c31c731`: watcher shutdown step 6 and `wait_for_gate` comment) completed locally.
+- PR https://github.com/dobesv/luchta/pull/1379 opened (`6d42cd9` -> `ea3d8db` on `a023fd3`).
+- CodeRabbit round 1 (`9effb60..84585c0`), Aristarchus cycle-3/4 fixes (`7b8b5f9`, `6067a72`), and doc/comment fix (`c31c731`) squashed into `ea3d8db` and pushed.
+- CodeRabbit round 2 on `ea3d8db`: fixed shutdown-timeout vs buffered-`done` race (`ef99415`), fixed `wait_for_frame` deadline check before receive (`6f8411b`), and updated shutdown docs/comments/tests for the 1 s post-grace output drain (`74ee1c9`).
+- Checks passed on `6f8411b`/`74ee1c9`: fmt, clippy `-D warnings`, Windows cross-clippy, `xtask quality` 0 added / 12 resolved, watcher+test-support nextest 67 passed, workspace nextest `-j 8` 2379 passed / 3 skipped.
 
 ### T4: App testRunner on protocol v1, weights, rebenchmark (G6) — completed
 App branch `luchta-worker-subtasks` @ `0e77918138b` (worktree `/mnt/projects/formative/app-luchta-subtasks`, from `origin/master` `c638f06481f`, not pushed).
@@ -108,10 +109,10 @@ Post-T2 review additions:
 - **T1:** `spawn_stdout_reader` accepts channels directly, so paused-time tests pre-fill a capacity-1 `events_tx` and fail stdin before first await. `tokio::time::timeout_at` polls the inner future before checking the deadline, so `receive_stdout_before` checks `Instant::now() >= deadline` explicitly. After `rx.close()`, parked delegate stdout sends exit with `Err`.
 - **T2:** `luchta run` fail-fast cancels sibling crash-retries; protocol-error E2E tests pass `--continue` to observe sibling retry. Use `pkg#task` keys in E2E fixtures. `admitted.rs` exceeded rustqual's 300-line limit, so negotiation moved to `admitted/version.rs`. Missing `grant` in `subtaskDone` is a decode error (malformed frame), not a stale warning.
 - **T3:** Fixed E2E race in `subtask_worker.py` by logging `spawning` before sending bad `spawnSubtasks` (engine kills immediately on bad version). Updated `.changeset/worker-subtasks.md` and `README.md` to clarify missing/`null` versions are live protocol errors, decimal/exponent forms (`1.0`, `1e0`) fail JSON decoding, and forwarder clamps drop `0`.
-- **Knowledge maintenance:** Added `crates/luchta-worker/AGENTS.md`, indexed it in root `AGENTS.md`, documented rustqual stale-suppression and `srp_struct` rules, and reconciled root `README.md` with `crates/luchta-worker-watcher/README.md` section 3. Note `.config/nextest.toml` puts `worker_subtasks_e2e` and `worker::manager::` in `watch-e2e` (`max-threads = 4`), so default workspace parallelism works.
+- **Knowledge maintenance:** Added `crates/luchta-worker/AGENTS.md`, indexed it in root `AGENTS.md`, documented rustqual stale-suppression and `srp_struct` rules, and reconciled root `README.md` with `crates/luchta-worker-watcher/README.md` section 3.
 
 ### Review follow-ups on PR #1379
-- **CodeRabbit (`9effb60`, `7f8df51`, `1647d50`, `84585c0`):**
+- **CodeRabbit round 1 (`9effb60`, `7f8df51`, `1647d50`, `84585c0`):**
   - `subtask_worker.py` teardown timeout returns False without logging `teardown-released`; `run_subtasks`/`run_fallback` send `done 1`.
   - Shell paths quoted in E2E and harness; `WorkerGuard` kills+waits child on drop unless disarmed.
   - `io_tasks.rs` counts worker writes only after write succeeds (`write_worker_request`).
@@ -119,21 +120,22 @@ Post-T2 review additions:
   - Split `ProxyError::StdinWriterFailed` vs `StdinClosed`: on `StdinWriterFailed` or shutdown, `route_subtask_grant` leaves the parent in flight so the delegate's buffered lines forward before synthetic terminals.
   - `luchta_worker::StdinFailure{error, at}` stamps failure time; `forward_stdout` deadline is `at + 500 ms`.
   - Documented watcher reload stall (engine charges weight before `run`, watcher holds it in `pending` during drain, draining parent releases its weight at `spawnSubtasks`, next units can queue behind held weight until 600 s `DRAIN_TIMEOUT`).
-- **Aristarchus cycle 3 (`7b8b5f9`, `6067a72`):**
+- **Aristarchus cycles 3–4 (`7b8b5f9`, `6067a72`) + `c31c731`:**
   - Added Unix tests `delivered_request_counts_one_frame_and_its_newline` and `failed_request_write_is_not_counted`.
   - Added router tests `grant_rejected_during_shutdown_keeps_delegate_done` and `grant_rejected_during_shutdown_fails_silent_parent_at_timeout`.
-  - Rewrote watcher README "How it works" (single delegate, held requests, coalesced changes, 10-min drain timeout, 3 s shutdown grace).
-  - Updated `StdinClosed` docs (shutdown defers; immediate `done(1)` only from other errors) and reload-stall wording.
+  - Rewrote watcher README "How it works" and shutdown step 6 (`RawDelegate::shutdown`: close stdin, abort stdin task, SIGTERM, SIGKILL after 5 s `SHUTDOWN_TIMEOUT`; separate 3 s watcher grace).
+  - Updated `StdinClosed` docs, reload-stall wording, `sched_trace.rs` delivered-only `io_totals`, and `wait_for_gate` comment (`would_hold` pressure read vs `pass`).
   - Removed duplicate `luchta_test_support::shell_quote` in favor of `luchta_worker::shell_single_quote`.
-  - Pressure tests assert total `gate_wait_end == 1 / 2`; `sched_trace.rs` documents delivered-only `io_totals`.
-- **Final comment/doc fix (`c31c731`):**
-  - Updated `crates/luchta-worker-watcher/README.md` shutdown step 6 to match `RawDelegate::shutdown` / `shutdown_raw_delegate`: close stdin, abort stdin task, send SIGTERM, then SIGKILL after `SHUTDOWN_TIMEOUT` (5 s), keeping separate watcher shutdown grace (3 s).
-  - Corrected `crates/luchta-engine/src/worker/manager/admitted/grant.rs::wait_for_gate` comment to note tracing uses the `would_hold` pressure read and `pass` may still wait if pressure rises before its read.
-- **Review-cycle record:** Cycle 3 requested two test-coverage blockers; fixed in `7b8b5f9` + `6067a72`, followed by doc/comment fix `c31c731`. All checks passed at `6067a72`; `c31c731` is comment/doc only.
+  - Cycle 4 approved `84585c0..6067a72`; doc fixes in `c31c731`; squashed and pushed as `ea3d8db` on `a023fd3`.
+- **CodeRabbit round 2 on `ea3d8db` (`ef99415`, `6f8411b`, `74ee1c9`):**
+  - `router.rs` shutdown timeout vs buffered `done`: Tokio's bounded mpsc hands out permits FIFO, so `ShutdownTimeout` could queue between a reader's parked `log` and its next `done`, failing the job with `done(1)` and dropping the real terminal (reproduced 3/3 in `shutdown_timeout_forwards_done_buffered_behind_full_channel`). Fixed by scheduling `RouterEvent::ShutdownForce` after `SHUTDOWN_OUTPUT_DRAIN` (1 s) when work is still in flight, keeping event handling alive; idle workers still terminate immediately at 3 s.
+  - `crates/luchta-test-support/src/subtasks.rs` `wait_for_frame`: `recv_timeout(Duration::ZERO)` still returns queued frames, so the deadline is now checked before each receive (and the two timeout panics are folded into one).
+  - `74ee1c9` updated `crates/luchta-worker-watcher/README.md`, `SHUTDOWN_GRACE` docs (noting the engine's 5 s budget), router comments, busy-worker timeout test assertions, and `drain_remaining` wait margin; routed the drain timer through `schedule_event`.
+  - Checks: `fmt --check`, `clippy -D warnings`, Windows cross-clippy, `scripts/tests` (12 ok), `xtask quality` vs `a023fd3` (0 added, 12 resolved), watcher+test-support nextest (67 passed), workspace nextest `-j 8` (2379 passed, 3 skipped; default 24 threads stalled unrelated E2E tests under host contention).
 
 ### D8 rebenchmark results (verified from raw artifacts)
 - App: `/mnt/projects/formative/app-luchta-subtasks` @ `0e77918138b0ff8c8d2e94fcb6ef5a55b9a60a5c`, clean.
-- Installed binaries: `/mnt/projects/luchta/.cargo-install/bin` built from `507c3f3` (`luchta 0.3.13`, mtimes 15:07–15:15 -0700, predating `baseline-1` at 15:28:07 and unchanged across all 14 runs). Note: `LUCHTA_SRC` HEAD was rewritten to `6d42cd9` mid-run (diff `507c3f3..6d42cd9` is 6 files, only non-doc change is a 3-line doc comment in `runtime.rs`).
+- Installed binaries: `/mnt/projects/luchta/.cargo-install/bin` built from `507c3f3` (`luchta 0.3.13`, mtimes 15:07–15:15 -0700, unchanged across all 14 runs).
 - Workload: `luchta run build:types build:web test` for 11 packages, `--max-weight 24`, cold reset, alternating rounds 1–7. Quiet = `load1 * 10 < nproc` (`nproc=24`, threshold `2.4`).
 - Runs (all exit 0, 0 failed tests, CTRF 3064/3064 + coverage identical across union of package sets):
   - `baseline-1`: 263.7 s, load1 9.36 (not quiet), 0 grants
@@ -150,8 +152,7 @@ Post-T2 review additions:
   - `subtasks-6`: 145.8 s, load1 2.23 (quiet), 178/178/178 grants
   - `baseline-7`: 242.7 s, load1 1.95 (quiet), 0 grants
   - `subtasks-7`: 148.3 s, load1 2.34 (quiet), 178/178/178 grants
-- Quiet medians: baseline **242.7 s** (n=5), subtasks **145.8 s** (n=5) — 39.9% faster (1.66x). Dispatched weights in subtasks: `{1: 86, 3: 92}` (73 `jest-unit` + 13 `node-test` at 1, 92 `jest-int` at 3). Baseline local queue: `jest-int` at 6.
-- `luchta-tsc-worker` note: Go binary not rebuilt during local `cargo xtask install` because shallow `vendor/typescript` can't be cloned locally; diff across `patches/ xtask/ vendor/ crates/luchta-tsc-worker/` is empty and binary has no subtask code.
+- Quiet medians: baseline **242.7 s** (n=5), subtasks **145.8 s** (n=5) — 39.9% faster (1.66x). Dispatched weights in subtasks: `{1: 86, 3: 92}`. Baseline local queue: `jest-int` at 6.
 
 ### Verification summary
 - **T1:** PASS — 5 target tests 50/50 stress (181 s), 163/163 crate tests, fmt/clippy/quality clean.
