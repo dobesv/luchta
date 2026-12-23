@@ -16,6 +16,8 @@ use luchta_cache::shared::{
 #[cfg(unix)]
 use luchta_cache::shared::{OpenExtras, RemoteConfig};
 use luchta_cache::{Cache, ListingCache};
+use luchta_engine::admission::AdmissionGate;
+use luchta_engine::sched_trace::SchedTrace;
 use luchta_engine::{ExecutionRequest, TaskGraph, WeightedExecutor, WorkerManager};
 use luchta_types::{EnvSpec, TaskId, WorkerDefinition};
 use luchta_workspace::{PackageGraph, PackageNode};
@@ -78,9 +80,15 @@ pub(crate) struct BuildResourcesInputs<'a> {
     pub(crate) workers: &'a HashMap<String, WorkerDefinition>,
     pub(crate) env: &'a BTreeMap<String, EnvSpec>,
     pub(crate) worker_manager: &'a Arc<WorkerManager>,
+    /// Holds new weight acquisitions under memory pressure.
+    pub(crate) admission_gate: AdmissionGate,
+    /// Scheduling trace for this cycle (disabled unless `LUCHTA_SCHED_TRACE`).
+    pub(crate) sched_trace: SchedTrace,
     pub(crate) max_weight: u32,
     pub(crate) prefix_width: usize,
     pub(crate) package_graph: Option<&'a PackageGraph>,
+    /// Offer the subtask protocol to resident workers.
+    pub(crate) worker_subtasks: bool,
 }
 
 /// Execution resources shared across the dispatch loop and task runners.
@@ -144,6 +152,9 @@ pub(crate) const NO_CACHE_ENV: &str = "LUCHTA_NO_CACHE";
 /// Environment variable to disable memory-pressure backpressure entirely.
 pub(crate) const NO_MEM_PRESSURE_ENV: &str = "LUCHTA_NO_MEM_PRESSURE";
 
+/// Environment variable to stop offering the subtask protocol to resident workers.
+pub(crate) const NO_WORKER_SUBTASKS_ENV: &str = "LUCHTA_NO_WORKER_SUBTASKS";
+
 /// Default shared cache size cap in megabytes.
 const DEFAULT_SHARED_CACHE_SIZE_CAP_MB: u64 = 250;
 
@@ -157,6 +168,10 @@ pub(crate) fn no_cache_env() -> bool {
 
 pub(crate) fn no_mem_pressure_env() -> bool {
     parse_truthy_env_value(std::env::var(NO_MEM_PRESSURE_ENV).ok().as_deref())
+}
+
+pub(crate) fn no_worker_subtasks_env() -> bool {
+    parse_truthy_env_value(std::env::var(NO_WORKER_SUBTASKS_ENV).ok().as_deref())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -326,16 +341,23 @@ fn shared_cache_day_window() -> usize {
     non_zero_env_u64_or(var_name, value, DEFAULT_SHARED_CACHE_DAY_WINDOW as u64) as usize
 }
 
+fn build_executor(inputs: &BuildResourcesInputs<'_>) -> Arc<WeightedExecutor> {
+    Arc::new(
+        WeightedExecutor::new(inputs.max_weight)
+            .with_worker_manager(Arc::clone(inputs.worker_manager))
+            .with_prefix_width(inputs.prefix_width)
+            .with_admission_gate(inputs.admission_gate.clone())
+            .with_sched_trace(inputs.sched_trace.clone())
+            .with_worker_subtasks(inputs.worker_subtasks),
+    )
+}
+
 /// Builds the executor (with all task commands registered), the build cache,
 /// the output-hash map, and the command map for a run.
 pub(crate) fn build_execution_resources(
     inputs: BuildResourcesInputs<'_>,
 ) -> Result<ExecutionResources> {
-    let executor = Arc::new(
-        WeightedExecutor::new(inputs.max_weight)
-            .with_worker_manager(Arc::clone(inputs.worker_manager))
-            .with_prefix_width(inputs.prefix_width),
-    );
+    let executor = build_executor(&inputs);
     let cache = Arc::new(
         Cache::open(&resolve_cache_dir(inputs.workspace_root))
             .into_diagnostic()
@@ -736,21 +758,26 @@ mod tests {
     }
 
     // ---------------------------------------------------------------------------
-    // Truthy boolean env vars: no_cache_env() and no_mem_pressure_env()
+    // Truthy boolean env vars: no_cache_env(), no_mem_pressure_env() and
+    // no_worker_subtasks_env()
     //
-    // Both are `parse_truthy_env_value` applied to a different env var, so
+    // Each is `parse_truthy_env_value` applied to a different env var, so
     // their unset/truthy/non-truthy behavior is identical by construction.
-    // Table-driven across both rather than duplicated per variable — a third
+    // Table-driven across all of them rather than duplicated per variable — a new
     // `LUCHTA_NO_*` switch added later just extends the table.
     // ---------------------------------------------------------------------------
 
     /// A `LUCHTA_NO_*` boolean env var paired with its accessor.
     type TruthyEnvCase = (&'static str, fn() -> bool);
 
-    fn truthy_env_cases() -> [TruthyEnvCase; 2] {
+    fn truthy_env_cases() -> [TruthyEnvCase; 3] {
         [
             (NO_CACHE_ENV, no_cache_env as fn() -> bool),
             (NO_MEM_PRESSURE_ENV, no_mem_pressure_env as fn() -> bool),
+            (
+                NO_WORKER_SUBTASKS_ENV,
+                no_worker_subtasks_env as fn() -> bool,
+            ),
         ]
     }
 

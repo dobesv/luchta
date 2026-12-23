@@ -17,6 +17,7 @@ use luchta_cache::{
     resolve_outputs, Cache, Decision, DecisionResult, FileEntry, ListingCache, RunReason,
     TaskRunRecord,
 };
+use luchta_engine::admission::AdmissionGate;
 use luchta_engine::{
     expand_input_patterns, is_root_task, CompletionSignal, ExecutionLogSink, ExecutionRequest,
     LogStream, PackageResolveInfo, PruneOutcome, PrunedTask, ReadyTaskMessage, ResolveMode,
@@ -35,11 +36,13 @@ use crate::cache_ctx::{
     build_current_state, load_lockfile_state, LockfileState, PackageDirResolver,
 };
 use crate::cli::OutputMode;
+use crate::memory_pressure::MemoryMonitor;
 use crate::progress::{ProgressOutput, ProgressReporter};
 use crate::since::SinceAffected;
 use crate::watch::registry::TaskWatchRegistry;
 use tokio_util::sync::CancellationToken;
 
+mod admission;
 mod dispatch;
 mod input_stability;
 mod output;
@@ -350,6 +353,8 @@ pub(crate) struct RunCycleParams<'a> {
     pub continue_on_failure: bool,
     pub no_cache: bool,
     pub memory_pressure_enabled: bool,
+    /// Offer the subtask protocol to resident workers.
+    pub worker_subtasks: bool,
 }
 
 pub struct RunTasksRequest<'a> {
@@ -359,6 +364,8 @@ pub struct RunTasksRequest<'a> {
     pub continue_on_failure: bool,
     pub no_cache: bool,
     pub memory_pressure_enabled: bool,
+    /// Offer the subtask protocol to resident workers.
+    pub worker_subtasks: bool,
     pub max_weight_override: Option<u32>,
 }
 
@@ -370,6 +377,7 @@ pub async fn run_tasks(request: RunTasksRequest<'_>) -> Result<()> {
         continue_on_failure,
         no_cache,
         memory_pressure_enabled,
+        worker_subtasks,
         max_weight_override,
     } = request;
 
@@ -396,6 +404,7 @@ pub async fn run_tasks(request: RunTasksRequest<'_>) -> Result<()> {
             continue_on_failure,
             no_cache,
             memory_pressure_enabled,
+            worker_subtasks,
         },
         cancel_token,
     )
@@ -2871,11 +2880,25 @@ pub(crate) fn run_cycle<'a>(
             continue_on_failure,
             no_cache,
             memory_pressure_enabled,
+            worker_subtasks,
         } = params;
         let (mut memory_monitor, pressure_state) = build_memory_pressure(memory_pressure_enabled);
+        let (admission_gate, _pressure_refresher) = admission::start_admission_gate(
+            memory_pressure_enabled,
+            MemoryMonitor::new(memory_pressure_enabled).without_cache(),
+        );
+        let io_at_start = run.worker_manager.io_totals();
 
-        let Some((tasks_to_run, reporter, resources)) =
-            prepare_cycle_resources(run, selection, since_affected, output)?
+        let Some((tasks_to_run, reporter, resources)) = prepare_cycle_resources(
+            run,
+            CycleRequest {
+                selection,
+                since_affected,
+                output,
+                admission_gate,
+                worker_subtasks,
+            },
+        )?
         else {
             // Nothing to run: success.
             return Ok((CycleOutcome::Success, false));
@@ -2958,6 +2981,9 @@ pub(crate) fn run_cycle<'a>(
         // mode its responsiveness for a case that only drops one entry.
         let final_abort_remote = should_abort_remote(was_cancelled, &interrupted);
         complete_shared_cache_cycle(resources.shared_cache.as_ref(), final_abort_remote);
+        resources
+            .executor
+            .finish_sched_trace(run.worker_manager.io_totals().since(io_at_start));
 
         cycle_result
     }
@@ -3028,16 +3054,30 @@ fn build_dispatch_context<'a>(inputs: BuildDispatchContext<'a>) -> DispatchConte
     }
 }
 
+/// Per-cycle inputs for [`prepare_cycle_resources`].
+struct CycleRequest<'a> {
+    selection: &'a TaskSelection<'a>,
+    since_affected: Option<&'a SinceAffected>,
+    output: OutputMode,
+    admission_gate: AdmissionGate,
+    worker_subtasks: bool,
+}
+
 /// Collects the requested subgraph and builds the per-cycle execution resources
 /// (executor, cache, commands, etc.) plus the progress reporter. Returns `None`
 /// when there is nothing to run (the cycle should report success immediately).
 #[allow(clippy::type_complexity)]
 fn prepare_cycle_resources(
     run: &RunContext,
-    selection: &TaskSelection<'_>,
-    since_affected: Option<&SinceAffected>,
-    output: OutputMode,
+    request: CycleRequest<'_>,
 ) -> Result<Option<(HashSet<TaskId>, Arc<ProgressReporter>, ExecutionResources)>> {
+    let CycleRequest {
+        selection,
+        since_affected,
+        output,
+        admission_gate,
+        worker_subtasks,
+    } = request;
     let tasks_to_run = collect_requested_subgraph(CollectSubgraphRequest {
         task_graph: &run.task_graph,
         selection,
@@ -3063,6 +3103,9 @@ fn prepare_cycle_resources(
         max_weight: run.max_weight,
         prefix_width: compute_prefix_width(&run.task_graph, &tasks_to_run),
         package_graph: Some(&run.package_graph),
+        admission_gate,
+        sched_trace: admission::sched_trace_from_env(),
+        worker_subtasks,
     })?;
 
     Ok(Some((tasks_to_run, reporter, resources)))

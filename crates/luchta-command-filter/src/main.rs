@@ -139,6 +139,8 @@ async fn dispatch_message(
             Ok(_) => Ok(()),
             Err(error) => Err(delegate.failure_message("delegate failed", error).await),
         },
+        // A grant continues the in-flight run; the parent's waiter stays put.
+        message @ WorkerMessage::RunSubtask(_) => delegate.forward_continuation(&message).await,
     }
 }
 

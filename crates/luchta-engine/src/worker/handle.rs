@@ -117,6 +117,7 @@ pub(crate) struct WriterContext {
     pub(crate) writer_rx: mpsc::Receiver<WorkerMessage>,
     pub(crate) jobs: JobMap,
     pub(crate) is_shutdown: Arc<std::sync::atomic::AtomicBool>,
+    pub(crate) io: Arc<crate::sched_trace::IoCounters>,
 }
 
 pub(crate) struct StderrContext {
@@ -130,6 +131,7 @@ pub(crate) struct WriterRuntime<'a> {
     pub(crate) stdin: &'a mut ChildStdin,
     pub(crate) jobs: &'a JobMap,
     pub(crate) is_shutdown: &'a Arc<std::sync::atomic::AtomicBool>,
+    pub(crate) io: &'a crate::sched_trace::IoCounters,
 }
 
 impl WorkerHandle {

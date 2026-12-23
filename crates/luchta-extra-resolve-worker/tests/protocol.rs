@@ -595,3 +595,11 @@ fn assert_concurrent_resolve_run_responses(
     assert_eq!(resolve_response["type"], "resolved");
     assert_eq!(resolve_response["result"]["decision"], "accept");
 }
+
+#[test]
+fn run_subtask_grants_pass_through_to_delegate() {
+    luchta_test_support::subtasks::assert_middleware_forwards_subtasks(
+        env!("CARGO_BIN_EXE_luchta-extra-resolve-worker"),
+        &["sh", "-c", "cat >/dev/null"],
+    );
+}

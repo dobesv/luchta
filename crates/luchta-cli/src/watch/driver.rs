@@ -318,6 +318,8 @@ pub struct WatchRunConfig {
     pub continue_on_failure: bool,
     pub no_cache: bool,
     pub memory_pressure_enabled: bool,
+    /// Offer the subtask protocol to resident workers.
+    pub worker_subtasks: bool,
     /// When true, list the changed files that triggered each rebuild.
     pub show_changed_files: bool,
 }
@@ -945,6 +947,7 @@ fn cycle_request<'a>(
         continue_on_failure: config.continue_on_failure,
         no_cache: config.no_cache,
         memory_pressure_enabled: config.memory_pressure_enabled,
+        worker_subtasks: config.worker_subtasks,
     }
 }
 
@@ -1027,6 +1030,7 @@ struct CycleRequest<'a> {
     continue_on_failure: bool,
     no_cache: bool,
     memory_pressure_enabled: bool,
+    worker_subtasks: bool,
 }
 
 async fn run_cycle_with_status<F, G>(
@@ -1051,6 +1055,7 @@ where
             continue_on_failure: request.continue_on_failure,
             no_cache: request.no_cache,
             memory_pressure_enabled: request.memory_pressure_enabled,
+            worker_subtasks: request.worker_subtasks,
         },
         cancel.clone(),
     );

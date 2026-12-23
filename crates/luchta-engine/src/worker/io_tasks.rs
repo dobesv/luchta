@@ -18,7 +18,7 @@ use tokio::{
 use tokio_stream::StreamExt;
 use tokio_util::codec::{FramedRead, LinesCodec, LinesCodecError};
 
-use crate::ExecutionLogSink;
+use crate::{sched_trace::IoCounters, ExecutionLogSink};
 
 use super::{
     handle::{
@@ -55,7 +55,11 @@ enum WriterAction {
     DropJob(String),
 }
 
-pub(crate) fn spawn_reader_task(context: ReaderContext, stdout: ChildStdout) -> JoinHandle<()> {
+pub(crate) fn spawn_reader_task(
+    context: ReaderContext,
+    stdout: ChildStdout,
+    io: Arc<IoCounters>,
+) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut reader = FramedRead::new(stdout, LinesCodec::new_with_max_length(MAX_LINE_LENGTH));
 
@@ -64,9 +68,10 @@ pub(crate) fn spawn_reader_task(context: ReaderContext, stdout: ChildStdout) -> 
                 ReaderStep::Continue(line) => line,
                 ReaderStep::Stop => return,
             };
+            io.count_from_worker(line.len() + 1);
 
-            if route_worker_response(&context.jobs, &line).await.is_err() {
-                crash_reader_jobs(&context).await;
+            if let Err(error) = route_worker_response(&context.jobs, &line).await {
+                crash_on_malformed_line(&context, error).await;
                 return;
             }
         }
@@ -107,6 +112,7 @@ pub(crate) fn spawn_writer_task(context: WriterContext) -> JoinHandle<()> {
             mut writer_rx,
             jobs,
             is_shutdown,
+            io,
         } = context;
 
         let mut runtime = WriterRuntime {
@@ -114,6 +120,7 @@ pub(crate) fn spawn_writer_task(context: WriterContext) -> JoinHandle<()> {
             stdin: &mut stdin,
             jobs: &jobs,
             is_shutdown: &is_shutdown,
+            io: &io,
         };
 
         while let Some(request) = writer_rx.recv().await {
@@ -204,8 +211,20 @@ async fn handle_reader_frame(
     }
 }
 
-async fn route_worker_response(jobs: &JobMap, line: &str) -> Result<(), ()> {
-    let response = serde_json::from_str::<WorkerResponse>(line).map_err(|_| ())?;
+/// Crashes the worker's jobs after a line that doesn't decode as a worker
+/// response, recording the decode error so the crash names what was wrong
+/// with the frame.
+async fn crash_on_malformed_line(context: &ReaderContext, error: serde_json::Error) {
+    context
+        .crash_state
+        .lock()
+        .await
+        .record_stderr_line(format!("worker sent a malformed protocol line: {error}"));
+    crash_reader_jobs(context).await;
+}
+
+async fn route_worker_response(jobs: &JobMap, line: &str) -> Result<(), serde_json::Error> {
+    let response = serde_json::from_str::<WorkerResponse>(line)?;
     let sender = {
         let jobs = jobs.lock().await;
         jobs.get(response.id()).cloned()
@@ -253,6 +272,8 @@ async fn execute_writer_action(runtime: &mut WriterRuntime<'_>, action: WriterAc
 
 async fn write_worker_request(runtime: &mut WriterRuntime<'_>, line: &str) -> bool {
     if write_request_line(runtime.stdin, line).await.is_ok() {
+        // Counted only once the frame reached the worker's stdin.
+        runtime.io.count_to_worker(line.len() + 1);
         return false;
     }
 
@@ -443,8 +464,40 @@ mod tests {
     use crate::worker::handle::WorkerCrashState;
 
     use super::{
-        handle_reader_frame, wait_for_exit_signal, ReaderContext, ReaderStep, MAX_LINE_LENGTH,
+        crash_on_malformed_line, handle_reader_frame, route_worker_response, wait_for_exit_signal,
+        ReaderContext, ReaderStep, MAX_LINE_LENGTH,
     };
+
+    #[tokio::test]
+    async fn records_decode_error_of_malformed_protocol_line() {
+        let crash_state = Arc::new(Mutex::new(WorkerCrashState::default()));
+        let context = ReaderContext {
+            jobs: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            is_shutdown: Arc::new(AtomicBool::new(false)),
+            crash_state: Arc::clone(&crash_state),
+        };
+
+        let line = r#"{"type":"spawnSubtasks","id":"pkg#build","version":-1,"subtasks":[]}"#;
+        let error = route_worker_response(&context.jobs, line)
+            .await
+            .expect_err("version -1 doesn't decode");
+        crash_on_malformed_line(&context, error).await;
+
+        let crash_info = crash_state
+            .lock()
+            .await
+            .crash_info("worker")
+            .expect("decode error should be recorded");
+        assert!(
+            crash_info
+                .detail
+                .contains("worker sent a malformed protocol line: "),
+            "{}",
+            crash_info.detail
+        );
+        // serde's own message, so the crash names the bad field.
+        assert!(crash_info.detail.contains("-1"), "{}", crash_info.detail);
+    }
 
     #[tokio::test]
     async fn records_oversize_reader_line_into_crash_state() {
@@ -541,5 +594,63 @@ mod tests {
             assert!(waited.is_ok());
             reaper.await.expect("reaper task");
         }
+    }
+
+    /// `sh -c script` with piped stdin.
+    #[cfg(unix)]
+    fn spawn_sh(script: &str) -> (tokio::process::Child, tokio::process::ChildStdin) {
+        let mut child = tokio::process::Command::new("sh")
+            .args(["-c", script])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn sh");
+        let stdin = child.stdin.take().expect("piped stdin");
+        (child, stdin)
+    }
+
+    /// Writes `line` through `write_worker_request` and returns the
+    /// to-worker (frames, bytes) counters. Shutdown is flagged so a failed
+    /// write doesn't try to crash jobs.
+    #[cfg(unix)]
+    async fn to_worker_totals_after_write(
+        stdin: &mut tokio::process::ChildStdin,
+        line: &str,
+    ) -> (u64, u64) {
+        let io = crate::sched_trace::IoCounters::default();
+        let jobs = Arc::new(Mutex::new(std::collections::HashMap::new()));
+        let is_shutdown = Arc::new(AtomicBool::new(true));
+        let mut runtime = crate::worker::handle::WriterRuntime {
+            worker: "worker",
+            stdin,
+            jobs: &jobs,
+            is_shutdown: &is_shutdown,
+            io: &io,
+        };
+        super::write_worker_request(&mut runtime, line).await;
+        let totals = io.totals();
+        (totals.to_worker_frames, totals.to_worker_bytes)
+    }
+
+    const RUN_LINE: &str = r#"{"type":"run","id":"a#b"}"#;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn delivered_request_counts_one_frame_and_its_newline() {
+        let (mut child, mut stdin) = spawn_sh("cat >/dev/null");
+        let totals = to_worker_totals_after_write(&mut stdin, RUN_LINE).await;
+        drop(stdin);
+        child.wait().await.expect("cat exits on EOF");
+        assert_eq!(totals, (1, RUN_LINE.len() as u64 + 1));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn failed_request_write_is_not_counted() {
+        let (mut child, mut stdin) = spawn_sh("exit 0");
+        // Nobody reads the pipe once the child is gone, so the write fails
+        // with a broken pipe.
+        child.wait().await.expect("child exits");
+        let totals = to_worker_totals_after_write(&mut stdin, RUN_LINE).await;
+        assert_eq!(totals, (0, 0));
     }
 }

@@ -17,7 +17,10 @@ use tokio::{
 };
 
 use crate::{
-    task_graph::TaskNode, LogStream, TaskProgress, WorkerError, WorkerManager, WorkerRequest,
+    admission::{acquire_traced, AdmissionGate, JobBudget, RunAdmission},
+    sched_trace::{AcqInfo, IoTotals, SchedTrace},
+    task_graph::TaskNode,
+    LogStream, TaskProgress, WorkerError, WorkerManager, WorkerRequest,
 };
 
 #[derive(Debug, Clone)]
@@ -270,6 +273,9 @@ pub struct WeightedExecutor {
     commands: Arc<Mutex<HashMap<crate::TaskId, ExecutionRequest>>>,
     worker_manager: Option<Arc<WorkerManager>>,
     prefix_width: usize,
+    gate: AdmissionGate,
+    trace: SchedTrace,
+    offer_subtasks: bool,
 }
 
 impl WeightedExecutor {
@@ -280,7 +286,34 @@ impl WeightedExecutor {
             commands: Arc::new(Mutex::new(HashMap::new())),
             worker_manager: None,
             prefix_width: 0,
+            gate: AdmissionGate::open(),
+            trace: SchedTrace::disabled(),
+            offer_subtasks: true,
         }
+    }
+
+    /// Gate new worker-subtask acquisitions on memory pressure.
+    pub fn with_admission_gate(mut self, gate: AdmissionGate) -> Self {
+        self.gate = gate;
+        self
+    }
+
+    /// Record scheduling events to `trace`; logs `run_start` immediately.
+    pub fn with_sched_trace(mut self, trace: SchedTrace) -> Self {
+        trace.run_start(self.max_weight);
+        self.trace = trace;
+        self
+    }
+
+    /// Whether worker `run` requests offer subtasks (default `true`).
+    pub fn with_worker_subtasks(mut self, offer: bool) -> Self {
+        self.offer_subtasks = offer;
+        self
+    }
+
+    /// Close the scheduling trace for this run with the worker I/O totals.
+    pub fn finish_sched_trace(&self, io: IoTotals) {
+        self.trace.run_end(io);
     }
 
     pub fn semaphore(&self) -> &Arc<Semaphore> {
@@ -328,49 +361,29 @@ impl WeightedExecutor {
         F: FnOnce(),
     {
         let effective_weight = self.effective_weight(&request.task);
-        let permit = self
-            .semaphore
-            .clone()
-            .acquire_many_owned(effective_weight)
+        let task_name = request.task.id.to_string();
+        let info = AcqInfo {
+            task: task_name.clone(),
+            attempt: 1,
+            key: None,
+            weight: effective_weight,
+        };
+        let permit = acquire_traced(&self.semaphore, &self.trace, info)
             .await
             .expect("executor semaphore closed unexpectedly");
 
         on_start();
 
-        let task_name = request.task.id.to_string();
-
         match (&request.worker, &self.worker_manager) {
             (Some(worker_name), Some(manager)) => {
-                let result = manager
-                    .run_job(
-                        worker_name,
-                        WorkerRequest {
-                            id: task_name.clone(),
-                            command: request.command.clone(),
-                            cwd: request
-                                .cwd
-                                .as_ref()
-                                .map(|path| path.to_string_lossy().into_owned()),
-                            inputs: request.inputs.clone(),
-                            outputs: request.outputs.clone(),
-                            workspace: request.workspace.clone(),
-                            env: request.env.clone(),
-                            progress: false,
-                        },
-                        request.log_sink.as_ref(),
-                    )
-                    .await
-                    .map_err(|source| ExecutorError::Worker {
-                        task: task_name,
-                        source,
-                    });
-                drop(permit);
-                return result.map(|done| {
-                    TaskRunOutcome::worker(
-                        synthesize_exit_status(done.exit_code),
-                        done.detected_outputs,
-                    )
-                });
+                let admission = RunAdmission {
+                    budget: Arc::new(self.job_budget(&task_name)),
+                    parent_weight: effective_weight,
+                    parent: Some(permit),
+                };
+                return self
+                    .run_on_worker(request, (worker_name, manager), admission)
+                    .await;
             }
             (Some(worker_name), None) => {
                 drop(permit);
@@ -385,6 +398,56 @@ impl WeightedExecutor {
         let status = self.run_shell_command(request, &task_name).await;
         drop(permit);
         status.map(TaskRunOutcome::shell)
+    }
+
+    fn job_budget(&self, task: &str) -> JobBudget {
+        JobBudget {
+            semaphore: Arc::clone(&self.semaphore),
+            max_weight: self.max_weight,
+            gate: self.gate.clone(),
+            trace: self.trace.clone(),
+            task: task.to_owned(),
+        }
+    }
+
+    /// Run a worker job. `admission` holds the parent permit and is dropped,
+    /// releasing whatever weight the job still holds, once the job ends.
+    async fn run_on_worker(
+        &self,
+        request: &ExecutionRequest,
+        (worker_name, manager): (&str, &WorkerManager),
+        mut admission: RunAdmission,
+    ) -> Result<TaskRunOutcome, ExecutorError> {
+        let task_name = request.task.id.to_string();
+        let worker_request = WorkerRequest {
+            cwd: request
+                .cwd
+                .as_ref()
+                .map(|path| path.to_string_lossy().into_owned()),
+            inputs: request.inputs.clone(),
+            outputs: request.outputs.clone(),
+            workspace: request.workspace.clone(),
+            env: request.env.clone(),
+            ..WorkerRequest::new(task_name.clone(), request.command.clone())
+        }
+        .with_subtasks(self.offer_subtasks);
+        let result = manager
+            .run_job_admitted(
+                worker_name,
+                worker_request,
+                request.log_sink.as_ref(),
+                &mut admission,
+            )
+            .await;
+        drop(admission);
+        let done = result.map_err(|source| ExecutorError::Worker {
+            task: task_name,
+            source,
+        })?;
+        Ok(TaskRunOutcome::worker(
+            synthesize_exit_status(done.exit_code),
+            done.detected_outputs,
+        ))
     }
 
     async fn run_shell_command(

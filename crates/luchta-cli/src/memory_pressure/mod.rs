@@ -153,6 +153,15 @@ impl MemoryMonitor {
         }
     }
 
+    /// Samples the OS on every [`check`](Self::check). For a caller that
+    /// already paces itself, such as the admission-gate refresher, where a
+    /// cache with the same period as the caller's tick would skip every other
+    /// sample.
+    pub(crate) fn without_cache(mut self) -> Self {
+        self.ttl = Duration::ZERO;
+        self
+    }
+
     pub(crate) fn check(&mut self) -> MemoryPressure {
         self.check_at(Instant::now())
     }

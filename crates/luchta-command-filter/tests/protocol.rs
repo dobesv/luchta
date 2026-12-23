@@ -214,3 +214,11 @@ fn failing_predicate_fails_without_pruning() {
         String::from_utf8_lossy(&output.stdout)
     );
 }
+
+#[test]
+fn run_subtask_grants_pass_through_to_delegate() {
+    luchta_test_support::subtasks::assert_middleware_forwards_subtasks(
+        env!("CARGO_BIN_EXE_luchta-command-filter"),
+        &["sh", "-c", "exit 1"],
+    );
+}

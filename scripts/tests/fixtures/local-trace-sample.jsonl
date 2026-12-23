@@ -1,0 +1,6 @@
+{"t":10.0,"ev":"unit_eligible","scope":"w1","unit":"a","weight":1,"capacity":2}
+{"t":10.0,"ev":"unit_started","scope":"w1","unit":"a","weight":1,"capacity":2}
+{"t":10.0,"ev":"unit_eligible","scope":"w1","unit":"b","weight":2,"capacity":2}
+{"t":10.5,"ev":"unit_finished","scope":"w1","unit":"a","weight":1,"capacity":2}
+{"t":10.5,"ev":"unit_started","scope":"w1","unit":"b","weight":2,"capacity":2}
+{"t":11.5,"ev":"unit_finished","scope":"w1","unit":"b","weight":2,"capacity":2}

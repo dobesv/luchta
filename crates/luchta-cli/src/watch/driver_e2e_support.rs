@@ -514,6 +514,7 @@ impl E2eHarness {
                         continue_on_failure: false,
                         no_cache: false,
                         memory_pressure_enabled: true,
+                        worker_subtasks: true,
                         show_changed_files: false,
                     },
                 },

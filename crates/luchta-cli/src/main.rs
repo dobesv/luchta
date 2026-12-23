@@ -38,7 +38,7 @@ use miette::IntoDiagnostic;
 use miette::{Report, Result};
 
 use crate::outcome::TasksFailed;
-use crate::run::setup::{no_cache_env, no_mem_pressure_env};
+use crate::run::setup::{no_cache_env, no_mem_pressure_env, no_worker_subtasks_env};
 
 #[tokio::main]
 async fn main() {
@@ -383,6 +383,7 @@ struct RunArgs {
     dry_run: bool,
     output: Option<OutputMode>,
     no_mem_pressure: bool,
+    no_worker_subtasks: bool,
     continue_on_failure: bool,
     no_cache: bool,
     max_weight_cli: Option<String>,
@@ -398,6 +399,7 @@ fn command_run_args(command: Commands) -> RunArgs {
             dry_run,
             output,
             no_mem_pressure,
+            no_worker_subtasks,
             max_weight,
             since,
             continue_on_failure,
@@ -409,6 +411,7 @@ fn command_run_args(command: Commands) -> RunArgs {
             dry_run,
             output,
             no_mem_pressure,
+            no_worker_subtasks,
             continue_on_failure,
             no_cache,
             max_weight_cli: max_weight,
@@ -428,6 +431,7 @@ async fn run_command(workspace_root: &Path, command: Commands) -> Result<()> {
     let output = resolve_output_mode(args.output, output_mode_env().as_deref())?;
     validate_mem_pressure_tuning_env()?;
     let memory_pressure_enabled = !(args.no_mem_pressure || no_mem_pressure_env());
+    let worker_subtasks = !(args.no_worker_subtasks || no_worker_subtasks_env());
     args.no_cache = args.no_cache || no_cache_env();
     args.packages = apply_implicit_package(args.packages, args.top_level, workspace_root)?;
     if args.tasks.is_empty() {
@@ -456,6 +460,7 @@ async fn run_command(workspace_root: &Path, command: Commands) -> Result<()> {
             continue_on_failure: args.continue_on_failure,
             no_cache: args.no_cache,
             memory_pressure_enabled,
+            worker_subtasks,
             max_weight_override,
         })
         .await
@@ -469,6 +474,7 @@ async fn watch_command(workspace_root: &Path, command: Commands) -> Result<()> {
         top_level,
         output,
         no_mem_pressure,
+        no_worker_subtasks,
         max_weight,
         continue_on_failure,
         no_cache,
@@ -484,10 +490,8 @@ async fn watch_command(workspace_root: &Path, command: Commands) -> Result<()> {
         return Err(miette::miette!("no tasks specified for watch command"));
     }
 
-    let no_cache = no_cache || no_cache_env();
     let output = resolve_output_mode(output, output_mode_env().as_deref())?;
     validate_mem_pressure_tuning_env()?;
-    let memory_pressure_enabled = !(no_mem_pressure || no_mem_pressure_env());
     let max_weight_override =
         resolve_max_weight_override(max_weight.as_deref(), "LUCHTA_MAX_WEIGHT", "max-weight")?;
 
@@ -508,8 +512,9 @@ async fn watch_command(workspace_root: &Path, command: Commands) -> Result<()> {
     let config = watch::driver::WatchRunConfig {
         output,
         continue_on_failure,
-        no_cache,
-        memory_pressure_enabled,
+        no_cache: no_cache || no_cache_env(),
+        memory_pressure_enabled: !(no_mem_pressure || no_mem_pressure_env()),
+        worker_subtasks: !(no_worker_subtasks || no_worker_subtasks_env()),
         show_changed_files,
     };
 
@@ -854,6 +859,7 @@ mod tests {
                 dry_run: true,
                 output: None,
                 no_mem_pressure: false,
+                no_worker_subtasks: false,
                 max_weight: None,
                 since: None,
                 continue_on_failure: false,

@@ -817,6 +817,9 @@ nothing. Backpressure is simply inactive.
 Status line: while paused, periodic progress output appends
 `❗ memory pressure (stalled 23%)`, naming the platform's own reading.
 
+The same check gates new [worker subtask](#worker-subtasks)
+acquisitions, except while a job has no subtask running.
+
 #### Concurrency weight override
 
 - `--max-weight <WEIGHT>` / `LUCHTA_MAX_WEIGHT`
@@ -825,6 +828,10 @@ Status line: while paused, periodic progress output appends
   - Default: `concurrency.maxWeight` from config, or available parallelism.
 
 Precedence: flag > env var > config `concurrency.maxWeight` > default.
+
+Worker [subtasks](#worker-subtasks) draw from the
+same budget: a worker task that announces subtasks gives back its own weight
+and each subtask is queued for its weight in FIFO order with ordinary tasks.
 
 #### Progress output mode
 
@@ -1116,6 +1123,239 @@ Periodic status lines retain their existing deterministic grouping while adding
 snapshots to the individual members, for example:
 `{auth(✔ 5 ⏩ 1 ⌛ 2 🏃 1),main(⌛ 2 🏃 1)}#test` or
 `auth#{lint(✔ 50 ⌛ 100 🏃 16),test(⌛ 2)}`. Zero counters are omitted.
+
+#### Worker subtasks
+
+A resident worker that runs one task as many independent units (one Jest
+project per unit, one tsc project per unit) can draw those units from Luchta's
+shared concurrency budget instead of keeping its own local queue. Other tasks
+in the run then start as soon as the units free capacity, instead of waiting
+behind the whole parent task's weight.
+
+The frames below are subtask protocol version 1. The v1 shapes are frozen:
+later releases only add optional fields, or bump the version for anything
+else, and the engine keeps accepting version 1 from workers that announce it.
+The canonical examples live in
+[`crates/luchta-worker/tests/fixtures/subtasks/`](crates/luchta-worker/tests/fixtures/subtasks/).
+
+##### Offer
+
+The offer is per `run` request. The engine adds `"subtasks": 1` to every worker
+`run`: the highest subtask protocol version it supports.
+
+```json
+{"type":"run","id":"pkg#build","command":"tsc -b","cwd":"/repo/pkg","env":{"NODE_ENV":"production"},"subtasks":1}
+```
+
+Without the field, subtasks aren't offered. That happens with
+`--no-worker-subtasks` (on `luchta run` and `luchta watch`) or
+`LUCHTA_NO_WORKER_SUBTASKS`, the switch for rolling back without changing
+workers. The variable counts only when it is `1`, `true` or `on` (any case,
+surrounding spaces ignored); any other value, `0` and `false` included, leaves
+subtasks offered. Either the flag or the variable turns the offer off, so the
+variable can't override the flag. The offer is also missing behind middleware
+that predates the field and drops it when it re-encodes the request. A worker
+that doesn't see an offer must keep running the task on its own, with the
+parent's weight held for the whole task as before.
+
+A worker or wrapper that predates the field and rejects unknown fields when it
+decodes `run` will fail on the offer. Set the switch until it is updated.
+
+The bundled wrappers and `luchta-worker-watcher` clamp the offer to the highest
+version they understand (`luchta_worker::SUBTASK_PROTOCOL_VERSION`) before they
+forward `run`, since they re-encode the frames that follow with their own
+types. They drop an offer of `0`, so no subtasks are offered. A worker behind a
+wrapper built for version 1 is offered version 1 even by a newer engine.
+
+##### Frames
+
+When offered, the worker announces its units, as often as it likes while the
+job runs. `version` is the protocol version the worker speaks, between `1` and
+the offered version:
+
+```json
+{"type":"spawnSubtasks","id":"pkg#build","version":1,"subtasks":[{"key":"project-a","weight":1},{"key":"project-b","weight":3}]}
+```
+
+Keys must be unique within the attempt. On the first non-empty `spawnSubtasks`
+the engine releases the parent's weight; the parent is not charged again. An
+empty `subtasks` list is a no-op: the job keeps its own weight, but the frame
+still needs a valid `version`. Each frame's `version` is checked on its own, so
+one attempt may in principle mix versions within the offer; workers should use
+one. Each subtask is then queued at the shared semaphore in FIFO order
+alongside ordinary tasks, one pending acquisition per job at a time. When a
+unit's weight is granted the engine sends:
+
+```json
+{"type":"runSubtask","id":"pkg#build","key":"project-b","weight":3,"grant":42}
+```
+
+`weight` is the granted weight, clamped to `maxWeight` like a task's weight; the
+worker must not run more than that. A weight of `0` is dispatched at once
+without an acquisition. `grant` identifies this one grant: a JSON integer from
+1 to 2^53−1 (so JavaScript's `JSON.parse` keeps it exact), unique for the
+lifetime of the engine process. When the unit's work has settled, whatever its
+test outcome, the worker echoes the grant and the engine releases its weight:
+
+```json
+{"type":"subtaskDone","id":"pkg#build","key":"project-b","grant":42}
+```
+
+`log`, `report` and `progress` messages keep the parent's `id`. Subtasks are
+not graph nodes: they have no cache records, logs or results of their own.
+
+##### Completion contract
+
+A worker must send `subtaskDone` for every grant it received before it sends
+the job's `done`, whatever the exit code, and only after that unit's work has
+actually stopped. Today the engine enforces this only for `done` with code `0`;
+a later release may enforce it for non-zero codes too, and workers that follow
+the contract won't notice. Until then the engine doesn't wait for a failed
+job's units to stop before it frees their weight; see [Known gaps](#known-gaps).
+
+##### Legal and illegal cases
+
+- `done` with code `0` succeeds only if every announced key was dispatched and
+  settled with `subtaskDone`. Otherwise the job fails with a protocol error.
+- `done` with a non-zero code cancels queued subtasks, releases granted
+  weight and fails the task as usual. This is not a protocol violation.
+- These are protocol errors: `spawnSubtasks` when the run wasn't offered
+  subtasks, a `spawnSubtasks` without `version` (or with `"version": null`), a
+  `version` from `0` to `4294967295` that is outside `1..=offered`, and a
+  duplicate key. The worker is terminated and handled like a crash (sibling
+  jobs are retried once, the offending job is not) and all of the job's weight
+  is released.
+- Any other `version` (negative, above `4294967295`, written with decimal or
+  exponent notation such as `1.0` or `1e0`, or not a number) makes the frame
+  undecodable. The engine treats an undecodable worker
+  line like a lost connection: every job on that worker, the sender included,
+  goes down the crash path and is retried once. `luchta-worker-watcher` logs
+  the line and drops it.
+- `subtaskDone` releases weight only if its `id`, `key` and `grant` match a
+  dispatched, unsettled grant of the job's current run. An unknown, stale,
+  duplicate or mismatched `subtaskDone` (for example one left over from an
+  earlier run of the same task on the same worker process) logs a warning,
+  releases nothing and is otherwise ignored.
+- A failed task is never a cache hit and its dependents don't run. Outputs and
+  the cache record are published only after `done` with code `0`.
+- Ctrl-C and fast stop release everything. On a worker crash retry the attempt's
+  subtask state is dropped, the parent's weight is re-acquired, `run` is resent
+  and the worker announces its subtasks again.
+
+On failure paths weight is released when the engine-visible job ends, so work
+the worker started can outlive it; see [Known gaps](#known-gaps).
+
+Memory pressure: before each new subtask acquisition the engine waits for
+memory pressure to clear (see [Memory-pressure backpressure](#memory-pressure-backpressure)),
+except when the job has no subtask running, so a job can always make progress.
+Releases and `subtaskDone` are never held back. `--no-mem-pressure` turns the
+check off.
+
+The bundled wrapper workers (`luchta-worker-watcher`, `luchta-lazy-worker`,
+`luchta-yarn-filter`, `luchta-command-filter`, `luchta-file-exists-filter`,
+`luchta-extra-resolve-worker`) forward these frames unchanged, `version` and
+`grant` included. In the Rust SDK, `JobContext::subtasks_offered()`,
+`spawn_subtasks(..)` (sends the version negotiated from the offer: the lower of
+the offer and `SUBTASK_PROTOCOL_VERSION`), `next_subtask_grant()` and
+`subtask_done(&grant)` (echoes the grant) implement the worker side; the SDK
+drops subtask frames a job writes after its `done`.
+`luchta_worker::SUBTASK_PROTOCOL_VERSION` and `MAX_SUBTASK_GRANT` hold the
+version and the grant bound.
+
+If `luchta-worker-watcher` can't write a `runSubtask` grant (or any request) to
+its delegate, it fails the parent with `done(1)`, but a `done` the watcher
+already received or reads within 500 ms of the failed write still wins (output
+still in the OS pipe past that cap can be lost); see
+[its README](crates/luchta-worker-watcher/README.md#3-output-after-a-failed-stdin-write-is-kept-for-at-most-500-ms)
+for exactly what is and isn't delivered.
+
+##### Known gaps
+
+The weight budget only counts what the engine grants. Resources a worker uses
+outside its grants aren't counted:
+
+- Processes a unit starts on its own, such as the worker processes of a
+  per-package Jest run, run under the unit's weight however many there are.
+  Pick unit weights that cover them.
+- Services a resident worker starts once and shares between jobs, such as a
+  Mongo or Redis instance for integration tests, hold no weight at all.
+
+Weight can also be released before the work it paid for has stopped. The
+engine frees a job's outstanding grants as soon as the job ends from its point
+of view, without waiting for the worker's own processes:
+
+- `done` with a non-zero exit code while grants are still unsettled. The
+  completion contract above still requires `subtaskDone` for each of them
+  first, but the engine doesn't enforce it for non-zero codes yet.
+- A worker crash. The worker process itself is usually gone, but its children
+  may not be: the engine waits at most 250 ms for the exit status, signals
+  nothing, and retries the job on a fresh worker.
+- A `spawnSubtasks` protocol violation, fast stop after the first failure on
+  `luchta run` without `--continue`, Ctrl-C on `luchta run`, or a second Ctrl-C
+  on `luchta watch`. The engine signals the worker's process group and waits
+  for that process to exit, but wrapper workers start their delegates in
+  process groups of their own, and children a worker detaches (Jest children
+  started in a new session, for example) aren't signalled either.
+- `done(0)` with unsettled subtasks fails the job and frees its grants without
+  signalling the worker. On `luchta run` without `--continue` the fast stop
+  that follows signals it; with `--continue`, and on `luchta watch`, the worker
+  keeps running.
+- A failed cycle on `luchta watch`. Watch shares its workers across cycles, so
+  it signals nothing and the workers keep running into the next cycle. The
+  first Ctrl-C on `luchta watch` closes the workers' stdin and waits up to 5 s
+  for them to exit before signalling.
+- A `luchta-worker-watcher` stdin failure: when a write to its delegate fails,
+  it forwards what the delegate already wrote (for at most 500 ms), ends the
+  generation's remaining jobs with `done(1)` and terminates the delegate,
+  while units the delegate started may still be running.
+
+In each case the freed weight goes to other tasks, and on a crash to the job's
+own retry, while those processes may still be running, so they can overlap.
+Workers that settle every grant before `done` and exit on stdin close or
+`SIGTERM` keep the overlap short.
+
+A `luchta-worker-watcher` reload can stall a job that uses subtasks. While the
+old delegate drains, the watcher holds new `run` requests until the drain
+ends, but the engine has already charged those tasks their weight. A parent
+on the draining delegate gave its own weight back at `spawnSubtasks`, so its
+remaining units queue behind the held tasks; if they leave too little weight
+free, the parent can't get its next grant, the drain can't finish and the held
+tasks can't start. After 10 minutes the watcher force-terminates the old
+delegate and fails every job still running on it, the parent included, with
+`done(1)`; they aren't retried. Avoid editing a watched worker's files while a
+long subtask job runs on it. Spare `maxWeight` makes the stall less likely
+but doesn't prevent it, since nothing reserves that weight for the parent.
+See
+[the watcher's README](crates/luchta-worker-watcher/README.md#4-a-reload-can-stall-a-subtask-parent-until-the-drain-timeout).
+
+##### Scheduling trace
+
+Set `LUCHTA_SCHED_TRACE=<path>` to append a JSON-lines trace of scheduling
+events: `run_start` (with `max_weight`), `acquire_requested`/`acquire_granted`/
+`acquire_cancelled`/`released` (task and subtask acquisitions),
+`subtasks_announced`, `subtask_dispatched`, `gate_wait_start`/`gate_wait_end`,
+`io_totals` (worker frames and bytes) and `run_end`. Unset or empty turns it
+off; a path that can't be opened prints a warning and the run continues. Each
+run (and each watch cycle) appends a new segment starting with `run_start`.
+
+Summarise a trace with `scripts/sched-trace-analyze.py` (Python standard
+library only):
+
+```bash
+LUCHTA_SCHED_TRACE=/tmp/sched.jsonl luchta run test
+scripts/sched-trace-analyze.py /tmp/sched.jsonl
+scripts/sched-trace-analyze.py --json /tmp/sched.jsonl
+scripts/sched-trace-analyze.py --local-trace /tmp/units.jsonl /tmp/sched.jsonl
+```
+
+It reports wall time, time spent idle while something was queued (free weight
+at least the oldest queued acquisition's weight), time queued, free weight × time
+while queued, time held by the memory-pressure gate, peak in-use weight, and
+task, subtask and worker I/O counts. `--local-trace` applies the same metrics to
+a worker's own queue (JSON lines with `t`, `ev` of `unit_eligible`,
+`unit_started` or `unit_finished`, `unit`, `weight`, `capacity` and optional
+`scope`), for comparing a local queue against the shared budget. The trace
+format is experimental and may change in any release.
 
 #### Worker reports
 

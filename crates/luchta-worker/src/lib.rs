@@ -18,11 +18,11 @@ pub use parallel::process_items_in_parallel;
 pub use progress::{ItemProgress, ItemProgressGuard, ParallelProgress, TaskProgress};
 pub use proxy::{
     split_current_process_argv, split_delegate_argv, write_worker_response, DelegateArgvSplit,
-    DelegateHandle, ProxyError, RawDelegate, SharedWriter,
+    DelegateHandle, ProxyError, RawDelegate, SharedWriter, StdinFailure,
 };
 pub use runtime::{
-    run_worker, run_worker_main, shell_single_quote, InProcessOutcome, JobContext, JobSpec, Worker,
-    WorkerError,
+    run_worker, run_worker_main, shell_single_quote, InProcessOutcome, JobContext, JobSpec,
+    SubtaskGrants, Worker, WorkerError,
 };
 pub use version::version_requested;
 
@@ -108,6 +108,13 @@ pub struct WorkerRequest {
     /// Whether the engine can consume transient progress snapshots.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub progress: bool,
+    /// The subtask offer: `Some(n)` means the engine offers dynamic subtask
+    /// capacity for this job and speaks subtask protocol versions `1..=n`, so
+    /// the worker may answer with `spawnSubtasks` and receives `runSubtask`
+    /// grants. `None` (omitted on the wire) means subtasks aren't offered, and
+    /// legacy requests stay byte-identical.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subtasks: Option<u32>,
 }
 
 impl WorkerRequest {
@@ -121,6 +128,7 @@ impl WorkerRequest {
             workspace: None,
             env: HashMap::new(),
             progress: false,
+            subtasks: None,
         }
     }
 
@@ -152,6 +160,83 @@ impl WorkerRequest {
     pub fn with_progress(mut self, progress: bool) -> Self {
         self.progress = progress;
         self
+    }
+
+    /// Offer the worker dynamic subtasks for this run at
+    /// [`SUBTASK_PROTOCOL_VERSION`] (`"subtasks": 1`), or withdraw the offer.
+    /// Only offer when the caller will answer `spawnSubtasks` with grants.
+    pub fn with_subtasks(mut self, offer: bool) -> Self {
+        self.subtasks = offer.then_some(SUBTASK_PROTOCOL_VERSION);
+        self
+    }
+
+    /// The subtask protocol version this crate speaks, if the request offers
+    /// one it supports: the lower of the offered version and
+    /// [`SUBTASK_PROTOCOL_VERSION`]. `None` when subtasks aren't offered (an
+    /// offer of `0` is not a valid version and counts as no offer).
+    pub fn subtask_version(&self) -> Option<u32> {
+        self.subtasks
+            .filter(|offered| *offered >= 1)
+            .map(|offered| offered.min(SUBTASK_PROTOCOL_VERSION))
+    }
+}
+
+/// Highest subtask protocol version this crate implements. The engine sends
+/// it as the `run` request's `subtasks` offer; a worker echoes the version it
+/// speaks (`1..=offer`) in `spawnSubtasks.version`.
+///
+/// Version 1 is frozen: later changes are additive or bump the version.
+pub const SUBTASK_PROTOCOL_VERSION: u32 = 1;
+
+/// Largest grant token the engine issues: JavaScript's
+/// `Number.MAX_SAFE_INTEGER` (2^53 - 1), so a JavaScript worker that parses
+/// `runSubtask` with `JSON.parse` echoes the token exactly.
+pub const MAX_SUBTASK_GRANT: u64 = (1 << 53) - 1;
+
+/// One subtask a worker asks the engine to schedule under its parent job.
+///
+/// `key` is unique within one parent attempt; `weight` is the capacity the
+/// subtask wants from the engine's shared budget.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SubtaskSpec {
+    pub key: String,
+    pub weight: u32,
+}
+
+impl SubtaskSpec {
+    pub fn new(key: impl Into<String>, weight: u32) -> Self {
+        Self {
+            key: key.into(),
+            weight,
+        }
+    }
+}
+
+/// Engine grant telling a worker to start subtask `key` of parent job `id`.
+///
+/// A continuation of the parent job, not a new request: it has no response of
+/// its own. `weight` is the granted weight, which may be lower than requested
+/// when the engine clamps it to its budget. `grant` is the engine's token for
+/// this grant (`1..=`[`MAX_SUBTASK_GRANT`]); the worker echoes it in
+/// `subtaskDone` once the subtask's work has settled.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RunSubtask {
+    pub id: String,
+    pub key: String,
+    pub weight: u32,
+    pub grant: u64,
+}
+
+impl RunSubtask {
+    pub fn new(id: impl Into<String>, key: impl Into<String>, weight: u32, grant: u64) -> Self {
+        Self {
+            id: id.into(),
+            key: key.into(),
+            weight,
+            grant,
+        }
     }
 }
 
@@ -188,6 +273,23 @@ pub enum WorkerResponse {
     /// Worker's decision for a `ResolveTask` request, correlated by `id`.
     #[serde(rename_all = "camelCase")]
     Resolved { id: String, result: ResolveResult },
+    /// Non-terminal: ask the engine to schedule subtasks of parent job `id`.
+    /// Only valid when the request offered subtasks, and only with a
+    /// `version` in `1..=offer`. `version` is optional in this type so that
+    /// forwarders pass a frame without it through unchanged and the engine
+    /// can reject it as a protocol error; a missing or explicit `null`
+    /// version both decode as `None`.
+    #[serde(rename_all = "camelCase")]
+    SpawnSubtasks {
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        version: Option<u32>,
+        subtasks: Vec<SubtaskSpec>,
+    },
+    /// Non-terminal: the subtask granted as `grant` (key `key` of parent job
+    /// `id`) has settled and its capacity can be returned.
+    #[serde(rename_all = "camelCase")]
+    SubtaskDone { id: String, key: String, grant: u64 },
 }
 
 /// Returns true when `name` is safe to use as worker report basename.
@@ -281,13 +383,49 @@ impl WorkerResponse {
         }
     }
 
+    /// A `spawnSubtasks` frame at [`SUBTASK_PROTOCOL_VERSION`]. Use
+    /// [`spawn_subtasks_at`](Self::spawn_subtasks_at) to stamp the version
+    /// negotiated from the request's offer instead.
+    // qual:api
+    pub fn spawn_subtasks(
+        id: impl Into<String>,
+        subtasks: impl IntoIterator<Item = SubtaskSpec>,
+    ) -> Self {
+        Self::spawn_subtasks_at(id, SUBTASK_PROTOCOL_VERSION, subtasks)
+    }
+
+    /// A `spawnSubtasks` frame at `version`, normally
+    /// [`WorkerRequest::subtask_version`] of the job's request.
+    pub fn spawn_subtasks_at(
+        id: impl Into<String>,
+        version: u32,
+        subtasks: impl IntoIterator<Item = SubtaskSpec>,
+    ) -> Self {
+        Self::SpawnSubtasks {
+            id: id.into(),
+            version: Some(version),
+            subtasks: subtasks.into_iter().collect(),
+        }
+    }
+
+    /// The `subtaskDone` frame settling `grant`.
+    pub fn subtask_done(grant: &RunSubtask) -> Self {
+        Self::SubtaskDone {
+            id: grant.id.clone(),
+            key: grant.key.clone(),
+            grant: grant.grant,
+        }
+    }
+
     pub fn id(&self) -> &str {
         match self {
             Self::Log { id, .. }
             | Self::Report { id, .. }
             | Self::Progress { id, .. }
             | Self::Done { id, .. }
-            | Self::Resolved { id, .. } => id,
+            | Self::Resolved { id, .. }
+            | Self::SpawnSubtasks { id, .. }
+            | Self::SubtaskDone { id, .. } => id,
         }
     }
 
@@ -299,6 +437,8 @@ impl WorkerResponse {
             Self::Progress { .. } => "progress",
             Self::Done { .. } => "done",
             Self::Resolved { .. } => "resolved",
+            Self::SpawnSubtasks { .. } => "spawnSubtasks",
+            Self::SubtaskDone { .. } => "subtaskDone",
         }
     }
 
@@ -359,6 +499,10 @@ pub enum WorkerMessage {
     Run(WorkerRequest),
     /// Ask the worker to resolve a task before it enters the graph.
     ResolveTask(ResolveTask),
+    /// Grant for a subtask of an in-flight `run` job. A continuation of that
+    /// job: no response is correlated with it, and forwarders must not track
+    /// it as a new request.
+    RunSubtask(RunSubtask),
 }
 
 impl WorkerMessage {
@@ -367,6 +511,23 @@ impl WorkerMessage {
         match self {
             Self::Run(request) => &request.id,
             Self::ResolveTask(resolve) => &resolve.id,
+            Self::RunSubtask(grant) => &grant.id,
+        }
+    }
+
+    /// Lower a `run` request's subtask offer to the version this crate
+    /// speaks ([`WorkerRequest::subtask_version`]); an offer of `0` is
+    /// dropped. Forwarders that decode and re-encode frames with these types
+    /// call it before forwarding, so the worker behind them is never offered
+    /// a version whose frames the forwarder can't relay.
+    #[must_use]
+    pub fn clamp_subtask_offer(self) -> Self {
+        match self {
+            Self::Run(mut request) => {
+                request.subtasks = request.subtask_version();
+                Self::Run(request)
+            }
+            other => other,
         }
     }
 }
@@ -1153,5 +1314,51 @@ mod tests {
         };
         modification.apply_to(&mut definition);
         definition.tool_version
+    }
+
+    #[test]
+    fn clamp_subtask_offer_lowers_run_offers_only() {
+        let clamped = |subtasks: Option<u32>| {
+            let mut request = WorkerRequest::new("pkg#task", "true");
+            request.subtasks = subtasks;
+            match WorkerMessage::Run(request).clamp_subtask_offer() {
+                WorkerMessage::Run(request) => request.subtasks,
+                other => panic!("clamp changed the message kind: {other:?}"),
+            }
+        };
+        assert_eq!(clamped(None), None);
+        assert_eq!(clamped(Some(0)), None);
+        assert_eq!(clamped(Some(1)), Some(1));
+        assert_eq!(clamped(Some(9)), Some(super::SUBTASK_PROTOCOL_VERSION));
+
+        let grant = WorkerMessage::RunSubtask(super::RunSubtask::new("pkg#task", "a", 1, 1));
+        assert_eq!(grant.clone().clamp_subtask_offer(), grant);
+    }
+
+    #[test]
+    fn subtask_version_rejects_zero_and_clamps_to_this_crate() {
+        let offered = |subtasks: Option<u32>| {
+            let mut request = WorkerRequest::new("pkg#task", "true");
+            request.subtasks = subtasks;
+            request.subtask_version()
+        };
+        assert_eq!(offered(None), None);
+        assert_eq!(offered(Some(0)), None);
+        assert_eq!(offered(Some(1)), Some(1));
+        assert_eq!(offered(Some(2)), Some(1));
+        assert_eq!(
+            offered(Some(u32::MAX)),
+            Some(super::SUBTASK_PROTOCOL_VERSION)
+        );
+    }
+
+    #[test]
+    fn spawn_subtasks_at_stamps_the_given_version() {
+        let frame =
+            WorkerResponse::spawn_subtasks_at("pkg#task", 7, [super::SubtaskSpec::new("a", 1)]);
+        assert_eq!(
+            serde_json::to_value(&frame).expect("encode"),
+            json!({"type": "spawnSubtasks", "id": "pkg#task", "version": 7, "subtasks": [{"key": "a", "weight": 1}]})
+        );
     }
 }

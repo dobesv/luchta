@@ -23,6 +23,8 @@ thiserror = { workspace = true }
 luchta-test-support = { path = "../luchta-test-support" }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
+# Paused-time tests for the stdout reader's deadline.
+tokio = { workspace = true, features = ["test-util"] }
 
 [[bin]]
 name = "mock-worker-delegate"
