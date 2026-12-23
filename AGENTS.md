@@ -13,6 +13,7 @@ Luchta is a Cargo workspace with the following crate layout:
 - `crates/luchta-engine`: Graph logic and execution engine.
 - `crates/luchta-cli`: CLI interface, configuration, `--since` selection, and task cache/watch orchestration. See `crates/luchta-cli/AGENTS.md` for `--since` base-ref closure and fail-closed rules.
 - `crates/luchta-cache`: Filesystem-backed build cache, hashing, and skip logic (`thiserror`, filesystem records, no embedded DB). See `crates/luchta-cache/AGENTS.md` for shared-cache sharding, GC/writer concurrency, and schema-version rules.
+- `crates/luchta-worker`: Worker JSONL protocol, SDK runtime, and delegate proxy helpers. See `crates/luchta-worker/AGENTS.md` for subtask protocol v1 invariants, forwarder offer clamping, watcher paused-time stdout tests, and subtask E2E conventions.
 - `crates/luchta-yarn-env`: Computes the environment Yarn Berry injects when running a script (bin shims, `NODE_OPTIONS`, `npm_*`) from the PnP manifest via the `pnp` crate; `luchta-yarn-worker` uses it for direct execution. Its `test-fixture` feature exposes `PnpFixture`, a synthetic PnP project builder for other crates' tests.
 - `xtask`: Project automation crate (standard Rust `xtask` pattern), run via the `cargo xtask` alias.
   `xtask/rustqual` pins the rustqual version `cargo xtask quality` builds; it is
@@ -22,6 +23,14 @@ Luchta is a Cargo workspace with the following crate layout:
 Agents must respect these fundamental design choices:
 - **Runtime:** Uses `tokio` for async I/O-bound process spawning. **Rayon is explicitly excluded** from Luchta's own code. Dependencies may run their own rayon pools internally (tsrs's type checkers do); that's fine, don't "fix" it.
 - **Concurrency Model:** Implements **weight-based concurrency** using `tokio::sync::Semaphore::acquire_many_owned(weight)`.
+  Worker subtasks (protocol v1, see the README's Worker subtasks section) don't
+  change that: each subtask is a plain FIFO `acquire_many_owned` on the same
+  semaphore, made on behalf of a running parent task. The parent drops its own
+  permit on its first non-empty `spawnSubtasks`, and each attempt has at most one subtask
+  acquisition waiting, so nothing holds weight while it waits for more and a
+  flood of subtasks can't queue ahead of tasks that become ready later.
+  Subtasks are not task-graph nodes; don't add a separate allocator or loan
+  pool for them (`luchta-engine/src/admission.rs`, `worker/manager/admitted.rs`).
 - **Graph Logic:** Uses `petgraph::DiGraph` and `petgraph::algo::toposort` for cycle detection.
 - **Dual-Graph Separation:** Maintains separate **Package Graph** (package topology) and **Task Graph** (task execution units).
 - **Lockfile Abstraction:** All lockfile interactions must go through the `Lockfile` trait.
@@ -57,7 +66,7 @@ suite five times — flaky tests that pass once but fail intermittently surface
 here.
 
 The process-spawning end-to-end tests (`luchta-worker-watcher::e2e`,
-`luchta-cli`'s `worker_integration` and `driver_e2e_tests`) spawn real
+`luchta-cli`'s `worker_integration`, `worker_subtasks_e2e` and `driver_e2e_tests`) spawn real
 processes and wait on filesystem events against a roughly 10s deadline. Under
 full CPU-count concurrency that contention can push one past the deadline and
 fail as a bare timeout. They run in the throttled `watch-e2e` test group
@@ -161,6 +170,12 @@ rustqual treats only an exact `#[cfg(test)]` as test code. A module gated with
 as production code, so its helpers' `unwrap`s, magic numbers and test-only
 calls are reported. Write that gate as two attributes, `#[cfg(test)]` and
 `#[cfg(unix)]`, which compile the same.
+
+Remove stale `// qual:allow(...)` and `// qual:test_helper` comments when the
+item no longer triggers the rule; rustqual reports unused suppressions as
+findings. `srp_struct` (LCOM4) also fires on test helper structs whose `impl`
+methods touch disjoint fields — prefer free functions taking the fields they
+need.
 
 The `Code quality` CI job runs the gate on pull requests and annotates the diff
 with what it finds. It is advisory: `.mergify.yml` doesn't require it.

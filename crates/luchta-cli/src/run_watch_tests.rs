@@ -250,6 +250,7 @@ fn default_watch_cycle_params<'a>(selection: &'a TaskSelection<'a>) -> RunCycleP
         continue_on_failure: false,
         no_cache: false,
         memory_pressure_enabled: true,
+        worker_subtasks: true,
     }
 }
 
@@ -313,6 +314,7 @@ async fn watch_session_reuses_worker_manager_across_two_real_cycles() {
                 continue_on_failure: false,
                 no_cache: false,
                 memory_pressure_enabled: true,
+                worker_subtasks: true,
             },
             CancellationToken::new(),
         )
@@ -329,6 +331,7 @@ async fn watch_session_reuses_worker_manager_across_two_real_cycles() {
                 continue_on_failure: false,
                 no_cache: false,
                 memory_pressure_enabled: true,
+                worker_subtasks: true,
             },
             CancellationToken::new(),
         )

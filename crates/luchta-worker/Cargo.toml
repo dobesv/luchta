@@ -18,4 +18,5 @@ libc = { workspace = true }
 luchta-types = { path = "../luchta-types" }
 
 [dev-dependencies]
+luchta-test-support = { path = "../luchta-test-support" }
 tempfile = { workspace = true }

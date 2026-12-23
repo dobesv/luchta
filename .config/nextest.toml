@@ -42,5 +42,5 @@ run-wrapper = "hermetic-windows"
 # `driver::driver_e2e_tests::*`) instead. Verify with:
 #   cargo nextest list -E '<filter>'
 [[profile.default.overrides]]
-filter = 'binary_id(luchta-worker-watcher::e2e) + binary_id(luchta-cli::worker_integration) + (package(luchta-cli) & test(/driver_e2e/)) + (package(luchta-engine) & test(/^worker::manager::tests::/))'
+filter = 'binary_id(luchta-worker-watcher::e2e) + binary_id(luchta-cli::worker_integration) + binary_id(luchta-cli::worker_subtasks_e2e) + (package(luchta-cli) & test(/driver_e2e/)) + (package(luchta-engine) & test(/^worker::manager::/))'
 test-group = "watch-e2e"

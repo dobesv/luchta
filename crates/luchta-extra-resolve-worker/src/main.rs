@@ -161,6 +161,10 @@ async fn dispatch_message(app: &App, message: WorkerMessage) -> Result<(), Strin
     match message {
         WorkerMessage::ResolveTask(resolve) => handle_resolve_task(app, resolve).await,
         WorkerMessage::Run(request) => handle_run_request(app, request).await,
+        // Runs go to the run delegate, so their subtask grants follow them.
+        message @ WorkerMessage::RunSubtask(_) => {
+            app.run_delegate.forward_continuation(&message).await
+        }
     }
 }
 

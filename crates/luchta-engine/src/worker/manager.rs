@@ -14,6 +14,7 @@ use luchta_worker::WorkerDonePayload;
 #[cfg(unix)]
 use tokio::sync::{mpsc, Mutex};
 
+use crate::sched_trace::{IoCounters, IoTotals};
 use crate::worker::protocol::{ResolveResult, ResolveTask, WorkerRequest};
 #[cfg(unix)]
 use crate::worker::{
@@ -75,6 +76,7 @@ pub struct WorkerManager {
     is_shutdown: Arc<AtomicBool>,
     prefix_width: usize,
     workspace_root: std::path::PathBuf,
+    io: Arc<IoCounters>,
 }
 
 #[cfg(unix)]
@@ -95,7 +97,14 @@ impl WorkerManager {
             is_shutdown: Arc::new(AtomicBool::new(false)),
             prefix_width: 0,
             workspace_root: std::path::PathBuf::new(),
+            io: Arc::new(IoCounters::default()),
         }
+    }
+
+    /// Cumulative frame and byte counts exchanged with all workers spawned by
+    /// this manager.
+    pub fn io_totals(&self) -> IoTotals {
+        self.io.totals()
     }
 
     pub fn with_prefix_width(mut self, width: usize) -> Self {
@@ -175,50 +184,15 @@ impl WorkerManager {
         let (handle, job_id, mut rx) = self.dispatch_message(worker_name, message).await?;
 
         let outcome = loop {
-            match rx.recv().await {
-                Some(WorkerResponse::Log { stream, line, .. }) => {
-                    on_log(&job_id, stream, &line);
-                    print_log_line(
-                        LogLineContext {
-                            id: &job_id,
-                            width: self.prefix_width,
-                            sink,
-                        },
-                        stream,
-                        &line,
-                    )
-                }
-                Some(WorkerResponse::Report {
-                    filename,
-                    mime_type,
-                    content,
-                    ..
-                }) => {
-                    if !luchta_worker::is_valid_report_filename(&filename) {
-                        write_diagnostic(
-                            sink,
-                            &format!(
-                                "warning: dropping worker report with invalid filename for worker '{}' job '{}': {}",
-                                worker_name, job_id, filename
-                            ),
-                        );
-                        continue;
-                    }
-
-                    if let Some(sink) = sink {
-                        sink.push_report(CollectedReport {
-                            filename,
-                            mime_type,
-                            content,
-                        });
-                    }
-                }
-                Some(WorkerResponse::Progress { progress, .. }) => {
-                    if let Some(sink) = sink {
-                        sink.set_progress(progress);
-                    }
-                }
-                Some(response) => {
+            let response = rx.recv().await;
+            if let Some(WorkerResponse::Log { stream, line, .. }) = &response {
+                on_log(&job_id, *stream, line);
+            }
+            match response
+                .map(|response| self.consume_stream_frame(worker_name, &job_id, sink, response))
+            {
+                Some(None) => {}
+                Some(Some(response)) => {
                     let kind = response.kind();
                     match select(response) {
                         Some(value) => break Ok(value),
@@ -235,11 +209,62 @@ impl WorkerManager {
             }
         };
 
-        self.remove_job(&handle, &job_id).await;
+        self.finish_job(&handle, &job_id, sink).await;
+        outcome
+    }
+
+    /// Handle the streaming frames every job may send (`log`, `report`,
+    /// `progress`). Returns `None` when the frame was consumed and
+    /// `Some(response)` for any other response, which the caller interprets.
+    fn consume_stream_frame(
+        &self,
+        worker_name: &str,
+        job_id: &str,
+        sink: Option<&ExecutionLogSink>,
+        response: WorkerResponse,
+    ) -> Option<WorkerResponse> {
+        match response {
+            WorkerResponse::Log { stream, line, .. } => print_log_line(
+                LogLineContext {
+                    id: job_id,
+                    width: self.prefix_width,
+                    sink,
+                },
+                stream,
+                &line,
+            ),
+            WorkerResponse::Report {
+                filename,
+                mime_type,
+                content,
+                ..
+            } => push_report(
+                sink,
+                (worker_name, job_id),
+                CollectedReport {
+                    filename,
+                    mime_type,
+                    content,
+                },
+            ),
+            WorkerResponse::Progress { progress, .. } => {
+                sink.inspect(|sink| sink.set_progress(progress));
+            }
+            other => return Some(other),
+        }
+        None
+    }
+
+    async fn finish_job(
+        &self,
+        handle: &Arc<WorkerHandle>,
+        job_id: &str,
+        sink: Option<&ExecutionLogSink>,
+    ) {
+        self.remove_job(handle, job_id).await;
         if let Some(sink) = sink {
             sink.clear_progress();
         }
-        outcome
     }
 
     async fn round_trip_retry_once_on_crash<T, F>(
@@ -403,9 +428,7 @@ impl WorkerManager {
         let (writer_sender, writer_rx) = tokio::sync::mpsc::channel(64);
         let writer_tx = Arc::new(Mutex::new(Some(writer_sender)));
         let is_shutdown = Arc::new(AtomicBool::new(false));
-        let mut crash_state = WorkerCrashState::default();
-        crash_state.set_command_line(format!("sh -c {}", definition.command));
-        let crash_state = Arc::new(Mutex::new(crash_state));
+        let crash_state = new_crash_state(&definition.command);
 
         let reader_task = spawn_reader_task(
             ReaderContext {
@@ -414,6 +437,7 @@ impl WorkerManager {
                 crash_state: Arc::clone(&crash_state),
             },
             stdout,
+            Arc::clone(&self.io),
         );
         let stderr_task = spawn_stderr_task(super::handle::StderrContext {
             worker: worker_name.to_owned(),
@@ -426,6 +450,7 @@ impl WorkerManager {
             writer_rx,
             jobs: Arc::clone(&jobs),
             is_shutdown: Arc::clone(&is_shutdown),
+            io: Arc::clone(&self.io),
         });
         let handle = Arc::new(WorkerHandle {
             writer_tx: Arc::clone(&writer_tx),
@@ -504,6 +529,34 @@ impl WorkerManager {
 }
 
 #[cfg(unix)]
+fn new_crash_state(command: &str) -> Arc<Mutex<WorkerCrashState>> {
+    let mut crash_state = WorkerCrashState::default();
+    crash_state.set_command_line(format!("sh -c {command}"));
+    Arc::new(Mutex::new(crash_state))
+}
+
+#[cfg(unix)]
+fn push_report(
+    sink: Option<&ExecutionLogSink>,
+    (worker_name, job_id): (&str, &str),
+    report: CollectedReport,
+) {
+    if !luchta_worker::is_valid_report_filename(&report.filename) {
+        write_diagnostic(
+            sink,
+            &format!(
+                "warning: dropping worker report with invalid filename for worker '{}' job '{}': {}",
+                worker_name, job_id, report.filename
+            ),
+        );
+        return;
+    }
+    if let Some(sink) = sink {
+        sink.push_report(report);
+    }
+}
+
+#[cfg(unix)]
 fn write_diagnostic(sink: Option<&ExecutionLogSink>, message: &str) {
     if sink.is_some_and(|sink| sink.write_diagnostic(message)) {
         return;
@@ -529,6 +582,9 @@ impl Drop for WorkerManager {
     }
 }
 
+#[cfg(unix)]
+mod admitted;
+
 #[cfg(all(test, unix))]
 mod tests;
 
@@ -539,6 +595,7 @@ pub struct WorkerManager {
     shutdown_timeout: Duration,
     prefix_width: usize,
     workspace_root: std::path::PathBuf,
+    io: std::sync::Arc<IoCounters>,
 }
 
 #[cfg(not(unix))]
@@ -556,6 +613,7 @@ impl WorkerManager {
             shutdown_timeout,
             prefix_width: 0,
             workspace_root: std::path::PathBuf::new(),
+            io: std::sync::Arc::new(IoCounters::default()),
         }
     }
 
@@ -575,6 +633,7 @@ impl WorkerManager {
             self.shutdown_timeout,
             self.prefix_width,
             &self.workspace_root,
+            &self.io,
         );
         Err(WorkerError::Unsupported {
             worker: worker_name.to_owned(),
@@ -590,6 +649,22 @@ impl WorkerManager {
     ) -> Result<WorkerDonePayload, WorkerError> {
         let _ = sink;
         self.unsupported(worker_name, request.id)
+    }
+
+    pub(crate) async fn run_job_admitted(
+        &self,
+        worker_name: &str,
+        request: WorkerRequest,
+        sink: Option<&ExecutionLogSink>,
+        admission: &mut crate::admission::RunAdmission,
+    ) -> Result<WorkerDonePayload, WorkerError> {
+        let _ = (admission, sink);
+        self.unsupported(worker_name, request.id)
+    }
+
+    /// Always zero: no workers run on this platform.
+    pub fn io_totals(&self) -> IoTotals {
+        self.io.totals()
     }
 
     pub async fn shutdown(&self) {}

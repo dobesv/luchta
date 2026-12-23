@@ -84,6 +84,16 @@ pub enum Commands {
         #[arg(long)]
         no_mem_pressure: bool,
 
+        /// Disable the resident-worker subtask protocol.
+        ///
+        /// By default every resident-worker `run` request offers subtask
+        /// protocol v1, letting the worker spawn subtasks that share
+        /// luchta's weight budget. With this flag no `run` request carries
+        /// `subtasks`, so workers fall back to running the job under its
+        /// own permit. Also settable via `LUCHTA_NO_WORKER_SUBTASKS`.
+        #[arg(long)]
+        no_worker_subtasks: bool,
+
         /// Override maximum cumulative task weight allowed to run at once.
         ///
         /// Flag overrides `LUCHTA_MAX_WEIGHT`; otherwise uses config
@@ -134,6 +144,16 @@ pub enum Commands {
         /// `LUCHTA_NO_MEM_PRESSURE`.
         #[arg(long)]
         no_mem_pressure: bool,
+
+        /// Disable the resident-worker subtask protocol.
+        ///
+        /// By default every resident-worker `run` request offers subtask
+        /// protocol v1, letting the worker spawn subtasks that share
+        /// luchta's weight budget. With this flag no `run` request carries
+        /// `subtasks`, so workers fall back to running the job under its
+        /// own permit. Also settable via `LUCHTA_NO_WORKER_SUBTASKS`.
+        #[arg(long)]
+        no_worker_subtasks: bool,
 
         /// Override maximum cumulative task weight allowed to run at once.
         ///

@@ -1,3 +1,5 @@
+pub mod subtasks;
+
 /// Assert the current test runs under `cargo nextest`, panicking with guidance
 /// otherwise. For tests that mutate process-global state (cwd, env vars, temp
 /// dirs) and need nextest's per-test process isolation.

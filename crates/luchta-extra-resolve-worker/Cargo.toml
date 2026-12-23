@@ -13,5 +13,6 @@ serde_json.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
+luchta-test-support = { path = "../luchta-test-support" }
 serde_json.workspace = true
 tempfile.workspace = true

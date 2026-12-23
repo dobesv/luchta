@@ -165,6 +165,10 @@ async fn dispatch_message(
                     .await),
             }
         }
+        // A grant continues the in-flight run; the parent's waiter stays put.
+        message @ WorkerMessage::RunSubtask(_) => {
+            context.delegate.forward_continuation(&message).await
+        }
     }
 }
 

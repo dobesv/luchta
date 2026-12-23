@@ -207,3 +207,11 @@ fn delegate_failure_on_first_run_exits_nonzero_and_reports_stderr() {
         "unexpected terminal done emitted: {output:?}"
     );
 }
+
+#[test]
+fn run_subtask_grants_pass_through_to_delegate() {
+    luchta_test_support::subtasks::assert_middleware_forwards_subtasks(
+        env!("CARGO_BIN_EXE_luchta-lazy-worker"),
+        &[],
+    );
+}

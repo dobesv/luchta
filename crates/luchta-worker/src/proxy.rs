@@ -104,10 +104,23 @@ struct DelegateState {
     reaper_task: tokio::task::JoinHandle<()>,
 }
 
+/// A failed write to a [`RawDelegate`]'s stdin: the error and when the
+/// writer hit it, so a reader that notices later can still time its grace
+/// period from the failure itself.
+#[derive(Debug)]
+pub struct StdinFailure {
+    pub error: String,
+    pub at: tokio::time::Instant,
+}
+
 pub struct RawDelegate {
     state: Arc<Mutex<Option<RawDelegateState>>>,
     stdin_tx: StdMutex<Option<mpsc::UnboundedSender<String>>>,
     stdout_rx: Option<mpsc::Receiver<String>>,
+    /// Fires once if writing to the delegate's stdin fails. [`RawDelegate::send_line`]
+    /// only enqueues, so this is how a caller learns that a line it was told
+    /// was sent never reached the delegate.
+    stdin_failure: Option<oneshot::Receiver<StdinFailure>>,
     exit_status: Arc<Mutex<Option<ExitStatus>>>,
     shutting_down: Arc<AtomicBool>,
 }
@@ -115,6 +128,9 @@ pub struct RawDelegate {
 struct RawDelegateState {
     child: Arc<Mutex<Option<Child>>>,
     child_pid: Option<u32>,
+    command: Vec<String>,
+    /// Where shutdown reports output it had to discard.
+    stderr_writer: SharedWriter,
     stdin_task: JoinHandle<Result<(), ProxyError>>,
     stdout_task: JoinHandle<Result<(), ProxyError>>,
     stderr_task: JoinHandle<Result<(), ProxyError>>,
@@ -188,6 +204,9 @@ impl DelegateHandle {
         message: WorkerMessage,
         response_timeout: Option<Duration>,
     ) -> Result<WorkerResponse, ProxyError> {
+        // This handle relays the delegate's subtask frames through this
+        // crate's types, so never offer more than it can relay.
+        let message = message.clamp_subtask_offer();
         let state = self.ensure_spawned().await?;
         let (response_tx, response_rx) = oneshot::channel::<ResponseResult>();
         let id = message.id().to_owned();
@@ -200,24 +219,10 @@ impl DelegateHandle {
         }
 
         let line = serde_json::to_string(&message)?;
-        let send_result = async {
-            let mut stdin = state.stdin.lock().await;
-            stdin.write_all(line.as_bytes()).await?;
-            stdin.write_all(b"\n").await?;
-            stdin.flush().await?;
-            Ok::<(), std::io::Error>(())
-        }
-        .await;
-
-        if let Err(_error) = send_result {
+        if let Err(_error) = write_stdin_line(&state.stdin, &line).await {
             // Drop our registration so the reader doesn't try to deliver later.
             state.waiters.lock().await.remove(&id);
-            let message = if let Some(status) = self.exit_status().await {
-                format!("delegate stdout closed (delegate exit: {status})")
-            } else {
-                "delegate stdout closed".to_owned()
-            };
-            return Err(ProxyError::DelegateClosed(message));
+            return Err(self.delegate_closed_error().await);
         }
 
         // The oneshot buffers the single value, so a response delivered by the
@@ -242,6 +247,43 @@ impl DelegateHandle {
                 "delegate response channel closed".to_owned(),
             )),
         }
+    }
+
+    /// Writes a continuation of an in-flight job (a `runSubtask` grant) to the
+    /// delegate without registering a response waiter.
+    ///
+    /// Continuations share their parent's id, so going through
+    /// [`send`](DelegateHandle::send) would fail with
+    /// [`ProxyError::DuplicateInflightId`] or, worse, replace the parent's
+    /// waiter. The delegate is never spawned here: a continuation for a
+    /// delegate that isn't running has no parent to continue, so it fails with
+    /// [`ProxyError::DelegateClosed`]. The message is forwarded whether or not
+    /// this proxy still has a waiter for the id; the end worker ignores grants
+    /// for jobs it doesn't know.
+    pub async fn send_continuation(&self, message: &WorkerMessage) -> Result<(), ProxyError> {
+        let stdin = self.running_stdin().await?;
+        let line = serde_json::to_string(message)?;
+        match write_stdin_line(&stdin, &line).await {
+            Ok(()) => Ok(()),
+            Err(_error) => Err(self.delegate_closed_error().await),
+        }
+    }
+
+    async fn running_stdin(&self) -> Result<SharedChildStdin, ProxyError> {
+        match self.state.lock().await.as_ref() {
+            Some(state) => Ok(Arc::clone(&state.stdin)),
+            None => Err(ProxyError::DelegateClosed(
+                "delegate not running".to_owned(),
+            )),
+        }
+    }
+
+    async fn delegate_closed_error(&self) -> ProxyError {
+        let message = match self.exit_status().await {
+            Some(status) => format!("delegate stdout closed (delegate exit: {status})"),
+            None => "delegate stdout closed".to_owned(),
+        };
+        ProxyError::DelegateClosed(message)
     }
 
     async fn ensure_spawned(&self) -> Result<SpawnedDelegate, ProxyError> {
@@ -318,6 +360,17 @@ impl DelegateHandle {
         self.exit_status.lock().await.as_ref().copied()
     }
 
+    /// Forwards a `runSubtask` grant with [`send_continuation`](Self::send_continuation),
+    /// describing a failure the way middleware reports other delegate errors.
+    pub async fn forward_continuation(&self, message: &WorkerMessage) -> Result<(), String> {
+        match self.send_continuation(message).await {
+            Ok(()) => Ok(()),
+            Err(error) => Err(self
+                .failure_message("delegate failed to accept subtask grant", error)
+                .await),
+        }
+    }
+
     /// Format a diagnostic for a delegate failure with command and exit status.
     pub async fn failure_message(&self, context: &str, error: ProxyError) -> String {
         let exit = match self.exit_status().await {
@@ -372,9 +425,19 @@ impl RawDelegate {
         let child = Arc::new(Mutex::new(Some(child)));
         let exit_status = Arc::new(Mutex::new(None));
         let shutting_down = Arc::new(AtomicBool::new(false));
-        let stdin_task = tokio::spawn(drain_raw_stdin(stdin, stdin_rx));
+        let (failure_tx, failure_rx) = oneshot::channel();
+        let stdin_task = tokio::spawn(async move {
+            let result = drain_raw_stdin(stdin, stdin_rx).await;
+            if let Err(error) = &result {
+                let _ = failure_tx.send(StdinFailure {
+                    error: error.to_string(),
+                    at: tokio::time::Instant::now(),
+                });
+            }
+            result
+        });
         let stdout_task = tokio::spawn(read_raw_stdout(stdout, stdout_tx));
-        let stderr_task = tokio::spawn(forward_raw_stderr(stderr, stderr_writer));
+        let stderr_task = tokio::spawn(forward_raw_stderr(stderr, Arc::clone(&stderr_writer)));
         let reaper_task = tokio::spawn(reap_delegate_child(
             Arc::clone(&child),
             Arc::clone(&exit_status),
@@ -384,6 +447,8 @@ impl RawDelegate {
             state: Arc::new(Mutex::new(Some(RawDelegateState {
                 child,
                 child_pid,
+                command,
+                stderr_writer,
                 stdin_task,
                 stdout_task,
                 stderr_task,
@@ -391,6 +456,7 @@ impl RawDelegate {
             }))),
             stdin_tx: StdMutex::new(Some(stdin_tx)),
             stdout_rx: Some(stdout_rx),
+            stdin_failure: Some(failure_rx),
             exit_status,
             shutting_down,
         })
@@ -398,6 +464,13 @@ impl RawDelegate {
 
     pub fn take_stdout(&mut self) -> Option<mpsc::Receiver<String>> {
         self.stdout_rx.take()
+    }
+
+    /// Takes the receiver that resolves with the failure if a write to the
+    /// delegate's stdin fails. It is dropped without a value when the writer
+    /// stops cleanly (stdin closed or the delegate shut down).
+    pub fn take_stdin_failure(&mut self) -> Option<oneshot::Receiver<StdinFailure>> {
+        self.stdin_failure.take()
     }
 
     pub fn send_line(&self, line: String) -> Result<(), ProxyError> {
@@ -411,7 +484,11 @@ impl RawDelegate {
             return Err(ProxyError::StdinClosed);
         };
 
-        stdin_tx.send(line).map_err(|_| ProxyError::StdinClosed)
+        // The writer only drops its receiver after a failed write; closing
+        // stdin on purpose takes the sender above instead.
+        stdin_tx
+            .send(line)
+            .map_err(|_| ProxyError::StdinWriterFailed)
     }
 
     pub async fn close_stdin(&self) {
@@ -451,6 +528,13 @@ struct DelegateStdoutCtx {
     stderr_prefix: Option<String>,
     delegate_command: Vec<String>,
     lifecycle: DelegateLifecycle,
+}
+
+async fn write_stdin_line(stdin: &SharedChildStdin, line: &str) -> std::io::Result<()> {
+    let mut stdin = stdin.lock().await;
+    stdin.write_all(line.as_bytes()).await?;
+    stdin.write_all(b"\n").await?;
+    stdin.flush().await
 }
 
 fn spawn_delegate_child(delegate_command: &[String]) -> Result<Child, ProxyError> {
@@ -852,9 +936,43 @@ async fn shutdown_raw_delegate(
     )
     .await?;
 
-    state.stdout_task.await??;
+    finish_raw_stdout(state.stdout_task, &state.command, &state.stderr_writer).await?;
     state.stderr_task.await??;
     Ok(())
+}
+
+/// Once the delegate is gone its stdout hits EOF, and the reader finishes as
+/// soon as the holder of the line receiver takes the last lines. That holder
+/// may be the very caller shutting the delegate down (a router waiting here
+/// while its own event queue is full), so the reader could sit on a full
+/// channel forever. Give it a moment, then abort it: the delegate is dead, and
+/// whatever is left in the pipe belongs to a generation being torn down. The
+/// abort is logged, since it drops output the delegate wrote.
+const RAW_STDOUT_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
+
+async fn finish_raw_stdout(
+    mut stdout_task: JoinHandle<Result<(), ProxyError>>,
+    command: &[String],
+    stderr_writer: &SharedWriter,
+) -> Result<(), ProxyError> {
+    match timeout(RAW_STDOUT_DRAIN_TIMEOUT, &mut stdout_task).await {
+        Ok(joined) => joined?,
+        Err(_) => {
+            stdout_task.abort();
+            log_discarded_raw_stdout(command, stderr_writer).await;
+            Ok(())
+        }
+    }
+}
+
+/// Best effort: shutdown goes ahead even if stderr is gone.
+async fn log_discarded_raw_stdout(command: &[String], stderr_writer: &SharedWriter) {
+    let message = format!(
+        "delegate stdout was not taken within {RAW_STDOUT_DRAIN_TIMEOUT:?} of shutdown; discarding its remaining output: command={command:?}\n"
+    );
+    let mut writer = stderr_writer.lock().await;
+    let _ = writer.write_all(message.as_bytes()).await;
+    let _ = writer.flush().await;
 }
 
 #[cfg(unix)]
@@ -957,6 +1075,8 @@ pub enum ProxyError {
     ResponseTimeout(String),
     #[error("stdin forwarding channel already closed")]
     StdinClosed,
+    #[error("stdin writer stopped after a write to the delegate failed")]
+    StdinWriterFailed,
     #[error("stdin forwarding channel mutex poisoned")]
     StdinChannelPoisoned,
     #[error(transparent)]
@@ -1020,10 +1140,12 @@ mod tests {
     use std::task::{Context, Poll};
 
     use serde_json::Value;
-    use tokio::io::{self, AsyncReadExt, DuplexStream};
+    use tokio::io::{self, AsyncBufReadExt, AsyncReadExt, DuplexStream};
     use tokio::sync::mpsc;
 
-    use crate::{ResolveResult, ResolveTask, TaskProgress, WorkerRequest};
+    use crate::{
+        ResolveResult, ResolveTask, RunSubtask, TaskProgress, WorkerRequest, MAX_SUBTASK_GRANT,
+    };
 
     use super::*;
 
@@ -1249,6 +1371,136 @@ done
             ]
         );
         assert!(read_text_lines(stderr_reader).await.is_empty());
+    }
+
+    fn subtask_delegate_command() -> Vec<String> {
+        vec![
+            "sh".to_owned(),
+            "-c".to_owned(),
+            r#"while IFS= read -r line; do
+  case $line in
+    *'"type":"run"'*)
+      printf '{"type":"spawnSubtasks","id":"parent","version":1,"subtasks":[{"key":"a","weight":2}]}\n'
+      ;;
+    *'"type":"runSubtask"'*)
+      grant=${line##*'"grant":'}
+      grant=${grant%%[!0-9]*}
+      printf '{"type":"subtaskDone","id":"parent","key":"a","grant":%s}\n' "$grant"
+      printf '{"type":"done","id":"parent","exitCode":0}\n'
+      ;;
+  esac
+done
+"#
+            .to_owned(),
+        ]
+    }
+
+    async fn next_json_line(lines: &mut tokio::io::Lines<io::BufReader<DuplexStream>>) -> Value {
+        let line = lines
+            .next_line()
+            .await
+            .expect("read forwarded line")
+            .expect("forwarded line before EOF");
+        serde_json::from_str(&line).expect("valid JSON line")
+    }
+
+    #[tokio::test]
+    async fn subtask_offer_is_clamped_to_this_build_before_forwarding() {
+        let (stdout_writer, _stdout_reader) = writer_pair();
+        let (stderr_writer, _stderr_reader) = writer_pair();
+        let handle = DelegateHandle::with_writers(
+            luchta_test_support::subtasks::offer_echo_delegate_command(),
+            stdout_writer,
+            stderr_writer,
+            None,
+        );
+        // The delegate exits with the offer it received, 0 for none.
+        for (id, offer, received) in [
+            ("future", Some(7), crate::SUBTASK_PROTOCOL_VERSION),
+            ("zero", Some(0), 0),
+            ("current", Some(1), 1),
+        ] {
+            let mut request = WorkerRequest::new(id, "build");
+            request.subtasks = offer;
+            let response = handle
+                .send(WorkerMessage::Run(request))
+                .await
+                .expect("delegate answers");
+            assert_eq!(
+                response,
+                WorkerResponse::done(id, i32::try_from(received).expect("small")),
+                "offer {offer:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn subtask_grant_reaches_delegate_without_disturbing_parent_waiter() {
+        let (stdout_writer, stdout_reader) = writer_pair();
+        let (stderr_writer, _stderr_reader) = writer_pair();
+        let handle = DelegateHandle::with_writers(
+            subtask_delegate_command(),
+            stdout_writer,
+            stderr_writer,
+            None,
+        );
+        let mut forwarded = io::BufReader::new(stdout_reader).lines();
+
+        let parent = handle.send(WorkerMessage::Run(
+            WorkerRequest::new("parent", "build").with_subtasks(true),
+        ));
+        let grant = async {
+            let spawn = next_json_line(&mut forwarded).await;
+            assert_eq!(spawn["type"], "spawnSubtasks");
+            assert_eq!(spawn["version"], 1);
+            handle
+                .send_continuation(&WorkerMessage::RunSubtask(RunSubtask::new(
+                    "parent",
+                    "a",
+                    2,
+                    MAX_SUBTASK_GRANT,
+                )))
+                .await
+                .expect("grant written to delegate");
+            let done = next_json_line(&mut forwarded).await;
+            assert_eq!(
+                done,
+                serde_json::json!({
+                    "type": "subtaskDone",
+                    "id": "parent",
+                    "key": "a",
+                    "grant": MAX_SUBTASK_GRANT,
+                })
+            );
+        };
+        let (response, ()) = tokio::join!(parent, grant);
+
+        assert_eq!(
+            response.expect("parent completes"),
+            WorkerResponse::done("parent", 0)
+        );
+        handle.shutdown().await.expect("shutdown succeeds");
+    }
+
+    #[tokio::test]
+    async fn continuation_before_delegate_start_reports_closed_delegate() {
+        let (stdout_writer, _stdout_reader) = writer_pair();
+        let (stderr_writer, _stderr_reader) = writer_pair();
+        let handle = DelegateHandle::with_writers(
+            subtask_delegate_command(),
+            stdout_writer,
+            stderr_writer,
+            None,
+        );
+
+        let error = handle
+            .send_continuation(&WorkerMessage::RunSubtask(RunSubtask::new(
+                "parent", "a", 1, 1,
+            )))
+            .await
+            .expect_err("no delegate to receive the grant");
+
+        assert!(matches!(error, ProxyError::DelegateClosed(_)), "{error:?}");
     }
 
     #[tokio::test]
@@ -1664,6 +1916,45 @@ for line in sys.stdin:
             .await
             .expect("shutdown should complete via kill path")
             .expect("shutdown ok");
+    }
+
+    /// The caller holds the stdout receiver but never reads it, so the
+    /// delegate's stdout reader ends up parked on a full channel. Shutdown
+    /// must still finish once the child is gone, by aborting the reader,
+    /// and must log that it discarded output.
+    #[tokio::test]
+    async fn raw_delegate_shutdown_finishes_while_stdout_receiver_is_full() {
+        let (stderr_writer, mut stderr_reader) = writer_pair();
+        let mut handle = RawDelegate::spawn_with_stderr(
+            raw_delegate_command(&["sh", "-c", "while :; do echo flood; done"]),
+            stderr_writer,
+        )
+        .expect("spawn raw delegate");
+        let stdout = handle.take_stdout().expect("stdout receiver available");
+        // Once the line channel is full the reader is parked on it, and the
+        // flood keeps the pipe behind it from ever reaching EOF.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while stdout.capacity() > 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("flood fills the stdout channel");
+        tokio::time::timeout(Duration::from_secs(12), handle.shutdown())
+            .await
+            .expect("shutdown should not wait on the unread stdout channel")
+            .expect("shutdown ok");
+        drop(stdout);
+
+        let mut logged = String::new();
+        stderr_reader
+            .read_to_string(&mut logged)
+            .await
+            .expect("read delegate stderr log");
+        assert!(
+            logged.contains("discarding its remaining output"),
+            "shutdown must report the aborted stdout reader: {logged:?}"
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]
