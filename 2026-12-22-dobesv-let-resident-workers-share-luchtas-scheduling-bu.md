@@ -1,123 +1,171 @@
 # Production-ready resident-worker subtasks: harden Luchta, release, roll out through buildbox and app
 
+## Summary
 Fix the watcher failure path, freeze subtask protocol v1 (attempt-scoped grants, version negotiation, off switch), document known gaps, then ship via Luchta release -> k8s-manifests buildbox -> app PR.
 
-## Summary
+Issue: https://github.com/dobesv/luchta/issues/1375 (PoC report: https://github.com/dobesv/luchta/issues/1375#issuecomment-7934874161)
 
-The proof of concept let opted-in resident workers announce weighted subtasks that Luchta admits through its shared weight budget. This stage makes it production-ready and ships it. On the Luchta branch it fixes the watcher failure path, makes `subtaskDone` attempt-scoped with grant tokens, freezes the frames as subtask protocol v1 with version negotiation and an engine-side off switch, and documents the gaps that remain (resources outside the budget, and weight released before a crashed worker's work has stopped). Then it rolls out in a fixed chain: Luchta PR, Luchta release, a `k8s-manifests` buildbox image with that version, and an app PR that pins the Luchta version and the matching buildbox image tag.
-
-## Issue
-
-https://github.com/dobesv/luchta/issues/1375
+The prior proof of concept (`resident-worker-dynamic-capacity`, complete, T1–T6) let opted-in resident workers announce weighted subtasks that Luchta admits through its shared weight budget. This stage hardens the watcher failure path, makes `subtaskDone` attempt-scoped with grant tokens, freezes the frames as subtask protocol v1 with version negotiation and an engine-side off switch, documents remaining gaps, and rolls out through Luchta PR -> Luchta release -> `k8s-manifests` buildbox image -> app PR pinning the release and matching image tag.
 
 ## Context
 
 ### Goals and Non-Goals
-
 Goals (2026-12-22):
-- **G1 (L1) Watcher failure path.** A router stall over 500 ms can't turn a worker's already-written `done(0)` into `done(1)`. Output discarded on this path is logged. The merged stdout reader gets direct tests, and the two fragile tests become deterministic.
+- **G1 (L1) Watcher failure path.** A router stall over 500 ms can't turn a worker's already-written `done(0)` into `done(1)`. Discarded output is logged. The merged stdout reader gets direct tests, and the two fragile tests become deterministic.
 - **G2 (L2) Attempt-scoped `subtaskDone`.** A late `subtaskDone` from an earlier run of the same task id on the same resident process can't release a later run's grant.
 - **G4 (L4) Stable protocol.** Subtask frames become protocol v1 with version negotiation. The "experimental" label on subtasks is removed. An engine-side CLI flag and env var turn off offering subtasks, so CI can roll back without a new image.
-- **G5 (L5) Documented gaps.** The README states that per-package Jest workers and worker-global Mongo/Redis sit outside the weight budget, and documents the stop-before-release gap.
+- **G5 (L5) Documented gaps.** README states per-package Jest workers and worker-global Mongo/Redis sit outside the weight budget, and documents the stop-before-release gap below.
 - **G6 App adoption.** The app's `testRunner` moves to protocol v1. Integration-test subtasks get weight 3 in CI (D7). Storybook stays on the worker-local queue. A rebenchmark gates the app PR.
 - **G7 Delivery chain.** Luchta PR -> Luchta release -> `k8s-manifests` buildbox PR -> app PR pinning the release and matching image tag -> rollout.
 
 Non-goals:
-- **G3 (L3) stop-before-release on failure is deferred** (U4, option C). On crash, protocol violation or watcher failure, weight can still be released while the worker's wrapped work is still running. Documented as a known limitation.
+- **G3 (L3) stop-before-release on failure is deferred** (U4, option C). On crash, protocol violation or watcher failure, weight can still be released while wrapped work (node, Jest) is running. Documented in T3; research kept below.
 - Also deferred: critical-path priority for subtasks, counting Jest workers or Mongo/Redis in the budget, Storybook on subtasks, and SHA256 verification of the Luchta tarball in `k8s-manifests`.
 
 ### Decisions and Design
-
 User decisions (2026-12-22):
-- **U1:** Deliver both a Luchta PR/release and an app PR, in the G7 chain with `k8s-manifests` in between.
-- **U2:** Include L1, L2, L4, L5, the integration-test weight and the rebenchmark. Defer critical-path priority, budget accounting for Jest/Mongo/Redis, and Storybook.
-- **U4:** Defer L3 (stop-before-release). Keep failure-path release behavior as in the PoC and document it.
+- **U1:** Deliver both a Luchta PR/release and an app PR, with `k8s-manifests` in between.
+- **U2:** Include L1, L2, L4, L5, integration-test weight and rebenchmark. Defer critical-path priority, Jest/Mongo/Redis accounting, and Storybook.
+- **U4:** Defer L3 (stop-before-release). Keep PoC failure-path release behavior and document it.
 
-Design decisions:
-- **D1 Incompatible changes allowed now, frozen after.** Subtask frames have never been released. After this release the v1 shape is frozen: later changes are additive or bump the version.
-- **D2 Grant tokens (G2).** The engine assigns each `runSubtask` a `grant` from a monotonic counter starting at 1, bounded to `1..=2^53-1` so JavaScript's `JSON.parse` echoes it exactly. `subtaskDone` must echo it after work has settled. The engine releases a grant only if `(id, key, grant)` matches an entry in the current attempt, validating before removing anything. Unknown, stale, duplicate or mismatched completions log a warning and release nothing. Engine job-end cleanup still releases outstanding weight as before (deferred L3). `Attempt.dispatched` is keyed by grant. Wrappers forward `grant` unchanged.
+Delegated design decisions:
+- **D1 Incompatible changes allowed now, frozen after.** After this release the v1 shape is frozen; later changes are additive or bump the version.
+- **D2 Grant tokens (G2).** Engine assigns each `runSubtask` a monotonic `grant` in `1..=2^53-1` (exact in JS `JSON.parse`). `subtaskDone` must echo it and is sent only after work for that grant settles. Engine releases on `subtaskDone` only when `(id, key, grant)` matches an unsettled entry in the current attempt, validating before removing. Unknown, stale, duplicate, or mismatched completions warn and release nothing. `Attempt.dispatched` is keyed by grant (retaining key). Rust SDK drops subtask frames after job end; wrappers forward `grant` unchanged.
 - **D3 v1 contract (G4).**
-  - `run`: existing request plus optional `subtasks: <u32>` (highest supported version; this release: `1`). Serde `default` + `skip_serializing_if`, so old wrappers that re-serialize `run` still drop it.
-  - `spawnSubtasks`: `{type, id, version, subtasks: [{key, weight}]}`. `version` is required in `1..=offered`. Rust declares `version: Option<u32>` with `default` + `skip_serializing_if` so missing or `null` reaches the engine's live protocol error path instead of failing decoding in wrappers. Other non-integer values fail JSON decoding and follow the existing malformed-frame policy.
+  - `run`: existing request plus optional `subtasks: <u32>` (highest supported version, `1`; omitted means not offered). Serde `default` + `skip_serializing_if` so old wrappers drop it.
+  - `spawnSubtasks`: `{type, id, version, subtasks: [{key, weight}]}`. `version` required in `1..=offered`. Rust declares `version: Option<u32>` so wrappers forward missing/`null` and the engine rejects them as live protocol errors. Non-integer forms (e.g. `1.0`, `1e0`) fail JSON decoding.
   - `runSubtask`: `{type, id, key, weight, grant}`.
   - `subtaskDone`: `{type, id, key, grant}`.
-  - Workers must send `subtaskDone` for every grant received before `done`, at any exit code. Today the engine only enforces this for `done(0)`; non-zero exit enforcement is left to deferred L3.
-- **D4 Off switch.** `--no-worker-subtasks` on `luchta run` and `luchta watch`, plus env `LUCHTA_NO_WORKER_SUBTASKS` (truthy parsing via `parse_truthy_env_value`), wired to `WeightedExecutor.offer_subtasks`.
-- **D5 Labels.** Remove the experimental label for subtasks in README and AGENTS.md; keep it for the trace format. `.changeset/worker-subtasks.md` stays `luchta: minor`.
-- **D6 Watcher output boundary (G1).** The 500 ms deadline applies only to receiving from the delegate's stdout channel, checked before each receive even when another line is ready. On expiry the reader closes the channel, drains buffered lines (at most 64) without a deadline, logs discarded output, and sends `StdinFailed`.
-- **D7 App integration-test weight.** In CI with subtasks on, integration-test subtasks use weight 3. With subtasks off (`LUCHTA_TEST_SUBTASKS=0` or `--no-worker-subtasks`), the local queue keeps weight 6.
-- **D8 Rebenchmark gate.** Default local queue vs per-file subtasks at D7 weight (11 packages, `build:types`/`build:web`/`test`, `--max-weight 24`, cold reset, >=4 alternating quiet rounds with load1 < 10% of CPU count). Pass requires subtasks quiet median no slower than baseline, green runs with identical normalized CTRF and coverage, nonzero grants in v1 runs, zero in fallback runs.
-- **D9 Human gates and rollout.** Merges, Prepare Release workflow, and app PR approval for Tide are user actions. Rollout proof is captured before approval inside the pinned buildbox image (cold unscoped run with CI test-job env proving `luchta --version`, weight-3 grants, and zero grants with `LUCHTA_NO_WORKER_SUBTASKS=1`).
+  - Completion contract: workers must send `subtaskDone` for every received grant before `done` at any exit code (today the engine enforces this for `done(0)` only; non-zero enforcement is deferred to L3).
+- **D4 Off switch.** `--no-worker-subtasks` on `luchta run` and `luchta watch`, plus `LUCHTA_NO_WORKER_SUBTASKS` via `parse_truthy_env_value`. Wired to `WeightedExecutor.offer_subtasks`.
+- **D5 Labels.** Remove experimental label for subtasks in README and AGENTS.md; keep it for trace format. `.changeset/worker-subtasks.md` stays `luchta: minor`.
+- **D6 Watcher output boundary (G1).** 500 ms deadline applies only to receiving from the delegate stdout channel and is checked before each receive (computed from failure timestamp). On expiry, reader closes channel, drains already-buffered lines (cap 64) without a deadline, logs discarded output, then sends `StdinFailed`.
+- **D7 App integration-test weight.** CI subtasks use weight 3 (`LUCHTA_TEST_SUBTASK_JEST_INT_WEIGHT: '3'`). Local queue / fallback keeps weight 6 (`LUCHTA_TEST_JEST_INT_WEIGHT: '6'`).
+- **D8 Rebenchmark gate.** Local queue vs per-file subtasks at D7 weight, 11 packages (`build:types`, `build:web`, `test`), `--max-weight 24`, cold reset, alternating rounds. Quiet means 1-min load1 < 10% of `nproc`. Pass requires >=4 quiet runs/mode, subtasks median <= baseline, all green with identical CTRF+coverage, nonzero grants on subtasks and zero on baseline.
+- **D9 Human gates and rollout.** Merging PRs, running Prepare Release, and approving the app PR are user gates. Rollout proof runs cold unscoped integration tests inside the pinned buildbox image before approval, verifying `luchta --version`, weight-3 grants, and zero grants with `LUCHTA_NO_WORKER_SUBTASKS=1`.
 
-Visual: [Subtask protocol v1 and delivery chain](visual-5fa5ed5af2a10ca1bd16024123e06cad1a1fcd3ef07fdc53b09948ad9bd3c583.html)
+Visual: [Subtask protocol v1 and delivery chain](visual-5fa5ed5af2a10ca1bd16024123e06cad1a1fcd3ef07fdc53b09948ad9bd3c583.html).
 
 ## Tasks
 
-- [x] **T1: Watcher stdout failure path (G1)** — `completed`
-  - Implemented D6 in `crates/luchta-worker-watcher/src/router.rs` (`forward_stdout`, `receive_stdout_before`, `forward_buffered_stdout`) and abort logging in `crates/luchta-worker/src/proxy.rs` (`finish_raw_stdout` / `log_discarded_raw_stdout`).
-  - Added 3 paused-time reader tests (`stdout_reader_*`), rewrote `done_written_before_stdin_failure_keeps_its_exit_code` with a full capacity-1 event channel and 700 ms stalls, and made `raw_delegate_shutdown_finishes_while_stdout_receiver_is_full` wait on `stdout.capacity() == 0` and assert the abort log.
-  - Verified: 5 target tests passed 50/50 stress runs, 163/163 crate tests, fmt/clippy/quality clean. Commits `f6462c8` + `2c19446`.
+### T1: Watcher stdout failure path (G1) — completed
+Done (initial `f6462c8` + hardening `2c19446`). Implemented D6 in `crates/luchta-worker-watcher/src/router.rs` (`forward_stdout`, `receive_stdout_before`, `forward_buffered_stdout`) and discard logging in `crates/luchta-worker/src/proxy.rs` (`finish_raw_stdout` / `log_discarded_raw_stdout`). Added 3 paused-time unit tests (`stdout_reader_*`), rewrote `done_written_before_stdin_failure_keeps_its_exit_code`, and made `raw_delegate_shutdown_finishes_while_stdout_receiver_is_full` wait on `stdout.capacity() == 0` and assert the abort log. Verified 50/50 stress pass, 163/163 crate tests, fmt/clippy/quality clean.
 
-- [x] **T2: Subtask protocol v1: grant tokens, version negotiation, off switch (G2, G4)** — `completed`
-  - Implemented D2, D3, D4, D5 across `luchta-worker`, `luchta-engine`, `luchta-worker-watcher`, all five wrappers, `luchta-cli`, fixtures, `subtask_worker.py`, docs, and changeset.
-  - Verified: 390/390 across 9 workspace crates, 847/847 `luchta-cli` (incl. 18/18 `worker_subtasks_e2e`), 12/12 Python trace tests, fmt/clippy/quality 0 added (2 resolved). Commits `217855f..b500724`.
+### T2: Subtask protocol v1: grant tokens, version negotiation, off switch (G2, G4) — completed
+Done (initial `217855f..b500724`). Implemented D2–D5 across `luchta-worker`, `luchta-engine` (`admitted.rs`, `admitted/grant.rs`, `admitted/version.rs`), `luchta-worker-watcher`, all 5 wrapper crates, `luchta-cli`, byte-exact v1 fixtures, `subtask_worker.py`, `README.md`, `AGENTS.md`, and `.changeset/worker-subtasks.md`. Verified: 390/390 across 9 crates, 847/847 `luchta-cli -j 4` (18/18 `worker_subtasks_e2e`), 12/12 Python tests, fmt/clippy/quality clean (0 added, 2 resolved).
 
-- [~] **T3: Docs, full checks, Luchta PR (G5, G7)** — `blocked` (awaiting PR delivery)
-  - Documented G5 known gaps (out-of-budget Jest/Mongo/Redis and stop-before-release) in `README.md` and `.changeset/worker-subtasks.md`. Added `grant_token_from` helper + 3 unit tests, documented `grant` in `sched_trace`, fixed an E2E race in bad-spawn-version tests (`spawning` logged before sending).
-  - Review follow-up added offer clamping (`clamp_subtask_offer()`) in forwarders, negotiated-version stamping in SDK `JobContext::spawn_subtasks`, clarified missing/`null`/decimal/exponent version errors in README and changeset, corrected `with_subtask_grants` doc comment, and captured contributor invariants in `crates/luchta-worker/AGENTS.md` and root `AGENTS.md`.
-  - Full pre-submit pipeline passed on `507c3f3`: fmt, clippy (`-D warnings`), workspace nextest (2371 passed / 3 skipped per final run), `cargo xtask quality` (0 added), Python tests (12 OK), Windows cross-clippy pass. Subsequent commits are docs/comments only.
+### T3: Docs, full checks, Luchta PR (G5, G7) — in_progress
+Stays `in_progress` until PR #1379 is merged at the human gate.
+- Documented G5 known gaps (out-of-budget Jest/Mongo/Redis, deferred stop-before-release, and reload stall) and off switch.
+- Full pre-submit pipeline passed before review rounds and after Aristarchus cycle-3 fixes (`7b8b5f9`, `6067a72`): fmt, clippy `-D warnings`, workspace nextest 2378 passed / 3 skipped, `xtask quality` 0 added / 12 resolved, Python scripts/tests OK, Windows cross-clippy OK.
+- PR https://github.com/dobesv/luchta/pull/1379 opened (initial squash `6d42cd9` on `a4d6e5e`).
+- CodeRabbit fixes (`9effb60..84585c0`), Aristarchus fixes (`7b8b5f9`, `6067a72`), and final comment/doc correction (`c31c731`: watcher shutdown step 6 and `wait_for_gate` comment) completed locally.
 
-- [~] **T4: App testRunner on protocol v1, weights, rebenchmark (G6)** — `in_progress`
-  - Phase 1 complete on app branch `luchta-worker-subtasks` (`0e77918138b`): protocol v1, byte-identical fixtures, settlement test, D7 weights (`LUCHTA_TEST_SUBTASK_JEST_INT_WEIGHT=3`, `LUCHTA_TEST_JEST_INT_WEIGHT=6` unchanged), smoke/equivalence runs all match, 297 pass / 1 skip / 0 fail in `@formative/luchta`, parameterized D8 drivers ready.
-  - Remaining: quiet-host D8 rebenchmark against the delivered Luchta PR head.
+### T4: App testRunner on protocol v1, weights, rebenchmark (G6) — completed
+App branch `luchta-worker-subtasks` @ `0e77918138b` (worktree `/mnt/projects/formative/app-luchta-subtasks`, from `origin/master` `c638f06481f`, not pushed).
+- Ported protocol v1, byte-identical 7 JSON fixtures, settlement test (`runPackageUnits.test.ts`), D7 weight override (`LUCHTA_TEST_SUBTASK_JEST_INT_WEIGHT=3`, keeping `LUCHTA_TEST_JEST_INT_WEIGHT=6`).
+- Checks green: `@formative/luchta` 297 pass / 1 skip / 0 fail, `tsc --noEmit`, `lint:changed`, `oxfmt`, code health 0 new findings.
+- Smoke matrix (4 packages, cold) ALL MATCH; Storybook 0 grants.
+- D8 rebenchmark: **PASS** (5 quiet runs/mode, quiet medians subtasks **145.8 s** vs baseline **242.7 s**, -39.9% / 1.66x, identical CTRF and coverage across all 14 runs, 178/178/178 grants per subtasks run vs 0 on baseline).
 
-- [ ] **T5: Confirm the Luchta release** — `pending`
-  - Confirm tag `luchta/v<version>` (expected `0.4.0`) contains the merged PR and publishes `luchta-v<version>-x86_64-unknown-linux-musl.tar.gz`.
+### T5: Confirm the Luchta release — pending
+Confirm tag `luchta/v<version>` (expected `0.4.0`), merge commit ancestry, and `luchta-v<version>-x86_64-unknown-linux-musl.tar.gz` asset after Prepare Release runs.
 
-- [ ] **T6: `k8s-manifests` buildbox bump** — `pending`
-  - Bump `.tool-versions` (`luchta <version>`), wait for Prow `build-formative-buildbox-image` writeback, validate with `tools/scripts/validate-all.sh`.
+### T6: `k8s-manifests` buildbox bump — pending
+Bump `.tool-versions` (`luchta <version>`) in `SmartestEdu/k8s-manifests`, wait for Prow `build-formative-buildbox-image` and its writeback commit, run `tools/scripts/validate-all.sh`, stop at D9 gate.
 
-- [ ] **T7: App PR with pins, then rollout check** — `pending`
-  - Rebase app branch, pin Luchta version and buildbox image tag, pass CI, capture pinned-image rollout proof (weight-3 grants on, zero grants with `LUCHTA_NO_WORKER_SUBTASKS=1`), confirm merge contains pins.
+### T7: App PR with pins, then rollout check — pending
+Rebase T4 branch onto `origin/master`, set `.tool-versions`, `.prow.yaml` `&buildbox-image`, and `Dockerfile` `FROM` pins, run CI + cold unscoped rollout proof in the pinned buildbox image, stop at D9 gate, then confirm merge commit contains pins.
+
+## Success Criteria
+- G1 -> T1: paused-time tests prove `done(0)` survives a >500 ms router stall, and discarded output is logged.
+- G2 -> T2: lifecycle tests prove stale or mismatched grants release nothing.
+- G4 -> T2: v1 frames with version negotiation, off switch by flag and env on `run` and `watch`, labels updated, old-wrapper fallback intact.
+- G5 -> T3: README documents out-of-budget resources and deferred stop-before-release gap.
+- G6 -> T4, T7: app runs v1 at D7 weight in CI, Storybook and fallbacks show zero grants, equivalence green, D8 gate passed.
+- G7 -> T3, T5, T6, T7: Luchta PR merged and released, buildbox built, app PR green with pins, rollout proof verified, merge confirmed.
 
 ## Decisions and learnings
 
-### Repository baseline & release chain
-- Branch `dobesv/let-resident-workers-share-luchtas-scheduling-bu` starts from workspace version `0.3.13`; `.changeset/worker-subtasks.md` is `luchta: minor` (expected release `0.4.0`).
-- Knope Prepare Release workflow (`.github/workflows/release-prepare.yaml`) tags `luchta/v<version>`, triggering `.github/workflows/release.yaml` to publish the musl tarball consumed by `SmartestEdu/k8s-manifests`.
-- `SmartestEdu/k8s-manifests` pins Luchta in `.tool-versions`; Prow presubmit `build-formative-buildbox-image` builds and pushes a writeback commit updating `.prow.yaml`, `configuration/prow/staging/config.yaml`, and `configuration/agent-sandboxes/base/kustomization.yaml`.
-- `SmartestEdu/app` pins versions in `.tool-versions`, `.prow.yaml` (`&buildbox-image`), and root `Dockerfile` (`FROM`); `luchta-config.mts` `#check-luchta-version` enforces `.tool-versions` matching.
+### Protocol v1 contract and fixtures
+Fixtures live in `crates/luchta-worker/tests/fixtures/subtasks/` (one compact JSON line + `\n`, round-trip tested in `crates/luchta-worker/tests/subtask_fixtures.rs`):
+- `run-request-offer.json`: `{"type":"run","id":"pkg#build","command":"tsc -b","cwd":"/repo/pkg","env":{"NODE_ENV":"production"},"subtasks":1}`
+- `run-request-legacy.json`: `{"type":"run","id":"pkg#build","command":"tsc -b","cwd":"/repo/pkg","env":{"NODE_ENV":"production"}}`
+- `spawn-subtasks.json`: `{"type":"spawnSubtasks","id":"pkg#build","version":1,"subtasks":[{"key":"project-a","weight":1},{"key":"project-b","weight":3}]}`
+- `spawn-subtasks-no-version.json`: `{"type":"spawnSubtasks","id":"pkg#build","subtasks":[{"key":"project-a","weight":1}]}`
+- `run-subtask.json`: `{"type":"runSubtask","id":"pkg#build","key":"project-b","weight":3,"grant":42}`
+- `run-subtask-max-grant.json`: `{"type":"runSubtask","id":"pkg#build","key":"project-b","weight":3,"grant":9007199254740991}`
+- `subtask-done.json`: `{"type":"subtaskDone","id":"pkg#build","key":"project-b","grant":42}`
 
-### Protocol v1 contract & fixtures
-- Byte-exact fixtures in `crates/luchta-worker/tests/fixtures/subtasks/` (round-tripped in `tests/subtask_fixtures.rs`, mirrored identically in `SmartestEdu/app`):
-  - `run-request-offer.json`: `{"type":"run","id":"pkg#build","command":"tsc -b","cwd":"/repo/pkg","env":{"NODE_ENV":"production"},"subtasks":1}`
-  - `run-request-legacy.json`: `{"type":"run","id":"pkg#build","command":"tsc -b","cwd":"/repo/pkg","env":{"NODE_ENV":"production"}}`
-  - `spawn-subtasks.json`: `{"type":"spawnSubtasks","id":"pkg#build","version":1,"subtasks":[{"key":"project-a","weight":1},{"key":"project-b","weight":3}]}`
-  - `spawn-subtasks-no-version.json`: `{"type":"spawnSubtasks","id":"pkg#build","subtasks":[{"key":"project-a","weight":1}]}` (decodes; engine rejects as protocol error)
-  - `run-subtask.json`: `{"type":"runSubtask","id":"pkg#build","key":"project-b","weight":3,"grant":42}`
-  - `run-subtask-max-grant.json`: `{"type":"runSubtask","id":"pkg#build","key":"project-b","weight":3,"grant":9007199254740991}`
-  - `subtask-done.json`: `{"type":"subtaskDone","id":"pkg#build","key":"project-b","grant":42}`
-- `SUBTASK_PROTOCOL_VERSION = 1`, `MAX_SUBTASK_GRANT = (1 << 53) - 1`.
-- Forwarders (`DelegateHandle::send_inner` in `proxy.rs`, `handle_inbound` in watcher `router.rs`) call `clamp_subtask_offer()` before forwarding `run`, lowering offers to this build's version and dropping `0`.
-- SDK `JobContext::spawn_subtasks` stamps the negotiated version (`min(offer, SUBTASK_PROTOCOL_VERSION)`); `WorkerResponse::spawn_subtasks_at` is an additive public helper.
-- `subtask_dispatched` trace events include `grant` (additive; trace format remains experimental).
-- Missing `grant` in `subtaskDone` is a decode error (malformed frame); unknown, stale, or key-mismatched grants warn and release nothing.
-- Missing or `null` `spawnSubtasks.version`, or integer outside `1..=offered`, triggers `abort_violating_worker`; decimal/exponent forms (`1.0`, `1e0`) fail JSON decoding.
+Post-T2 review additions:
+- SDK `JobContext::spawn_subtasks` stamps the negotiated version (`min(run_offer, SUBTASK_PROTOCOL_VERSION)`); added `WorkerResponse::spawn_subtasks_at`.
+- Forwarders (`DelegateHandle::send_inner` in `proxy.rs`, watcher `handle_inbound` in `router.rs`) call `WorkerMessage::clamp_subtask_offer()` (lowering to `SUBTASK_PROTOCOL_VERSION` and dropping `0`).
+- Engine checks each `spawnSubtasks` frame's version independently against `1..=offered`.
+- `subtask_dispatched` trace event gained additive `grant` field (trace format remains experimental).
+- `grant_token_from(&AtomicU64)` uses `fetch_add` + modulo fold into `1..=MAX_SUBTASK_GRANT` (avoiding deprecated `AtomicU64::fetch_update`), with unit tests for start-at-1, wrap, and overflow.
 
-### Implementation & test learnings
-- **T1 (watcher):** `tokio::time::timeout_at` polls the inner future before checking the deadline, so D6 requires an explicit `Instant::now() >= deadline` guard in `receive_stdout_before`. On a current-thread runtime, pre-filling a capacity-1 `events_tx` and failing stdin before the first await makes paused-time tests deterministic. After `rx.close()`, parked delegate stdout sends get `Err` and exit cleanly without hitting `finish_raw_stdout`'s 1 s abort. Non-blocking follow-up noted: assert watcher stderr contains the discard log in `done_written_before_stdin_failure_keeps_its_exit_code`.
-- **T2 (protocol v1):** `luchta run` fail-fast cancels sibling crash-retries, so E2E protocol-error tests pass `--continue` to observe sibling retry. Use `pkg#task` keys in E2E fixtures to target one package. `AtomicU64::fetch_update` is deprecated on stable 1.100.1, so `grant_token_from` uses `fetch_add` folded into `1..=MAX_SUBTASK_GRANT`. Version negotiation lives in `admitted/version.rs` to stay under rustqual's line limit.
-- **T3 (docs, checks & review follow-ups):** Fixture `subtask_worker.py` logs `spawning` before sending bad `spawnSubtasks` because the engine kills offending workers immediately on receipt. `.config/nextest.toml` puts `worker_subtasks_e2e` and `worker::manager::` in `watch-e2e` (`max-threads = 4`), so default workspace parallelism passes without manual `-j 4`.
-- **Quality gate pitfalls:** Stale `// qual:allow(...)` and `// qual:test_helper` suppressions trigger rustqual findings. `srp_struct` (LCOM4) flags test helper structs whose methods touch disjoint fields; prefer free functions.
-- **T4 (app port):** `luchta-tsc-worker` wasn't rebuilt during local install due to shallow `vendor/typescript`, but the branch diff in `patches/`, `xtask/`, `vendor/`, and `crates/luchta-tsc-worker/` is empty, so no impact on protocol v1 or D8. In smoke tests (`smoke.py`), all modes matched results and coverage (`ALL MATCH`), with 17/17 grants in `subtasks` (jest-int weight 3), 0 grants in `baseline` and `--no-worker-subtasks` (jest-int weight 6), and 0 grants for cold `--storybook`. Validation benchmark run completed in 265.9 s (178 grants) on a non-quiet host (load1 2.87 / nproc 24).
-- **Contributor docs:** Captured subtask protocol v1, forwarder clamping, engine admission, watcher paused-time testing, and E2E conventions in `crates/luchta-worker/AGENTS.md`, indexed in root `AGENTS.md`. Reconciled root `README.md` with `crates/luchta-worker-watcher/README.md` §3 on the 500 ms read cap / OS pipe boundary.
+### Implementation learnings (T1–T3)
+- **T1:** `spawn_stdout_reader` accepts channels directly, so paused-time tests pre-fill a capacity-1 `events_tx` and fail stdin before first await. `tokio::time::timeout_at` polls the inner future before checking the deadline, so `receive_stdout_before` checks `Instant::now() >= deadline` explicitly. After `rx.close()`, parked delegate stdout sends exit with `Err`.
+- **T2:** `luchta run` fail-fast cancels sibling crash-retries; protocol-error E2E tests pass `--continue` to observe sibling retry. Use `pkg#task` keys in E2E fixtures. `admitted.rs` exceeded rustqual's 300-line limit, so negotiation moved to `admitted/version.rs`. Missing `grant` in `subtaskDone` is a decode error (malformed frame), not a stale warning.
+- **T3:** Fixed E2E race in `subtask_worker.py` by logging `spawning` before sending bad `spawnSubtasks` (engine kills immediately on bad version). Updated `.changeset/worker-subtasks.md` and `README.md` to clarify missing/`null` versions are live protocol errors, decimal/exponent forms (`1.0`, `1e0`) fail JSON decoding, and forwarder clamps drop `0`.
+- **Knowledge maintenance:** Added `crates/luchta-worker/AGENTS.md`, indexed it in root `AGENTS.md`, documented rustqual stale-suppression and `srp_struct` rules, and reconciled root `README.md` with `crates/luchta-worker-watcher/README.md` section 3. Note `.config/nextest.toml` puts `worker_subtasks_e2e` and `worker::manager::` in `watch-e2e` (`max-threads = 4`), so default workspace parallelism works.
 
-### Deferred L3 stop-before-release research (kept for a later stage)
-- Current failure paths can release weight while wrapped child processes (including detached Jest children) remain running: engine observes only outer `sh` exit; wrappers spawn delegates with `process_group(0)` and don't handle SIGTERM; `crashed_error_for` waits 250 ms without killing; `TERMINATE_GRACE` (1 s) < wrapper `SHUTDOWN_TIMEOUT` (5 s); `grant.rs` drops acquired permits if enqueue fails or send is cancelled.
-- Recommended future design: per-`WorkerHandle` `Running -> Stopping -> Stopped(Confirmed|Unconfirmed)` barrier; split grant acquisition from writer handoff (`HeldUnsent` -> `published` -> `settled`); terminal table enforcing `subtaskDone` for non-zero `done` with unsettled published grants; watcher fencing without synthesizing `subtaskDone`; confirmed stop via managed launch/TERM propagation or cgroup v2. Documenting the v1 completion contract now keeps future enforcement within v1.
+### Review follow-ups on PR #1379
+- **CodeRabbit (`9effb60`, `7f8df51`, `1647d50`, `84585c0`):**
+  - `subtask_worker.py` teardown timeout returns False without logging `teardown-released`; `run_subtasks`/`run_fallback` send `done 1`.
+  - Shell paths quoted in E2E and harness; `WorkerGuard` kills+waits child on drop unless disarmed.
+  - `io_tasks.rs` counts worker writes only after write succeeds (`write_worker_request`).
+  - `GateWaitSpan` drop emits `gate_wait_end` with reason `"cancelled"`.
+  - Split `ProxyError::StdinWriterFailed` vs `StdinClosed`: on `StdinWriterFailed` or shutdown, `route_subtask_grant` leaves the parent in flight so the delegate's buffered lines forward before synthetic terminals.
+  - `luchta_worker::StdinFailure{error, at}` stamps failure time; `forward_stdout` deadline is `at + 500 ms`.
+  - Documented watcher reload stall (engine charges weight before `run`, watcher holds it in `pending` during drain, draining parent releases its weight at `spawnSubtasks`, next units can queue behind held weight until 600 s `DRAIN_TIMEOUT`).
+- **Aristarchus cycle 3 (`7b8b5f9`, `6067a72`):**
+  - Added Unix tests `delivered_request_counts_one_frame_and_its_newline` and `failed_request_write_is_not_counted`.
+  - Added router tests `grant_rejected_during_shutdown_keeps_delegate_done` and `grant_rejected_during_shutdown_fails_silent_parent_at_timeout`.
+  - Rewrote watcher README "How it works" (single delegate, held requests, coalesced changes, 10-min drain timeout, 3 s shutdown grace).
+  - Updated `StdinClosed` docs (shutdown defers; immediate `done(1)` only from other errors) and reload-stall wording.
+  - Removed duplicate `luchta_test_support::shell_quote` in favor of `luchta_worker::shell_single_quote`.
+  - Pressure tests assert total `gate_wait_end == 1 / 2`; `sched_trace.rs` documents delivered-only `io_totals`.
+- **Final comment/doc fix (`c31c731`):**
+  - Updated `crates/luchta-worker-watcher/README.md` shutdown step 6 to match `RawDelegate::shutdown` / `shutdown_raw_delegate`: close stdin, abort stdin task, send SIGTERM, then SIGKILL after `SHUTDOWN_TIMEOUT` (5 s), keeping separate watcher shutdown grace (3 s).
+  - Corrected `crates/luchta-engine/src/worker/manager/admitted/grant.rs::wait_for_gate` comment to note tracing uses the `would_hold` pressure read and `pass` may still wait if pressure rises before its read.
+- **Review-cycle record:** Cycle 3 requested two test-coverage blockers; fixed in `7b8b5f9` + `6067a72`, followed by doc/comment fix `c31c731`. All checks passed at `6067a72`; `c31c731` is comment/doc only.
+
+### D8 rebenchmark results (verified from raw artifacts)
+- App: `/mnt/projects/formative/app-luchta-subtasks` @ `0e77918138b0ff8c8d2e94fcb6ef5a55b9a60a5c`, clean.
+- Installed binaries: `/mnt/projects/luchta/.cargo-install/bin` built from `507c3f3` (`luchta 0.3.13`, mtimes 15:07–15:15 -0700, predating `baseline-1` at 15:28:07 and unchanged across all 14 runs). Note: `LUCHTA_SRC` HEAD was rewritten to `6d42cd9` mid-run (diff `507c3f3..6d42cd9` is 6 files, only non-doc change is a 3-line doc comment in `runtime.rs`).
+- Workload: `luchta run build:types build:web test` for 11 packages, `--max-weight 24`, cold reset, alternating rounds 1–7. Quiet = `load1 * 10 < nproc` (`nproc=24`, threshold `2.4`).
+- Runs (all exit 0, 0 failed tests, CTRF 3064/3064 + coverage identical across union of package sets):
+  - `baseline-1`: 263.7 s, load1 9.36 (not quiet), 0 grants
+  - `subtasks-1`: 145.8 s, load1 2.02 (quiet), 178/178/178 grants
+  - `baseline-2`: 242.1 s, load1 2.26 (quiet), 0 grants
+  - `subtasks-2`: 150.9 s, load1 3.79 (not quiet), 178/178/178 grants
+  - `baseline-3`: 237.0 s, load1 2.44 (not quiet), 0 grants
+  - `subtasks-3`: 149.3 s, load1 2.59 (not quiet), 178/178/178 grants
+  - `baseline-4`: 239.1 s, load1 2.14 (quiet), 0 grants
+  - `subtasks-4`: 144.3 s, load1 2.04 (quiet), 178/178/178 grants
+  - `baseline-5`: 243.1 s, load1 2.33 (quiet), 0 grants
+  - `subtasks-5`: 146.8 s, load1 2.18 (quiet), 178/178/178 grants
+  - `baseline-6`: 244.7 s, load1 2.38 (quiet), 0 grants
+  - `subtasks-6`: 145.8 s, load1 2.23 (quiet), 178/178/178 grants
+  - `baseline-7`: 242.7 s, load1 1.95 (quiet), 0 grants
+  - `subtasks-7`: 148.3 s, load1 2.34 (quiet), 178/178/178 grants
+- Quiet medians: baseline **242.7 s** (n=5), subtasks **145.8 s** (n=5) — 39.9% faster (1.66x). Dispatched weights in subtasks: `{1: 86, 3: 92}` (73 `jest-unit` + 13 `node-test` at 1, 92 `jest-int` at 3). Baseline local queue: `jest-int` at 6.
+- `luchta-tsc-worker` note: Go binary not rebuilt during local `cargo xtask install` because shallow `vendor/typescript` can't be cloned locally; diff across `patches/ xtask/ vendor/ crates/luchta-tsc-worker/` is empty and binary has no subtask code.
 
 ### Verification summary
-- **T1:** 5 target tests 50/50 stress (181.3 s), 163/163 in watcher/worker crates, fmt/clippy/quality clean.
-- **T2:** 390/390 across 9 workspace crates, 847/847 `luchta-cli` (3 skipped), 18/18 E2E, 12/12 Python, fmt/clippy/quality 0 added (2 resolved).
-- **T3 (pipeline at `56e5daa`, follow-up fixes through `507c3f3`, docs through `58fc6af`):** fmt, clippy (`-D warnings`), workspace nextest, 5x stress, `cargo xtask quality` (0 added, 16 resolved at T3 check), Python trace tests (12 OK), Windows cross-clippy, `xtask install` (15/15), `xtask build-worker` passed.
-- **T4 phase 1:** `@formative/luchta` 297 pass / 1 skip / 0 fail, `tsc --noEmit` clean, `lint:changed` and `oxfmt` clean, smoke/equivalence `ALL MATCH`.
+- **T1:** PASS — 5 target tests 50/50 stress (181 s), 163/163 crate tests, fmt/clippy/quality clean.
+- **T2:** PASS — 390/390 across 9 crates, 847/847 `luchta-cli -j 4` (18/18 E2E), 12/12 Python, fmt/clippy/quality 0 added / 2 resolved.
+- **T4 phase 1:** PASS — byte-identical fixtures, settlement test, D7 weights, smoke matrix ALL MATCH, 297 pass / 1 skip / 0 fail, `tsc`/`lint:changed`/`oxfmt` clean.
+- **T4 phase 2 (D8):** PASS — verified directly from raw run artifacts, CTRF, coverage, `sched.jsonl`, and `local.jsonl`.
+
+### Repository knowledge snapshot
+- Release: knope with `.changeset/worker-subtasks.md` (`luchta: minor`), no other pending changesets on `main` -> expected `0.4.0`. `release-prepare.yaml` (`workflow_dispatch`) commits `chore: prepare release` and tags `luchta/v<version>`; `release.yaml` publishes `luchta-v<version>-x86_64-unknown-linux-musl.tar.gz`.
+- `SmartestEdu/k8s-manifests`: `.tool-versions` (`luchta 0.3.13`), `images/formative-buildbox/{build.sh,Dockerfile}`, Prow presubmit `build-formative-buildbox-image` writeback updates `.prow.yaml`, `configuration/prow/staging/config.yaml`, `configuration/agent-sandboxes/base/kustomization.yaml`. Precedent PR #4438.
+- `SmartestEdu/app`: pins in `.tool-versions`, `.prow.yaml` `&buildbox-image`, root `Dockerfile` `FROM`; `#check-luchta-version` enforces `.tool-versions`. Precedent PR #38197.
+
+### Deferred L3 design research (stop-before-release)
+Deferred per U4 (option C). Key findings retained for a later stage:
+- Engine observes only outer `sh` exit; wrappers spawn delegates with `process_group(0)` and don't forward `SIGTERM`; `WorkerHandle::shutdown` returns early for concurrent callers once `is_shutdown` is set; `crashed_error_for` waits 250 ms without killing; engine `TERMINATE_GRACE` (1 s) < proxy `SHUTDOWN_TIMEOUT` (5 s); `grant.rs` acquisition future owns the permit so cancelled enqueue/send can drop early; `done(0)` with dispatched grant doesn't trigger `abort_violating_worker`; app `runChild.ts` detaches some children.
+- Recommended future design: per-`WorkerHandle` `Running -> Stopping -> Stopped(Confirmed|Unconfirmed)` barrier; split weight acquisition into queued / `HeldUnsent` / published / settled; terminal table enforcing `subtaskDone` on any exit code; watcher fences live v1 jobs without synthesizing `subtaskDone`; confirmed stop via managed launch + `SIGTERM` forwarding + cleanup-confirmed exit status (or delegated cgroup v2).
+- v1 compatibility is preserved by documenting the completion contract now (`subtaskDone` for every grant before `done`, any exit code).
