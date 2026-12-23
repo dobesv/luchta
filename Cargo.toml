@@ -107,7 +107,7 @@ notify = "9.0.0-rc.5"
 notify-debouncer-full = "0.8.0-rc.2"
 # Plain `mimalloc` rather than oxlint's `mimalloc-safe`: the latter builds via
 # cmake, which we don't want to require of every build environment.
-mimalloc = "0.1.43"
+mimalloc = "3.0.0"
 
 # oxc toolchain pinned to a single main rev fa492d66e0df5d88ef68cf4c20d40f676611e547
 # (oxc 0.158.0). Requires Rust >= 1.97.
