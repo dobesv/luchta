@@ -3617,9 +3617,9 @@ dependencies = [
 
 [[package]]
 name = "oxc-browserslist"
-version = "5.0.1"
+version = "5.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "456720daa870e4f69f8d29fded1c8deea82da4780a6b8553baa160eb0cd8d864"
+checksum = "2cf994144da62c67756b21ca0de8e2a20291d461f93a623a8941b9d9e8ec8dc8"
 dependencies = [
  "js-sys",
  "libc",
@@ -3632,18 +3632,18 @@ dependencies = [
 
 [[package]]
 name = "oxc-css-parser"
-version = "0.0.29"
+version = "0.0.30"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "31355068b867702f0f8bc5c376fd54fc40daa8ea0cd4b349eb400ba274837e18"
+checksum = "95000a37945dfb25a98f2886818561d907a3d8ad33c5dbdb83c5119b591f9fac"
 dependencies = [
  "oxc_allocator",
 ]
 
 [[package]]
 name = "oxc-schemars"
-version = "0.9.1"
+version = "0.9.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "70beb8d94ce75bafc509dc24824147b18dfbe7786e9afd4b49765b645d9cc505"
+checksum = "99908a16ef81206904dfbad956fb3c27c224950254c91a86f2f0db4da77fe5dd"
 dependencies = [
  "dyn-clone",
  "indexmap",
@@ -3655,8 +3655,8 @@ dependencies = [
 
 [[package]]
 name = "oxc_allocator"
-version = "0.162.0"
-source = "git+https://github.com/oxc-project/oxc.git?rev=ea0bdb3c179acacf470b82db02fafb076eba473f#ea0bdb3c179acacf470b82db02fafb076eba473f"
+version = "0.164.0"
+source = "git+https://github.com/oxc-project/oxc.git?rev=8d777f0011cd1aa3c8aefc09c4b0bda6a3d86adc#8d777f0011cd1aa3c8aefc09c4b0bda6a3d86adc"
 dependencies = [
  "allocator-api2",
  "hashbrown 0.17.1",
@@ -3671,8 +3671,8 @@ dependencies = [
 
 [[package]]
 name = "oxc_ast"
-version = "0.162.0"
-source = "git+https://github.com/oxc-project/oxc.git?rev=ea0bdb3c179acacf470b82db02fafb076eba473f#ea0bdb3c179acacf470b82db02fafb076eba473f"
+version = "0.164.0"
+source = "git+https://github.com/oxc-project/oxc.git?rev=8d777f0011cd1aa3c8aefc09c4b0bda6a3d86adc#8d777f0011cd1aa3c8aefc09c4b0bda6a3d86adc"
 dependencies = [
  "bitflags 2.13.2",
  "oxc_allocator",
@@ -3688,8 +3688,8 @@ dependencies = [
 
 [[package]]
 name = "oxc_ast_macros"
-version = "0.162.0"
-source = "git+https://github.com/oxc-project/oxc.git?rev=ea0bdb3c179acacf470b82db02fafb076eba473f#ea0bdb3c179acacf470b82db02fafb076eba473f"
+version = "0.164.0"
+source = "git+https://github.com/oxc-project/oxc.git?rev=8d777f0011cd1aa3c8aefc09c4b0bda6a3d86adc#8d777f0011cd1aa3c8aefc09c4b0bda6a3d86adc"
 dependencies = [
  "phf 0.14.0",
  "proc-macro2",
@@ -3699,8 +3699,8 @@ dependencies = [
 
 [[package]]
 name = "oxc_ast_visit"
-version = "0.162.0"
-source = "git+https://github.com/oxc-project/oxc.git?rev=ea0bdb3c179acacf470b82db02fafb076eba473f#ea0bdb3c179acacf470b82db02fafb076eba473f"
+version = "0.164.0"
+source = "git+https://github.com/oxc-project/oxc.git?rev=8d777f0011cd1aa3c8aefc09c4b0bda6a3d86adc#8d777f0011cd1aa3c8aefc09c4b0bda6a3d86adc"
 dependencies = [
  "oxc_allocator",
  "oxc_ast",
@@ -3710,8 +3710,8 @@ dependencies = [
 
 [[package]]
 name = "oxc_cfg"
-version = "0.162.0"
-source = "git+https://github.com/oxc-project/oxc.git?rev=ea0bdb3c179acacf470b82db02fafb076eba473f#ea0bdb3c179acacf470b82db02fafb076eba473f"
+version = "0.164.0"
+source = "git+https://github.com/oxc-project/oxc.git?rev=8d777f0011cd1aa3c8aefc09c4b0bda6a3d86adc#8d777f0011cd1aa3c8aefc09c4b0bda6a3d86adc"
 dependencies = [
  "bitflags 2.13.2",
  "itertools 0.16.0",
@@ -3723,8 +3723,8 @@ dependencies = [
 
 [[package]]
 name = "oxc_codegen"
-version = "0.162.0"
-source = "git+https://github.com/oxc-project/oxc.git?rev=ea0bdb3c179acacf470b82db02fafb076eba473f#ea0bdb3c179acacf470b82db02fafb076eba473f"
+version = "0.164.0"
+source = "git+https://github.com/oxc-project/oxc.git?rev=8d777f0011cd1aa3c8aefc09c4b0bda6a3d86adc#8d777f0011cd1aa3c8aefc09c4b0bda6a3d86adc"
 dependencies = [
  "bitflags 2.13.2",
  "cow-utils",
@@ -3744,8 +3744,8 @@ dependencies = [
 
 [[package]]
 name = "oxc_compat"
-version = "0.162.0"
-source = "git+https://github.com/oxc-project/oxc.git?rev=ea0bdb3c179acacf470b82db02fafb076eba473f#ea0bdb3c179acacf470b82db02fafb076eba473f"
+version = "0.164.0"
+source = "git+https://github.com/oxc-project/oxc.git?rev=8d777f0011cd1aa3c8aefc09c4b0bda6a3d86adc#8d777f0011cd1aa3c8aefc09c4b0bda6a3d86adc"
 dependencies = [
  "cow-utils",
  "oxc-browserslist",
@@ -3757,7 +3757,7 @@ dependencies = [
 [[package]]
 name = "oxc_config"
 version = "0.0.0"
-source = "git+https://github.com/oxc-project/oxc.git?rev=ea0bdb3c179acacf470b82db02fafb076eba473f#ea0bdb3c179acacf470b82db02fafb076eba473f"
+source = "git+https://github.com/oxc-project/oxc.git?rev=8d777f0011cd1aa3c8aefc09c4b0bda6a3d86adc#8d777f0011cd1aa3c8aefc09c4b0bda6a3d86adc"
 dependencies = [
  "fast-glob",
  "ignore",
@@ -3769,13 +3769,13 @@ dependencies = [
 
 [[package]]
 name = "oxc_data_structures"
-version = "0.162.0"
-source = "git+https://github.com/oxc-project/oxc.git?rev=ea0bdb3c179acacf470b82db02fafb076eba473f#ea0bdb3c179acacf470b82db02fafb076eba473f"
+version = "0.164.0"
+source = "git+https://github.com/oxc-project/oxc.git?rev=8d777f0011cd1aa3c8aefc09c4b0bda6a3d86adc#8d777f0011cd1aa3c8aefc09c4b0bda6a3d86adc"
 
 [[package]]
 name = "oxc_diagnostics"
-version = "0.162.0"
-source = "git+https://github.com/oxc-project/oxc.git?rev=ea0bdb3c179acacf470b82db02fafb076eba473f#ea0bdb3c179acacf470b82db02fafb076eba473f"
+version = "0.164.0"
+source = "git+https://github.com/oxc-project/oxc.git?rev=8d777f0011cd1aa3c8aefc09c4b0bda6a3d86adc#8d777f0011cd1aa3c8aefc09c4b0bda6a3d86adc"
 dependencies = [
  "bytecount",
  "cow-utils",
@@ -3791,8 +3791,8 @@ dependencies = [
 
 [[package]]
 name = "oxc_ecmascript"
-version = "0.162.0"
-source = "git+https://github.com/oxc-project/oxc.git?rev=ea0bdb3c179acacf470b82db02fafb076eba473f#ea0bdb3c179acacf470b82db02fafb076eba473f"
+version = "0.164.0"
+source = "git+https://github.com/oxc-project/oxc.git?rev=8d777f0011cd1aa3c8aefc09c4b0bda6a3d86adc#8d777f0011cd1aa3c8aefc09c4b0bda6a3d86adc"
 dependencies = [
  "itoa",
  "memchr",
@@ -3812,8 +3812,8 @@ dependencies = [
 
 [[package]]
 name = "oxc_estree"
-version = "0.162.0"
-source = "git+https://github.com/oxc-project/oxc.git?rev=ea0bdb3c179acacf470b82db02fafb076eba473f#ea0bdb3c179acacf470b82db02fafb076eba473f"
+version = "0.164.0"
+source = "git+https://github.com/oxc-project/oxc.git?rev=8d777f0011cd1aa3c8aefc09c4b0bda6a3d86adc#8d777f0011cd1aa3c8aefc09c4b0bda6a3d86adc"
 dependencies = [
  "itoa",
  "oxc_data_structures",
@@ -3822,8 +3822,8 @@ dependencies = [
 
 [[package]]
 name = "oxc_estree_tokens"
-version = "0.162.0"
-source = "git+https://github.com/oxc-project/oxc.git?rev=ea0bdb3c179acacf470b82db02fafb076eba473f#ea0bdb3c179acacf470b82db02fafb076eba473f"
+version = "0.164.0"
+source = "git+https://github.com/oxc-project/oxc.git?rev=8d777f0011cd1aa3c8aefc09c4b0bda6a3d86adc#8d777f0011cd1aa3c8aefc09c4b0bda6a3d86adc"
 dependencies = [
  "itoa",
  "oxc_ast",
@@ -3837,8 +3837,8 @@ dependencies = [
 
 [[package]]
 name = "oxc_formatter"
-version = "0.82.0"
-source = "git+https://github.com/oxc-project/oxc.git?rev=ea0bdb3c179acacf470b82db02fafb076eba473f#ea0bdb3c179acacf470b82db02fafb076eba473f"
+version = "0.84.0"
+source = "git+https://github.com/oxc-project/oxc.git?rev=8d777f0011cd1aa3c8aefc09c4b0bda6a3d86adc#8d777f0011cd1aa3c8aefc09c4b0bda6a3d86adc"
 dependencies = [
  "cow-utils",
  "fast-glob",
@@ -3864,8 +3864,8 @@ dependencies = [
 
 [[package]]
 name = "oxc_formatter_core"
-version = "0.82.0"
-source = "git+https://github.com/oxc-project/oxc.git?rev=ea0bdb3c179acacf470b82db02fafb076eba473f#ea0bdb3c179acacf470b82db02fafb076eba473f"
+version = "0.84.0"
+source = "git+https://github.com/oxc-project/oxc.git?rev=8d777f0011cd1aa3c8aefc09c4b0bda6a3d86adc#8d777f0011cd1aa3c8aefc09c4b0bda6a3d86adc"
 dependencies = [
  "cow-utils",
  "memchr",
@@ -3879,8 +3879,8 @@ dependencies = [
 
 [[package]]
 name = "oxc_formatter_css"
-version = "0.82.0"
-source = "git+https://github.com/oxc-project/oxc.git?rev=ea0bdb3c179acacf470b82db02fafb076eba473f#ea0bdb3c179acacf470b82db02fafb076eba473f"
+version = "0.84.0"
+source = "git+https://github.com/oxc-project/oxc.git?rev=8d777f0011cd1aa3c8aefc09c4b0bda6a3d86adc#8d777f0011cd1aa3c8aefc09c4b0bda6a3d86adc"
 dependencies = [
  "cow-utils",
  "oxc-css-parser",
@@ -3896,7 +3896,7 @@ dependencies = [
 [[package]]
 name = "oxc_formatter_tests"
 version = "0.62.0"
-source = "git+https://github.com/oxc-project/oxc.git?rev=ea0bdb3c179acacf470b82db02fafb076eba473f#ea0bdb3c179acacf470b82db02fafb076eba473f"
+source = "git+https://github.com/oxc-project/oxc.git?rev=8d777f0011cd1aa3c8aefc09c4b0bda6a3d86adc#8d777f0011cd1aa3c8aefc09c4b0bda6a3d86adc"
 dependencies = [
  "cow-utils",
  "oxc_formatter_core",
@@ -3915,8 +3915,8 @@ dependencies = [
 
 [[package]]
 name = "oxc_jsdoc"
-version = "0.162.0"
-source = "git+https://github.com/oxc-project/oxc.git?rev=ea0bdb3c179acacf470b82db02fafb076eba473f#ea0bdb3c179acacf470b82db02fafb076eba473f"
+version = "0.164.0"
+source = "git+https://github.com/oxc-project/oxc.git?rev=8d777f0011cd1aa3c8aefc09c4b0bda6a3d86adc#8d777f0011cd1aa3c8aefc09c4b0bda6a3d86adc"
 dependencies = [
  "oxc_ast",
  "oxc_span",
@@ -3926,8 +3926,8 @@ dependencies = [
 
 [[package]]
 name = "oxc_linter"
-version = "1.97.0"
-source = "git+https://github.com/oxc-project/oxc.git?rev=ea0bdb3c179acacf470b82db02fafb076eba473f#ea0bdb3c179acacf470b82db02fafb076eba473f"
+version = "1.99.0"
+source = "git+https://github.com/oxc-project/oxc.git?rev=8d777f0011cd1aa3c8aefc09c4b0bda6a3d86adc#8d777f0011cd1aa3c8aefc09c4b0bda6a3d86adc"
 dependencies = [
  "bitflags 2.13.2",
  "constcat",
@@ -3981,7 +3981,7 @@ dependencies = [
 [[package]]
 name = "oxc_macros"
 version = "0.0.0"
-source = "git+https://github.com/oxc-project/oxc.git?rev=ea0bdb3c179acacf470b82db02fafb076eba473f#ea0bdb3c179acacf470b82db02fafb076eba473f"
+source = "git+https://github.com/oxc-project/oxc.git?rev=8d777f0011cd1aa3c8aefc09c4b0bda6a3d86adc#8d777f0011cd1aa3c8aefc09c4b0bda6a3d86adc"
 dependencies = [
  "convert_case",
  "itertools 0.16.0",
@@ -3992,8 +3992,8 @@ dependencies = [
 
 [[package]]
 name = "oxc_parser"
-version = "0.162.0"
-source = "git+https://github.com/oxc-project/oxc.git?rev=ea0bdb3c179acacf470b82db02fafb076eba473f#ea0bdb3c179acacf470b82db02fafb076eba473f"
+version = "0.164.0"
+source = "git+https://github.com/oxc-project/oxc.git?rev=8d777f0011cd1aa3c8aefc09c4b0bda6a3d86adc#8d777f0011cd1aa3c8aefc09c4b0bda6a3d86adc"
 dependencies = [
  "bitflags 2.13.2",
  "cow-utils",
@@ -4002,6 +4002,7 @@ dependencies = [
  "num-traits",
  "oxc_allocator",
  "oxc_ast",
+ "oxc_ast_visit",
  "oxc_data_structures",
  "oxc_diagnostics",
  "oxc_ecmascript",
@@ -4016,12 +4017,13 @@ dependencies = [
 
 [[package]]
 name = "oxc_react_compiler"
-version = "0.162.0"
-source = "git+https://github.com/oxc-project/oxc.git?rev=ea0bdb3c179acacf470b82db02fafb076eba473f#ea0bdb3c179acacf470b82db02fafb076eba473f"
+version = "0.164.0"
+source = "git+https://github.com/oxc-project/oxc.git?rev=8d777f0011cd1aa3c8aefc09c4b0bda6a3d86adc#8d777f0011cd1aa3c8aefc09c4b0bda6a3d86adc"
 dependencies = [
  "cow-utils",
  "indexmap",
  "lazy-regex",
+ "memchr",
  "oxc_allocator",
  "oxc_ast",
  "oxc_ast_visit",
@@ -4038,8 +4040,8 @@ dependencies = [
 
 [[package]]
 name = "oxc_regular_expression"
-version = "0.162.0"
-source = "git+https://github.com/oxc-project/oxc.git?rev=ea0bdb3c179acacf470b82db02fafb076eba473f#ea0bdb3c179acacf470b82db02fafb076eba473f"
+version = "0.164.0"
+source = "git+https://github.com/oxc-project/oxc.git?rev=8d777f0011cd1aa3c8aefc09c4b0bda6a3d86adc#8d777f0011cd1aa3c8aefc09c4b0bda6a3d86adc"
 dependencies = [
  "bitflags 2.13.2",
  "oxc_allocator",
@@ -4082,20 +4084,20 @@ dependencies = [
 
 [[package]]
 name = "oxc_schemars_derive"
-version = "0.8.26"
+version = "0.8.28"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7f486258afefa5e80939dcff5d42c3a69e8ce4758e5270c3fb855bd45e8c7dd9"
+checksum = "b52be5bb5980402ad4d67048306652afe93d99a38c9cbf942ae8c0c6f1ef2920"
 dependencies = [
  "proc-macro2",
  "quote",
- "serde_derive_internals 0.29.1",
- "syn 2.0.119",
+ "serde_derive_internals",
+ "syn 3.0.10",
 ]
 
 [[package]]
 name = "oxc_semantic"
-version = "0.162.0"
-source = "git+https://github.com/oxc-project/oxc.git?rev=ea0bdb3c179acacf470b82db02fafb076eba473f#ea0bdb3c179acacf470b82db02fafb076eba473f"
+version = "0.164.0"
+source = "git+https://github.com/oxc-project/oxc.git?rev=8d777f0011cd1aa3c8aefc09c4b0bda6a3d86adc#8d777f0011cd1aa3c8aefc09c4b0bda6a3d86adc"
 dependencies = [
  "itertools 0.16.0",
  "memchr",
@@ -4132,8 +4134,8 @@ dependencies = [
 
 [[package]]
 name = "oxc_span"
-version = "0.162.0"
-source = "git+https://github.com/oxc-project/oxc.git?rev=ea0bdb3c179acacf470b82db02fafb076eba473f#ea0bdb3c179acacf470b82db02fafb076eba473f"
+version = "0.164.0"
+source = "git+https://github.com/oxc-project/oxc.git?rev=8d777f0011cd1aa3c8aefc09c4b0bda6a3d86adc#8d777f0011cd1aa3c8aefc09c4b0bda6a3d86adc"
 dependencies = [
  "oxc-schemars",
  "oxc_allocator",
@@ -4144,8 +4146,8 @@ dependencies = [
 
 [[package]]
 name = "oxc_str"
-version = "0.162.0"
-source = "git+https://github.com/oxc-project/oxc.git?rev=ea0bdb3c179acacf470b82db02fafb076eba473f#ea0bdb3c179acacf470b82db02fafb076eba473f"
+version = "0.164.0"
+source = "git+https://github.com/oxc-project/oxc.git?rev=8d777f0011cd1aa3c8aefc09c4b0bda6a3d86adc#8d777f0011cd1aa3c8aefc09c4b0bda6a3d86adc"
 dependencies = [
  "compact_str 0.10.0",
  "hashbrown 0.17.1",
@@ -4159,8 +4161,8 @@ dependencies = [
 
 [[package]]
 name = "oxc_syntax"
-version = "0.162.0"
-source = "git+https://github.com/oxc-project/oxc.git?rev=ea0bdb3c179acacf470b82db02fafb076eba473f#ea0bdb3c179acacf470b82db02fafb076eba473f"
+version = "0.164.0"
+source = "git+https://github.com/oxc-project/oxc.git?rev=8d777f0011cd1aa3c8aefc09c4b0bda6a3d86adc#8d777f0011cd1aa3c8aefc09c4b0bda6a3d86adc"
 dependencies = [
  "bitflags 2.13.2",
  "cow-utils",
@@ -4179,8 +4181,8 @@ dependencies = [
 
 [[package]]
 name = "oxc_transformer"
-version = "0.162.0"
-source = "git+https://github.com/oxc-project/oxc.git?rev=ea0bdb3c179acacf470b82db02fafb076eba473f#ea0bdb3c179acacf470b82db02fafb076eba473f"
+version = "0.164.0"
+source = "git+https://github.com/oxc-project/oxc.git?rev=8d777f0011cd1aa3c8aefc09c4b0bda6a3d86adc#8d777f0011cd1aa3c8aefc09c4b0bda6a3d86adc"
 dependencies = [
  "base64 0.23.1",
  "compact_str 0.10.0",
@@ -4209,8 +4211,8 @@ dependencies = [
 
 [[package]]
 name = "oxc_traverse"
-version = "0.162.0"
-source = "git+https://github.com/oxc-project/oxc.git?rev=ea0bdb3c179acacf470b82db02fafb076eba473f#ea0bdb3c179acacf470b82db02fafb076eba473f"
+version = "0.164.0"
+source = "git+https://github.com/oxc-project/oxc.git?rev=8d777f0011cd1aa3c8aefc09c4b0bda6a3d86adc#8d777f0011cd1aa3c8aefc09c4b0bda6a3d86adc"
 dependencies = [
  "itoa",
  "oxc_allocator",
@@ -5032,7 +5034,7 @@ checksum = "d98c67716b46af2f0b8cf752abc930f6f9aecfbf671ecfb531db8a31dbe4e2ba"
 dependencies = [
  "proc-macro2",
  "quote",
- "serde_derive_internals 0.30.0",
+ "serde_derive_internals",
  "syn 3.0.10",
 ]
 
@@ -5160,17 +5162,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
-]
-
-[[package]]
-name = "serde_derive_internals"
-version = "0.29.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "18d26a20a969b9e3fdf2fc2d9f21eda6c40e2de84c9408bb5d3b05d499aae711"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.119",
 ]
 
 [[package]]
