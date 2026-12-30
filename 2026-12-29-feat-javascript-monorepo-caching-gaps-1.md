@@ -203,6 +203,10 @@ Run the root `AGENTS.md` validation pipeline plus `cargo xtask quality --base <b
 - Snapshot includes `packageManager`, ordered `resolutions` and lockfile-derived facts; lockfile revalidated by content bytes before each lookup; mid-run check compares start and end only.
 - Built-in field list replaces exclusion list after plan review noted unknown `package.json` fields aren't uncommon (SmartestEdu/app `5a742dcc` had `stylelint` in 100 manifests, `babel` in 1, `msw` in 1; over 90 days `bin` changed in 35 commits, `imports` in 20, `exports` in 10). `dependencyPackageJsonFields` is add-only, with `!` reserved for potential future removal syntax. Plan approved with "lgtm".
 
+### Deliveries
+
+- PR 1 (T1): branch `feat/javascript-monorepo-caching-gaps-1`, initial head `cb4c33df6474d0f8933418a1a8362abf8265f161` on `main` `9296825b`, opened as `dobesv/luchta#1404`. Next: PR 2 (T2), branch `feat/javascript-monorepo-caching-gaps-2` from updated `main`.
+
 ### Repository implementation pointers (verified at `4a8fc89d`)
 
 - `cache_ctx.rs`: `gather_pkg_dep_pairs`, `_from_source`, `_filtered`, `pairs_for_dependency_roots`, `workspace_closure` (direct deps only), `is_covered_elsewhere`, `select_dependency_roots`, `collect_dep_pairs_for_package`. Add deep `^^` regression test before changing coverage.
@@ -226,26 +230,28 @@ All in `luchta-workspace`, no callers yet (remove each `// qual:api` when CLI st
 - `PackageGraph::check_root_manifest(&self, source: &dyn ManifestSource)`
 - `PackageGraph::check_lockfile(&self, lockfile: Option<CurrentLockfile>)` (Yarn dialect and `npm:` replacements in root `resolutions`)
 - `CurrentLockfile { text: &str, parsed: &dyn Lockfile }` (`Copy`; `text` must match `parsed`)
-- Checks return `WorkspaceError::ChangedSinceGraph`; bad manifest text returns `WorkspaceError::Manifest`.
+- Checks return `WorkspaceError::ChangedSinceGraph`, shown as `package graph is out of date: ...`. Covers changes made while the workspace was loading as well as later ones. Bad manifest text returns `WorkspaceError::Manifest`.
 
 Key notes for T2/T3:
 
 - Keep lockfile text next to parsed state (`--since` base side included); turn `Failed` lockfile into an error before calling checks.
 - Run `check_root_manifest` and `check_lockfile` once per collection, then `check_manifest` for every package whose declarations or edges are used.
 - `file:`/`link:` bind by declared name only, matching graph edges; self-links return the package's own path; results are absolute `PackageNode::path` (only root can be unnamed).
-- Discovered `PackageNode`s carry root `name` and `workspaces` from discovery; an edit between discovery and graph build marks the record `Inconsistent` for the life of that graph. Snapshot and lookup tables sit behind `Arc`.
+- Discovered `PackageNode`s carry root `name` and `workspaces` from discovery. If the root's `name` or `workspaces`, or a package's `name`, changed in between, that record is `Inconsistent` for the life of that graph, even if undone; edits to other fields in that window are simply part of the graph. `PackageNode` equality compares only name, path and scripts.
+- A graph built without a workspace root records `npm:` alias decisions only when the caller supplied a lockfile. Without either, no lockfile passed to `check_manifest` later can contradict it.
+- Snapshot and lookup tables sit behind `Arc`.
 - Limits: alias checks cover effective `dependencies`/`devDependencies` naming a workspace (not optional/peer, shadowed `dependencies`, root-replaced entries, or unnamed root); new dirs already matching `workspaces`, empty discovered graphs, and lockfile redirect edges below external packages aren't checked; Berry lockfiles with `__metadata:` past 4 KiB without Yarn `packageManager` keep Yarn 1 rules; adding an empty map counts as a change.
 - `serde_json` now explicitly requests `preserve_order` (`Cargo.lock` unchanged).
 
 ### Optional review carryover from PR 1
 
-- T2: `PackageNode`'s derived `PartialEq` includes private `discovered_from`; compare only name, path and scripts, or document it.
+The items that needed no caller were fixed in PR 1. Remaining:
+
 - T2: treat an empty graph as not checkable in the cache caller (unnamed root with zero packages loses its discovery record).
-- T2: tighten doc wording that overstates load-time detection (`AGENTS.md`, `snapshot.rs` `check_manifest` docs, `ChangedSinceGraph` message) and add a test for a root deleted between discovery and build.
 - T2/T6: a load-time `Inconsistent` snapshot never clears and watch builds its graph before starting; watch needs a bounded graph rebuild on mismatch.
 - T3: canonical bytes, declarations and the check each parse the same manifest text; share the parse if T4 timing shows it matters.
 
 ### Verification log
 
 - Baseline at `4a8fc89d`: `cargo nextest run --workspace --no-fail-fast` -> 2379 passed, 3 skipped, 0 failed (~99s).
-- PR 1 (T1): approved at `0ceedc4b`. fmt, clippy, full nextest (2408 passed, 3 skipped), `cargo xtask quality` (0 added or worse) pass. 5x stress run passed on `e12912e5`.
+- PR 1 (T1): approved at `0ceedc4b` (2408 passed, 3 skipped; 5x stress run passed on `e12912e5`). Follow-up approved at `afb1d5b5` (fmt, clippy, nextest 2411 passed / 3 skipped, quality pass).
