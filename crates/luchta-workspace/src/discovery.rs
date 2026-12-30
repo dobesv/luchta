@@ -4,13 +4,17 @@ use std::{
     collections::{BTreeSet, HashMap, HashSet},
     ffi::OsStr,
     path::{Component, Path, PathBuf},
+    sync::Arc,
 };
 
 use luchta_glob::{build_path_glob, PathMatcher};
 use serde::Deserialize;
 use walkdir::WalkDir;
 
-use crate::{FileSystemManifests, ManifestSource, PackageNode, WorkspaceError};
+use crate::{
+    manifest_identity::RecordedManifest, FileSystemManifests, ManifestSource, PackageNode,
+    WorkspaceError,
+};
 
 /// Abstraction for loading workspace package metadata from a repository root.
 pub trait WorkspaceDiscovery: Send + Sync + std::fmt::Debug {
@@ -66,8 +70,8 @@ impl YarnWorkspace {
         manifest_dirs: impl IntoIterator<Item = PathBuf>,
         opaque_dirs: impl IntoIterator<Item = PathBuf>,
     ) -> Result<Vec<PackageNode>, WorkspaceError> {
-        let root_package = read_package_json(source, &self.root.join("package.json"))?;
-        let globs = workspace_globs(&root_package)?;
+        let root = RootRead::read(source, &self.root)?;
+        let globs = workspace_globs(&root.package)?;
         let matcher = build_globset(&globs)?;
         if let Some(dir) = opaque_dirs
             .into_iter()
@@ -82,7 +86,7 @@ impl YarnWorkspace {
             .into_iter()
             .filter(|dir| self.is_workspace_dir(dir, &matcher))
             .collect();
-        self.package_nodes(root_package, package_paths, source)
+        self.package_nodes(root, package_paths, source)
     }
 
     /// Returns whether `dir`, a directory below the root, matches a
@@ -119,22 +123,43 @@ impl YarnWorkspace {
     /// each of `package_paths`, read from `source`.
     fn package_nodes(
         &self,
-        root_package: PackageJson,
+        root: RootRead,
         package_paths: BTreeSet<PathBuf>,
         source: &dyn ManifestSource,
     ) -> Result<Vec<PackageNode>, WorkspaceError> {
         // Include root package when it has a `name` field so `#task`
         // references resolve even when the root package.json lacks scripts.
-        let root = root_package
+        let RootRead { package, record } = root;
+        let root = package
             .name
             .is_some()
-            .then(|| package_node_from_package_json(root_package, self.root.clone()));
+            .then(|| package_node_from_package_json(package, self.root.clone()));
         root.into_iter()
             .chain(package_paths.into_iter().map(|package_path| {
                 let package_json = read_package_json(source, &package_path.join("package.json"))?;
                 package_node_from_package_json(package_json, package_path)
             }))
+            .map(|node| Ok(node?.with_discovered_from(Arc::clone(&record))))
             .collect()
+    }
+}
+
+/// The root manifest as discovery read it.
+struct RootRead {
+    package: PackageJson,
+    /// Kept with the packages, so that the graph built from them can tell
+    /// whether the root changed before it was read again.
+    record: Arc<RecordedManifest>,
+}
+
+impl RootRead {
+    fn read(source: &dyn ManifestSource, root: &Path) -> Result<Self, WorkspaceError> {
+        let path = root.join("package.json");
+        let contents = read_manifest(source, &path)?;
+        Ok(Self {
+            package: parse_package_json(&contents, &path)?,
+            record: Arc::new(RecordedManifest::for_discovery(&contents)),
+        })
     }
 }
 
@@ -220,11 +245,10 @@ impl YarnWorkspace {
 
 impl WorkspaceDiscovery for YarnWorkspace {
     fn discover(&self) -> Result<Vec<PackageNode>, WorkspaceError> {
-        let root_package_path = self.root.join("package.json");
-        let root_package = read_package_json(&FileSystemManifests, &root_package_path)?;
-        let matcher = workspace_matcher(&root_package)?;
+        let root = RootRead::read(&FileSystemManifests, &self.root)?;
+        let matcher = workspace_matcher(&root.package)?;
         let package_paths = self.collect_package_paths(&matcher)?;
-        self.package_nodes(root_package, package_paths, &FileSystemManifests)
+        self.package_nodes(root, package_paths, &FileSystemManifests)
     }
 }
 
@@ -370,11 +394,17 @@ fn read_package_json(
     source: &dyn ManifestSource,
     path: &Path,
 ) -> Result<PackageJson, WorkspaceError> {
-    let contents = source.read_to_string(path).map_err(|error| {
-        WorkspaceError::Discovery(format!("failed to read {}: {error}", path.display()))
-    })?;
+    parse_package_json(&read_manifest(source, path)?, path)
+}
 
-    serde_json::from_str(&contents).map_err(|error| {
+fn read_manifest(source: &dyn ManifestSource, path: &Path) -> Result<String, WorkspaceError> {
+    source.read_to_string(path).map_err(|error| {
+        WorkspaceError::Discovery(format!("failed to read {}: {error}", path.display()))
+    })
+}
+
+fn parse_package_json(contents: &str, path: &Path) -> Result<PackageJson, WorkspaceError> {
+    serde_json::from_str(contents).map_err(|error| {
         WorkspaceError::Discovery(format!("failed to parse {}: {error}", path.display()))
     })
 }

@@ -7,7 +7,8 @@
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    path::{Path, PathBuf},
+    path::Path,
+    sync::Arc,
 };
 
 use luchta_lockfiles::Lockfile;
@@ -26,43 +27,12 @@ use crate::{
     FileSystemManifests, ManifestSource, WorkspaceError,
 };
 
+mod node;
 mod overrides;
+mod snapshot;
+pub use node::PackageNode;
 pub use overrides::ResolutionOverride;
-
-/// Workspace package represented as graph node.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PackageNode {
-    /// Package name from package.json.
-    pub name: PackageName,
-    /// Filesystem path to package root.
-    pub path: PathBuf,
-    /// Script names declared in the package's `package.json` `scripts` map.
-    ///
-    /// Empty when the package has no `scripts` field or no `package.json`.
-    pub scripts: HashSet<String>,
-}
-
-impl PackageNode {
-    /// Creates package node from name and path with no declared scripts.
-    pub fn new(name: PackageName, path: impl Into<PathBuf>) -> Self {
-        Self {
-            name,
-            path: path.into(),
-            scripts: HashSet::new(),
-        }
-    }
-
-    /// Sets the package's declared script names.
-    pub fn with_scripts(mut self, scripts: HashSet<String>) -> Self {
-        self.scripts = scripts;
-        self
-    }
-
-    /// Returns true when the package declares a script with the given name.
-    pub fn has_script(&self, name: &str) -> bool {
-        self.scripts.contains(name)
-    }
-}
+use snapshot::{ManifestReads, ManifestSnapshot};
 
 /// A package graph under construction: the node graph plus a name→index lookup.
 type GraphNodes = (DiGraph<PackageNode, ()>, HashMap<PackageName, NodeIndex>);
@@ -77,6 +47,10 @@ pub struct PackageGraph {
     /// Each package's manifest-declared workspace dependencies, keyed by the
     /// dependency name it declares.
     bindings: HashMap<PackageName, BTreeMap<String, PackageName>>,
+    /// Where declarations resolve, for lookups the edges don't answer.
+    targets: Arc<WorkspaceTargets>,
+    /// What the manifests said when the graph was built.
+    snapshot: Arc<ManifestSnapshot>,
 }
 
 impl PackageGraph {
@@ -147,21 +121,20 @@ impl PackageGraph {
                 .map(|package| (&package.name, package.path.as_path())),
             workspace_root,
         );
-        let mut redirects = Redirects::read(&targets, lockfile, source);
-        let manifests = graph
-            .node_weights()
-            .map(|package| PackageJsonDependencies::read(package, source))
-            .collect::<Result<Vec<_>, _>>()?;
+        let reads = ManifestReads::read(targets.root(), graph.node_weights(), source)?;
+        let mut redirects = Redirects::read(&targets, reads.root_text.as_deref(), lockfile, source);
         let loaded = lockfile
             .is_none()
-            .then(|| Self::lockfile_needed(&targets, &redirects, &manifests))
+            .then(|| Self::lockfile_needed(&targets, &redirects, &reads))
             .flatten()
             .and_then(|root| load_root_lockfile(root, source));
         let lockfile = lockfile.or(loaded.as_deref());
         redirects.confirm_alias_targets(lockfile);
-        let bindings = Self::bind_dependencies(&graph, &manifests, &targets, &redirects, lockfile);
+        let bindings =
+            Self::bind_dependencies(&graph, &reads.dependencies, &targets, &redirects, lockfile);
         let edges = Self::collect_dependency_edges(&graph, &indices_by_name, &bindings)?;
-        let declared = manifests
+        let declared = reads
+            .dependencies
             .iter()
             .map(PackageJsonDependencies::declared_ranges)
             .collect::<Vec<_>>();
@@ -185,11 +158,15 @@ impl PackageGraph {
         }
 
         Ok(Self {
+            snapshot: reads
+                .into_snapshot(graph.node_weights(), &targets, &redirects, lockfile)
+                .into(),
             graph,
             indices_by_name,
             root_package: None,
             redirects,
             bindings,
+            targets: targets.with_unnamed_root().into(),
         })
     }
 
@@ -234,12 +211,9 @@ impl PackageGraph {
     fn lockfile_needed<'a>(
         targets: &'a WorkspaceTargets,
         redirects: &Redirects,
-        manifests: &[PackageJsonDependencies],
+        reads: &ManifestReads,
     ) -> Option<&'a Path> {
-        let needed = redirects.has_workspace_targets()
-            || manifests
-                .iter()
-                .any(PackageJsonDependencies::has_npm_protocol);
+        let needed = redirects.has_workspace_targets() || reads.has_npm_protocol();
         targets.root().filter(|_| needed)
     }
 
