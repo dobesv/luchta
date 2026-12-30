@@ -129,8 +129,9 @@ See root `AGENTS.md` for workspace-wide validation, `walkdir` error rules, and r
   outside the root and for a graph built without one; don't fall back to the
   absolute path, which differs between checkouts.
 - `PackageGraph::locator_bound_range` spells a declared path range the way
-  Berry's lockfile keys it. The rules and the expected values in its tests
-  come from Yarn 4.18.1 and lockfiles it wrote.
+  Berry's lockfile keys it, plain `./dir` and `/dir` paths (keyed as `file:`)
+  included. The rules and the expected values in its tests come from
+  Yarn 4.18.1 and lockfiles it wrote.
 
 ## Alias and `resolutions` precedence
 
@@ -239,7 +240,9 @@ See root `AGENTS.md` for workspace-wide validation, `walkdir` error rules, and r
 
 ## Cross-crate CLI coupling
 
-- `crates/luchta-cli/src/cache_ctx.rs` hashes external dependencies per task.
+- `crates/luchta-cli/src/cache_ctx.rs` hashes the dependencies a task selects.
+  Workspaces go through `workspace_identity.rs` (see
+  `crates/luchta-cli/AGENTS.md`); the rest of this item is about external ones.
   It asks `PackageGraph::resolution_override_at` (with the directory of the
   workspace that declared the dependency, which differs from the task's
   package for `^`/`^^` patterns, or the root directory for `#` patterns even
@@ -247,7 +250,8 @@ See root `AGENTS.md` for workspace-wide validation, `walkdir` error rules, and r
   too) whether root `resolutions` apply: a `workspace:` or `link:`
   replacement is skipped, and other replacements (`file:` tarballs and all
   `portal:` targets included) are looked up in the lockfile by the replacement
-  first, then the declared range (`Lockfile::resolve_replaced`). Portals to
+  first, then the declared range (`Lockfile::resolve_replaced`). A relative
+  `patch:` replacement is looked up under the root's locator. Portals to
   registered workspaces report `WorkspacePortal`: scheduling uses the target,
   but hashing still walks the installed portal's children. Its alias locator
   can have different parent-scoped child resolutions from the workspace's own
@@ -256,14 +260,15 @@ See root `AGENTS.md` for workspace-wide validation, `walkdir` error rules, and r
   optional scheduling edges. Berry keys the installed entry by the replacement, and Yarn 1.22.22 installs the replacement's entry even beside
   a separate declared-range entry; the fallback covers a
   lockfile written before the resolution. The transitive closure below a
-  hashed dependency (`Lockfile::transitive_dependencies_with`) applies the
-  same rules per edge through `PackageGraph::dependency_override`: a
-  real workspace target is skipped and replacements (including workspace
-  portals) are resolved the same way, so
-  `"ext/leaf"` or Classic `**/ext/leaf` entries reach the hash. Unlike direct
-  dependencies, the closure walk doesn't skip `link:` replacements yet
-  (`edge_override` in `luchta-cli/src/cache_ctx.rs`), which can cause extra
-  rebuilds. Berry binds
+  hashed dependency (`Lockfile::transitive_dependencies_with`) asks
+  `PackageGraph::dependency_override` about every edge (`walk` in
+  `luchta-cli/src/workspace_identity/closures.rs`): a real workspace target is
+  skipped and replacements (including workspace portals) are looked up before
+  the declared range, so `"ext/leaf"` or Classic `**/ext/leaf` entries reach the
+  hash. The walk differs from direct dependencies in two ways. It doesn't skip
+  `link:` replacements, which can cause extra rebuilds, and it doesn't bind a
+  relative `patch:` to the root, so under Berry such a patch never reaches the
+  hash. Neither binds plain-path replacements (`./`, `../`, `/`). Berry binds
   `file:` keys to the declaring locator (`…::locator=…`);
   `YarnBerryLockfile::resolve_package` finds them by prefix, preferring the
   root's locator and otherwise taking only a unique match. Without an

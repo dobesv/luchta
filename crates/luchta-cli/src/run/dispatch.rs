@@ -640,6 +640,7 @@ fn cache_write_context(
         repo_root: ctx.workspace_root.clone(),
         source_pkg: cache_context.cache_package.package_name.clone(),
         package_graph: Arc::clone(&ctx.package_graph),
+        workspace_identities: Arc::clone(&ctx.workspace_identities),
         cache_nonce: nonce,
         decision: cache_run_decision(),
         task_watch_registry: Arc::clone(&ctx.task_watch_registry),
@@ -1870,6 +1871,7 @@ mod tests {
                     task_envs: Arc::new(HashMap::new()),
                     workspace_root: temp_dir.path().to_path_buf(),
                     package_graph: Arc::new(package_graph.clone()),
+                    workspace_identities: Arc::new(WorkspaceIdentities::new(Vec::new())),
                     packages: Arc::new(vec![package.clone()]),
                     task_graph: Arc::new(task_graph.clone()),
                     cache: Arc::clone(cache),
@@ -1978,6 +1980,7 @@ mod tests {
             repo_root: root,
             source_pkg: PackageName::from("pkg"),
             package_graph,
+            workspace_identities: Arc::new(WorkspaceIdentities::new(Vec::new())),
             cache_nonce: None,
             decision: CacheDecisionContext {
                 action: Decision::Run,

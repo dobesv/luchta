@@ -39,6 +39,7 @@ use crate::memory_pressure::MemoryMonitor;
 use crate::progress::{ProgressOutput, ProgressReporter};
 use crate::since::SinceAffected;
 use crate::watch::registry::TaskWatchRegistry;
+use crate::workspace_identity::WorkspaceIdentities;
 use tokio_util::sync::CancellationToken;
 
 mod admission;
@@ -513,6 +514,8 @@ struct DecisionContext {
     task_envs: Arc<HashMap<TaskId, BTreeMap<String, EnvSpec>>>,
     workspace_root: PathBuf,
     package_graph: Arc<PackageGraph>,
+    /// Shared by all tasks of a run, and for `package_graph` only.
+    workspace_identities: Arc<WorkspaceIdentities>,
     packages: Arc<Vec<PackageNode>>,
     task_graph: Arc<TaskGraph>,
     cache: Arc<Cache>,
@@ -612,6 +615,8 @@ struct CacheWriteContext {
     repo_root: PathBuf,
     source_pkg: PackageName,
     package_graph: Arc<PackageGraph>,
+    /// The ones used for `pkg_dep_hash`, which are for `package_graph` only.
+    workspace_identities: Arc<WorkspaceIdentities>,
     /// Resolved cache nonce string for this task.
     cache_nonce: Option<String>,
     decision: CacheDecisionContext,
@@ -654,7 +659,7 @@ impl CacheWriteContext {
     }
 }
 
-/// What the task's external dependencies resolve to, or why that couldn't be
+/// What the task's selected dependencies resolve to, or why that couldn't be
 /// worked out. The task then runs without a lookup.
 type DependencyPairs = Result<Vec<(String, String)>, miette::Report>;
 
@@ -3038,6 +3043,7 @@ fn build_dispatch_context<'a>(inputs: BuildDispatchContext<'a>) -> DispatchConte
             task_envs: Arc::new(resources.task_envs.clone()),
             workspace_root: run.workspace_root.clone(),
             package_graph: Arc::new(run.package_graph.clone()),
+            workspace_identities: Arc::new(WorkspaceIdentities::new(Vec::new())),
             packages: Arc::new(run.package_nodes.clone()),
             task_graph: Arc::new(run.task_graph.clone()),
             cache: Arc::clone(&resources.cache),

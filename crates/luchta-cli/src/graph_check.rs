@@ -70,14 +70,27 @@ impl<'a> CheckedManifests<'a> {
     /// The text of the manifest in `package_path`. The text that was checked
     /// is the text returned, so an edit in between can't slip through.
     pub(crate) fn read(&self, package_path: &Path) -> Result<String> {
-        let manifest = self
-            .source
-            .read_to_string(&package_path.join("package.json"))
-            .into_diagnostic()?;
-        self.package_graph
-            .check_manifest(package_path, &manifest, self.lockfile)
-            .into_diagnostic()?;
+        let manifest = self.read_unchecked(package_path)?;
+        self.check(package_path, &manifest)?;
         Ok(manifest)
+    }
+
+    /// The first half of [`CheckedManifests::read`], for a caller that can
+    /// tell whether the same text already passed [`CheckedManifests::check`]
+    /// with this graph and [`CheckedManifests::shared_lockfile`]. Parsing every
+    /// manifest again for every task is most of the cost in a large workspace.
+    pub(crate) fn read_unchecked(&self, package_path: &Path) -> Result<String> {
+        self.source
+            .read_to_string(&package_path.join("package.json"))
+            .into_diagnostic()
+    }
+
+    /// Fails when `manifest`, read from `package_path`, no longer matches the
+    /// graph.
+    pub(crate) fn check(&self, package_path: &Path, manifest: &str) -> Result<()> {
+        self.package_graph
+            .check_manifest(package_path, manifest, self.lockfile)
+            .into_diagnostic()
     }
 }
 

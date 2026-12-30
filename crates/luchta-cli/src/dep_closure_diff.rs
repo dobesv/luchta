@@ -3,7 +3,10 @@ use std::collections::HashSet;
 use luchta_types::PackageName;
 use luchta_workspace::{ManifestSource, PackageGraph, PackageNode};
 
-use crate::cache_ctx::{gather_pkg_dep_pairs_from_source, LockfileState};
+use crate::{
+    cache_ctx::{gather_pkg_dep_pairs_from_source, IdentifiedGraph, LockfileState},
+    workspace_identity::WorkspaceIdentities,
+};
 
 /// One side of a dependency-closure comparison: a ref's lockfile, plus the
 /// package graph and manifests of the workspace at that ref.
@@ -13,12 +16,12 @@ pub(crate) struct ClosureSide<'a> {
     pub(crate) manifests: &'a dyn ManifestSource,
 }
 
-/// What a package depends on at one ref: sorted, deduplicated external
-/// dependency pairs, the names of the workspaces it depends on directly, and
-/// which declared dependency name resolves to which of those workspaces.
+/// What a package depends on at one ref: the sorted pairs a task that selects
+/// everything would hash, the names of the workspaces it depends on directly,
+/// and which declared dependency name resolves to which of those workspaces.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Closure {
-    external: Vec<(String, String)>,
+    pairs: Vec<(String, String)>,
     workspaces: Vec<String>,
     bindings: Vec<(String, String)>,
 }
@@ -27,26 +30,28 @@ impl ClosureSide<'_> {
     /// The closure of the package named `name` on this side, or `None` when
     /// this side's graph doesn't have it.
     ///
-    /// Direct workspace edges are part of it because root `resolutions` can
-    /// send a dependency from one workspace to another without touching the
-    /// lockfile or the dependent's own files. The edges are kept with the
-    /// dependency name that declares them, so swapping two dependencies'
-    /// targets (`foo→b, bar→c` to `foo→c, bar→b`) counts even though the
-    /// set of target workspaces is the same. Deeper workspace edges aren't
-    /// needed: a workspace whose own closure changed is selected, and its
-    /// dependents follow from the transitive expansion.
-    fn closure(&self, name: &PackageName) -> miette::Result<Option<Closure>> {
+    /// The pairs cover workspaces too, including optional and peer ones, which
+    /// have no edge in the graph for the transitive expansion to follow.
+    /// The direct edges of the graph are compared as well. They include
+    /// workspaces that root `resolutions` put below an external package, which
+    /// the pairs leave out.
+    fn closure(
+        &self,
+        name: &PackageName,
+        identities: &WorkspaceIdentities,
+    ) -> miette::Result<Option<Closure>> {
         let Ok(package) = self.package_graph.node(name) else {
             return Ok(None);
         };
-        let mut external = gather_pkg_dep_pairs_from_source(
+        let pairs = gather_pkg_dep_pairs_from_source(
             package,
-            self.package_graph,
+            IdentifiedGraph {
+                package_graph: self.package_graph,
+                identities,
+            },
             self.lockfile,
             self.manifests,
         )?;
-        external.sort();
-        external.dedup();
         let mut workspaces: Vec<_> = self
             .package_graph
             .dependencies_of(name)
@@ -62,16 +67,16 @@ impl ClosureSide<'_> {
             .map(|(key, target)| (key.to_owned(), target.as_str().to_owned()))
             .collect();
         Ok(Some(Closure {
-            external,
+            pairs,
             workspaces,
             bindings,
         }))
     }
 }
 
-/// Returns supplied packages whose dependency closures changed: their
-/// external dependency pairs, the workspaces they depend on directly, or
-/// which dependency name resolves to which workspace.
+/// Returns supplied packages whose dependency closures changed: what they
+/// install, directly or through a workspace, the entry points of those
+/// workspaces, or which dependency name resolves to which workspace.
 ///
 /// Each side's closure comes from its own graph and manifests, so a change in
 /// how a dependency resolves (root `resolutions`, an npm alias, a workspace
@@ -80,11 +85,13 @@ impl ClosureSide<'_> {
 /// new to the workspace and always counts: it may have joined through a
 /// root `workspaces` change alone, with none of its own files changed.
 ///
-/// A failed lockfile state on either side, or a per-package resolution error,
-/// counts every supplied package (or just that package) as changed, because
-/// the closures cannot be diffed. An Absent lockfile contributes no external
-/// pairs, so it is compared like any other side: workspace edges and
-/// dependency-name bindings still count. An Absent base therefore means "no
+/// A failed lockfile state on either side counts every supplied package as
+/// changed, because no closures can be diffed. A manifest that can't be read,
+/// or no longer fits its graph, does the same for each package whose closure
+/// needs it: its own package and those that depend on it, or every package for
+/// the root manifest. An Absent lockfile contributes no external
+/// pairs, so it is compared like any other side: what workspaces provide and
+/// how names bind to them still counts. An Absent base therefore means "no
 /// external dependencies at that ref", not "everything changed".
 pub(crate) fn packages_with_changed_dep_closures<'a>(
     packages: impl IntoIterator<Item = &'a PackageNode>,
@@ -101,23 +108,32 @@ pub(crate) fn packages_with_changed_dep_closures<'a>(
         _ => {}
     }
 
+    // Remembered digests are only valid for one graph, so each side has its own.
+    let [base_identities, head_identities] = [(); 2].map(|()| WorkspaceIdentities::new(Vec::new()));
     packages
         .into_iter()
-        .filter(
-            |package| match (base.closure(&package.name), head.closure(&package.name)) {
+        .filter(|package| {
+            let closures = (
+                base.closure(&package.name, &base_identities),
+                head.closure(&package.name, &head_identities),
+            );
+            match closures {
                 (Ok(Some(base_closure)), Ok(head_closure)) => {
                     head_closure.unwrap_or_default() != base_closure
                 }
                 _ => true,
-            },
-        )
+            }
+        })
         .map(|package| package.name.clone())
         .collect()
 }
 
 #[cfg(test)]
 mod tests {
-    use std::{fs, path::Path};
+    use std::{
+        fs, io,
+        path::{Path, PathBuf},
+    };
 
     use luchta_workspace::{FileSystemManifests, WorkspaceDiscovery, YarnWorkspace};
     use tempfile::TempDir;
@@ -207,14 +223,112 @@ mod tests {
     }
 
     #[test]
-    fn both_absent_select_nothing_without_reading_manifests() {
-        let workspace = TestWorkspace::new();
-        fs::remove_file(workspace.temp_dir.path().join("packages/b/package.json"))
-            .expect("remove package manifest");
-
-        assert!(workspace
+    fn both_absent_select_nothing() {
+        assert!(TestWorkspace::new()
             .changed_packages(&LockfileState::Absent, &LockfileState::Absent)
             .is_empty());
+    }
+
+    /// Consumers without a graph edge: selection can't reach them by expanding
+    /// to dependents.
+    #[test]
+    fn new_exports_of_a_workspace_select_optional_and_peer_consumers() {
+        for field in ["optionalDependencies", "peerDependencies"] {
+            let a = format!(r#"{{"name":"a","version":"1.0.0","{field}":{{"b":"^1.0.0"}}}}"#);
+            let base = TestWorkspace::with_a_manifest(&a);
+            assert!(base
+                .package_graph
+                .dependencies_of(&PackageName::from("a"))
+                .unwrap()
+                .is_empty());
+            for (b, expected) in [
+                (
+                    r#"{"name":"b","version":"1.0.0","exports":"./b.js"}"#,
+                    &["a"][..],
+                ),
+                (r#"{"name":"b","version":"1.0.1"}"#, &[]),
+            ] {
+                let head = TestWorkspace::with_a_manifest(&a);
+                fs::write(head.temp_dir.path().join("packages/b/package.json"), b)
+                    .expect("write package manifest");
+                for state in [parsed(LOCKFILE_FIXTURE), LockfileState::Absent] {
+                    assert_eq!(
+                        packages_with_changed_dep_closures(
+                            &head.packages,
+                            &base.side(&state),
+                            &head.side(&state)
+                        ),
+                        package_set(expected),
+                        "{field}: {b}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The root manifest from before an edit, and every other one from disk.
+    struct WithOldRoot {
+        path: PathBuf,
+        manifest: String,
+    }
+
+    impl ManifestSource for WithOldRoot {
+        fn read_to_string(&self, path: &Path) -> io::Result<String> {
+            if path == self.path {
+                Ok(self.manifest.clone())
+            } else {
+                FileSystemManifests.read_to_string(path)
+            }
+        }
+    }
+
+    /// Both sides of a real `--since` have the same directories. The manifest
+    /// of `b` is the same too, so a digest remembered for one side would be
+    /// taken for the other's if they shared a memo, and nothing else shows
+    /// that `a` changed: it has no graph edge to `b`.
+    #[test]
+    fn sides_in_the_same_directory_do_not_share_digests() {
+        let workspace = TestWorkspace::with_a_manifest(
+            r#"{"name":"a","version":"1.0.0","optionalDependencies":{"b":"^1.0.0"}}"#,
+        );
+        let root = workspace.temp_dir.path();
+        fs::write(
+            root.join("packages/b/package.json"),
+            r#"{"name":"b","version":"1.0.0","dependencies":{"x":"^1.0.0"}}"#,
+        )
+        .expect("write package manifest");
+        let graph = || {
+            PackageGraph::build_for_workspace(workspace.packages.clone(), root)
+                .expect("build package graph")
+        };
+        let path = root.join("package.json");
+        let old_root = WithOldRoot {
+            manifest: fs::read_to_string(&path).expect("read workspace manifest"),
+            path,
+        };
+        let base_graph = graph();
+        fs::write(
+            &old_root.path,
+            r#"{"name":"root","private":true,"packageManager":"yarn@4.14.1","workspaces":["packages/*"],"resolutions":{"x":"workspace:packages/c"}}"#,
+        )
+        .expect("write workspace manifest");
+        let head_graph = graph();
+
+        let base = ClosureSide {
+            lockfile: &LockfileState::Absent,
+            package_graph: &base_graph,
+            manifests: &old_root,
+        };
+        let head = ClosureSide {
+            lockfile: &LockfileState::Absent,
+            package_graph: &head_graph,
+            manifests: &FileSystemManifests,
+        };
+        let changed =
+            |base, head| packages_with_changed_dep_closures(&workspace.packages, base, head);
+        assert_eq!(changed(&base, &head), package_set(&["a", "b"]));
+        assert_eq!(changed(&base, &base), HashSet::new());
+        assert_eq!(changed(&head, &head), HashSet::new());
     }
 
     #[test]
@@ -250,6 +364,7 @@ mod tests {
             (&state, &state, &["b"][..]),
             (&LockfileState::Absent, &state, &["a", "b", "c"][..]),
             (&state, &LockfileState::Absent, &["a", "b", "c"][..]),
+            (&LockfileState::Absent, &LockfileState::Absent, &["b"][..]),
         ] {
             assert_eq!(
                 workspace.changed_packages(base, head),
@@ -260,8 +375,8 @@ mod tests {
 
     /// A manifest the graph accepts can still fail the closure read: graph
     /// building ignores `optionalDependencies` values, the closure needs them
-    /// as strings. Only that package is selected, and only when a parsed
-    /// lockfile makes the closure read the manifest.
+    /// as strings. Nothing depends on `a` here; packages that did would be
+    /// selected too, because their closures read the same manifest.
     #[test]
     fn closure_parse_error_selects_only_that_package() {
         let workspace = TestWorkspace::with_a_manifest(
@@ -269,13 +384,12 @@ mod tests {
         );
         let state = parsed(LOCKFILE_FIXTURE);
 
-        assert_eq!(
-            workspace.changed_packages(&state, &state),
-            package_set(&["a"])
-        );
-        assert!(workspace
-            .changed_packages(&LockfileState::Absent, &LockfileState::Absent)
-            .is_empty());
+        for state in [state, LockfileState::Absent] {
+            assert_eq!(
+                workspace.changed_packages(&state, &state),
+                package_set(&["a"])
+            );
+        }
     }
 
     #[test]
@@ -431,31 +545,18 @@ mod tests {
             )
         }
 
+        /// `packageManager` lets one graph go with any of the lockfile states:
+        /// otherwise a graph built without a lockfile doesn't fit one.
         fn with_a_manifest(a_manifest: &str) -> Self {
-            Self::build(
-                r#"{"name":"root","private":true,"workspaces":["packages/*"]}"#,
+            Self::with_manifests(
+                r#"{"name":"root","private":true,"packageManager":"yarn@4.14.1","workspaces":["packages/*"]}"#,
                 a_manifest,
-                |packages, _| PackageGraph::build(packages),
             )
         }
 
         /// Like [`TestWorkspace::with_a_manifest`] with a custom root
         /// manifest, whose `resolutions` the graph applies.
         fn with_manifests(root_manifest: &str, a_manifest: &str) -> Self {
-            Self::build(root_manifest, a_manifest, |packages, root| {
-                PackageGraph::build_for_workspace(packages, root)
-            })
-        }
-
-        fn build(
-            root_manifest: &str,
-            a_manifest: &str,
-            build_graph: impl FnOnce(
-                Vec<PackageNode>,
-                &Path,
-            )
-                -> Result<PackageGraph, luchta_workspace::WorkspaceError>,
-        ) -> Self {
             let temp_dir = tempfile::tempdir().expect("create workspace");
             let root = temp_dir.path();
             fs::write(root.join("package.json"), root_manifest).expect("write workspace manifest");
@@ -479,7 +580,8 @@ mod tests {
                 .filter(|package| package.path != root)
                 .collect();
             assert_eq!(packages.len(), 3);
-            let package_graph = build_graph(packages.clone(), root).expect("build package graph");
+            let package_graph = PackageGraph::build_for_workspace(packages.clone(), root)
+                .expect("build package graph");
             Self {
                 temp_dir,
                 packages,

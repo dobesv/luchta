@@ -13,6 +13,7 @@ use serde::Serialize;
 
 use super::{
     binding::{Binding, Declaration},
+    closures::Closures,
     path_in_workspace, Pairs,
 };
 use crate::graph_check::CheckedManifests;
@@ -43,6 +44,10 @@ struct Record {
     /// The manifest field that holds the declaration.
     kind: &'static str,
     name: String,
+    /// The root `resolutions` value that replaced the declared range, for
+    /// anything but a workspace. A lockfile without an entry for it doesn't
+    /// show that it changed.
+    replacement: Option<String>,
     installs: Installed,
 }
 
@@ -72,6 +77,7 @@ enum Installed {
 // qual:allow(iosp) — one loop fills both halves of the identity.
 pub(super) fn package_identity(
     manifests: &CheckedManifests<'_>,
+    closures: &Closures,
     package_path: &Path,
     manifest: &str,
     extra_fields: &[String],
@@ -92,9 +98,9 @@ pub(super) fn package_identity(
         {
             continue;
         }
-        let installs = installed(manifests, declaration, declared.kind, &binding)?;
+        let installs = installed(manifests, closures, declaration, declared.kind, &binding)?;
+        declarations.push(record(declared, &binding, installs));
         dependencies.extend(binding.into_workspace());
-        declarations.push(record(declared, installs));
     }
     let input = DigestInput {
         manifest: String::from_utf8(canonical).into_diagnostic()?,
@@ -107,16 +113,18 @@ pub(super) fn package_identity(
     })
 }
 
-fn record(declared: ManifestDeclaration, installs: Installed) -> Record {
+fn record(declared: ManifestDeclaration, binding: &Binding, installs: Installed) -> Record {
     Record {
         kind: declared.kind.field(),
         name: declared.name,
+        replacement: binding.replacement().map(str::to_owned),
         installs,
     }
 }
 
 fn installed(
     manifests: &CheckedManifests<'_>,
+    closures: &Closures,
     declaration: Declaration<'_>,
     kind: DependencyKind,
     binding: &Binding,
@@ -127,11 +135,11 @@ fn installed(
         Binding::Workspace(target) => Installed::Workspace(path_in_workspace(graph, target)?),
         Binding::Portal { target, .. } => Installed::Portal {
             target: path_in_workspace(graph, target)?,
-            installed: declaration.installed_pairs(manifests, binding)?,
+            installed: declaration.installed_pairs(manifests, closures, binding)?,
         },
         Binding::External { .. } if kind == DependencyKind::Peer => Installed::Peer(range()),
         Binding::External { .. } => {
-            let pairs = declaration.installed_pairs(manifests, binding)?;
+            let pairs = declaration.installed_pairs(manifests, closures, binding)?;
             if pairs.is_empty() {
                 Installed::Unresolved(range())
             } else {

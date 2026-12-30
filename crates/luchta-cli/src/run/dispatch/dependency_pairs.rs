@@ -1,10 +1,11 @@
-//! A task's external dependency pairs: collected for its cache key before the
+//! A task's dependency pairs: collected for its cache key before the
 //! lookup, and again after it ran to see whether the key still holds.
 
 use luchta_cache::pkg_dep_hash;
 use luchta_types::TaskId;
 use luchta_workspace::PackageNode;
 
+use crate::cache_ctx::IdentifiedGraph;
 use crate::watch::registry::{register_task_watch, TaskWatchState};
 
 use super::{
@@ -37,8 +38,8 @@ pub(super) fn dependency_package(cache_package: &CachePackageContext<'_>) -> Pac
 
 /// The pairs for `task_id`'s cache key.
 ///
-/// An earlier task in this run may have edited the lockfile, so this rereads
-/// it rather than relying on what the run started with.
+/// An earlier task in this run may have edited the lockfile or a manifest, so
+/// this rereads them rather than relying on what the run started with.
 pub(super) fn cache_pkg_dep_pairs(
     task_id: &TaskId,
     ctx: &DecisionContext,
@@ -50,7 +51,10 @@ pub(super) fn cache_pkg_dep_pairs(
         .map_or(&[][..], |task_def| &task_def.dependencies);
     gather_pkg_dep_pairs_filtered(
         package,
-        &ctx.package_graph,
+        IdentifiedGraph {
+            package_graph: &ctx.package_graph,
+            identities: &ctx.workspace_identities,
+        },
         &ctx.workspace_root,
         &ctx.lockfile.current(),
         selected,
@@ -147,7 +151,10 @@ fn key_after_run(cache_ctx: &CacheWriteContext) -> KeyAfterRun {
     }
     let after = gather_pkg_dep_pairs_filtered(
         &cache_ctx.package,
-        &cache_ctx.package_graph,
+        IdentifiedGraph {
+            package_graph: &cache_ctx.package_graph,
+            identities: &cache_ctx.workspace_identities,
+        },
         &cache_ctx.repo_root,
         &cache_ctx.lockfile.current(),
         &task_def.dependencies,

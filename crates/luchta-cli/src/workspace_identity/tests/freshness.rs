@@ -196,8 +196,17 @@ fn a_remembered_digest_belongs_to_its_lockfile() {
     let graph = project.graph();
     let identities = identities();
     let mut digests = BTreeSet::new();
-    let installed = |version| berry(&[npm("x", "^1", version)]);
-    for lockfile in [String::new(), installed("1.0.0"), installed("1.1.0")] {
+    // The last one only changes something below `x`.
+    let installed = |x: &str, y: &str| {
+        let x = entry("x@npm:^1", x, &format!("x@npm:{x}"), &[("y", "npm:^1")]);
+        berry(&[x, npm("y", "^1", y)])
+    };
+    for lockfile in [
+        String::new(),
+        installed("1.0.0", "1.0.0"),
+        installed("1.1.0", "1.0.0"),
+        installed("1.1.0", "1.1.0"),
+    ] {
         project.write_lockfile(&lockfile);
         let pairs = project
             .pairs_with(&identities, &graph, &[(".", "lib", "workspace:*")])
@@ -205,7 +214,7 @@ fn a_remembered_digest_belongs_to_its_lockfile() {
         assert_eq!(pairs, project.pairs(&[(".", "lib", "workspace:*")]));
         digests.insert(digest(&pairs, "packages/lib").to_owned());
     }
-    assert_eq!(digests.len(), 3);
+    assert_eq!(digests.len(), 4);
 }
 
 /// Handles from separate lookups are the same allocation only if the second

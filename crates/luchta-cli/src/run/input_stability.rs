@@ -256,6 +256,9 @@ mod tests {
             repo_root: root,
             source_pkg: PackageName::from("pkg"),
             package_graph,
+            workspace_identities: Arc::new(crate::workspace_identity::WorkspaceIdentities::new(
+                Vec::new(),
+            )),
             cache_nonce: None,
             decision: CacheDecisionContext {
                 action: Decision::Run,

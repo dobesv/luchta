@@ -6,11 +6,8 @@ use luchta_lockfiles::{Lockfile, LockfileFormat};
 use luchta_workspace::{normalize_path, PackageGraph, ResolutionOverride};
 use miette::{IntoDiagnostic, Result};
 
-use super::Pairs;
-use crate::{
-    cache_ctx::{collect_dep_pairs_for_package, installed_from_registry},
-    graph_check::CheckedManifests,
-};
+use super::{closures::Closures, Lookup, Pairs};
+use crate::{cache_ctx::installed_from_registry, graph_check::CheckedManifests};
 
 /// One entry of a dependency map.
 #[derive(Debug, Clone, Copy)]
@@ -120,6 +117,17 @@ impl Binding {
         }
     }
 
+    /// The root `resolutions` value that was applied, as written there. A
+    /// workspace has none: where the dependency leads says it all.
+    pub(super) fn replacement(&self) -> Option<&str> {
+        match self {
+            Self::Workspace(_) => None,
+            Self::Portal { replacement, .. } | Self::External { replacement } => {
+                replacement.as_deref()
+            }
+        }
+    }
+
     pub(super) fn into_workspace(self) -> Option<PathBuf> {
         match self {
             Self::Workspace(target) | Self::Portal { target, .. } => Some(target),
@@ -140,6 +148,7 @@ impl Declaration<'_> {
     pub(super) fn installed_pairs(
         &self,
         manifests: &CheckedManifests<'_>,
+        closures: &Closures,
         binding: &Binding,
     ) -> Result<Pairs> {
         let Some(lockfile) = manifests.lockfile() else {
@@ -147,16 +156,13 @@ impl Declaration<'_> {
         };
         let graph = manifests.package_graph();
         for range in self.lookup_ranges(graph, lockfile, binding) {
-            let mut pairs = Pairs::new();
-            collect_dep_pairs_for_package(
-                lockfile,
-                graph,
-                self.package_path,
-                self.name,
-                &range,
-                None,
-                &mut pairs,
-            )?;
+            let lookup = Lookup {
+                package_path: self.package_path,
+                name: self.name,
+                range: &range,
+                replacement: None,
+            };
+            let pairs = closures.installed_pairs(manifests, lookup)?;
             if !pairs.is_empty() {
                 return Ok(pairs);
             }
@@ -164,7 +170,9 @@ impl Declaration<'_> {
         Ok(Pairs::new())
     }
 
-    /// The ranges to look up in the lockfile, until one has an entry.
+    /// The ranges to look up in the lockfile, until one has an entry. A
+    /// relative path in `resolutions` is only looked up as the root's: written
+    /// as it is, it could find the entry of another package.
     fn lookup_ranges(
         &self,
         graph: &PackageGraph,
@@ -184,11 +192,11 @@ impl Declaration<'_> {
                 replacement: Some(replacement),
                 ..
             } => vec![replaced(replacement)],
-            // The last two are what cache keys fall back to for the same
-            // replacement of a selected dependency.
+            // The lockfile can be from before the replacement was added. Cache
+            // keys use the declared range then, for a selected dependency.
             Binding::External {
                 replacement: Some(replacement),
-            } => vec![replaced(replacement), replacement.clone(), declared()],
+            } => vec![replaced(replacement), declared()],
             Binding::Portal {
                 replacement: None, ..
             }

@@ -144,6 +144,11 @@ fn a_portal_without_its_own_entry_adds_nothing_installed() {
             "lp@portal:../c::locator=root%40workspace%3A.",
         ),
         ("^1", r#"{"lp":"portal:./packages/c"}"#, "lp@npm:^1"),
+        (
+            "^1",
+            r#"{"lp":"portal:./packages/c"}"#,
+            "lp@portal:./packages/c::locator=top%40workspace%3Apackages%2Ftop",
+        ),
     ] {
         let project = |version| portal(declared, resolutions, key, version);
         let selected = project("4.0.1").pairs(&[("packages/app", "lp", declared)]);
