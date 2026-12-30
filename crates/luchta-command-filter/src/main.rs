@@ -3,7 +3,7 @@ use std::process;
 use std::sync::Arc;
 
 use luchta_worker::{
-    run_concurrent_middleware, split_current_process_argv, version_requested,
+    run_concurrent_middleware, run_wrapper_main, split_current_process_argv, version_requested,
     write_worker_response, DelegateHandle, ProxyError, ResolveResult, ResolveTask, SharedWriter,
     WorkerMessage, WorkerResponse,
 };
@@ -23,20 +23,7 @@ const RESOLVE_FORWARD_TIMEOUT: std::time::Duration = std::time::Duration::from_s
 const PREDICATE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 fn main() {
-    let exit_code = match tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    {
-        Ok(runtime) => runtime.block_on(async_main()),
-        Err(error) => {
-            eprintln!("failed to build tokio runtime: {error}");
-            1
-        }
-    };
-
-    if exit_code != 0 {
-        process::exit(exit_code);
-    }
+    run_wrapper_main(async_main());
 }
 
 async fn async_main() -> i32 {

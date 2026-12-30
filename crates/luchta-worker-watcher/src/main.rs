@@ -2,7 +2,9 @@ use tokio::io::{stdin, stdout, AsyncBufReadExt, AsyncWrite, BufReader};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
-use luchta_worker::{split_current_process_argv, version_requested, WorkerMessage};
+use luchta_worker::{
+    run_wrapper_main, split_current_process_argv, version_requested, WorkerMessage,
+};
 use luchta_worker_watcher::{
     cli,
     router::{MessageRouter, RouterEvent},
@@ -10,19 +12,7 @@ use luchta_worker_watcher::{
 };
 
 fn main() {
-    let exit_code = match tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    {
-        Ok(runtime) => runtime.block_on(async_main()),
-        Err(error) => {
-            eprintln!("failed to build tokio runtime: {error}");
-            1
-        }
-    };
-    if exit_code != 0 {
-        std::process::exit(exit_code);
-    }
+    run_wrapper_main(async_main());
 }
 
 async fn async_main() -> i32 {
