@@ -53,3 +53,6 @@ Verified against current code in `handle.rs`, `io_tasks.rs`, `manager.rs`, `mana
 Out-of-scope follow-ups (not edited):
 - Normal `WorkerHandle::shutdown` and `abort_violating_worker` lack `KillGroupOnDrop` escalation when `sh -c` exits on SIGTERM.
 - Engine kill paths do not reach delegates spawned in their own process group by `spawn_delegate_child` if they ignore stdin EOF.
+
+### Delivery
+Delivered (single PR): branch `dobesv/luchta-check-waits-forever-for-a-worker-that-nev`, head `503460ba6fc5220b7d054398bddc8f20ec4f596e`. Aristarchus approved. No PR open yet: https://github.com/dobesv/luchta/compare/main...dobesv/luchta-check-waits-forever-for-a-worker-that-nev?expand=1
