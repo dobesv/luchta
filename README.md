@@ -1025,19 +1025,22 @@ shared concurrency budget instead of keeping its own local queue. Other tasks
 in the run then start as soon as the units free capacity, instead of waiting
 behind the whole parent task's weight.
 
-The frames below are subtask protocol version 1. The v1 shapes are frozen:
-later releases only add optional fields, or bump the version for anything
-else, and the engine keeps accepting version 1 from workers that announce it.
+The current subtask protocol version is 2. It adds
+[held runs](#held-runs-version-2) to version 1 and changes nothing else, so
+everything outside that section applies to both versions. The shapes of a
+released version are frozen: later releases only add optional fields, or bump
+the version for anything else, and the engine keeps accepting version 1 from
+workers that announce it.
 The canonical examples live in
 [`crates/luchta-worker/tests/fixtures/subtasks/`](crates/luchta-worker/tests/fixtures/subtasks/).
 
 ##### Offer
 
-The offer is per `run` request. The engine adds `"subtasks": 1` to every worker
+The offer is per `run` request. The engine adds `"subtasks": 2` to every worker
 `run`: the highest subtask protocol version it supports.
 
 ```json
-{"type":"run","id":"pkg#build","command":"tsc -b","cwd":"/repo/pkg","env":{"NODE_ENV":"production"},"subtasks":1}
+{"type":"run","id":"pkg#build","command":"tsc -b","cwd":"/repo/pkg","env":{"NODE_ENV":"production"},"subtasks":2}
 ```
 
 Without the field, subtasks aren't offered. That happens with
@@ -1058,7 +1061,16 @@ The bundled wrappers and `luchta-worker-watcher` clamp the offer to the highest
 version they understand (`luchta_worker::SUBTASK_PROTOCOL_VERSION`) before they
 forward `run`, since they re-encode the frames that follow with their own
 types. They drop an offer of `0`, so no subtasks are offered. A worker behind a
-wrapper built for version 1 is offered version 1 even by a newer engine.
+wrapper built for version 1 is offered version 1 even by a newer engine, so it
+must not send the version 2 frames.
+
+Custom middleware has to do the same: lower the offer to the highest version
+whose frames it relays in both directions, or drop the field if it relays
+none. The engine trusts the offer it made. If a wrapper passes a version 2
+offer through and relays `runHeld` and `runReady` but drops `resumeRun`, the
+run waits forever while the engine holds its weight. `runSubtask` and
+`resumeRun` belong to a run the worker already has, so send them straight to
+the process that has it, without filtering or resolving them as new work.
 
 ##### Frames
 
@@ -1097,6 +1109,56 @@ test outcome, the worker echoes the grant and the engine releases its weight:
 `log`, `report` and `progress` messages keep the parent's `id`. Subtasks are
 not graph nodes: they have no cache records, logs or results of their own.
 
+##### Held runs (version 2)
+
+A worker or wrapper that accepts a `run` but can't start it yet, because it is
+waiting for other work to finish, can give the run's weight back while it
+waits. Otherwise the waiting run keeps weight that the work it waits for may
+need. The frames are legal only when the `run` it received offered version 2
+or later.
+
+When it queues the run, it sends `runHeld` and the engine releases the run's
+weight:
+
+```json
+{"type":"runHeld","id":"pkg#build"}
+```
+
+Once it can start the run, it sends `runReady`. The engine queues for the
+run's full weight in FIFO order with everything else, and the memory-pressure
+check doesn't apply:
+
+```json
+{"type":"runReady","id":"pkg#build"}
+```
+
+When the weight is granted, the engine sends `resumeRun`:
+
+```json
+{"type":"resumeRun","id":"pkg#build"}
+```
+
+Only then may the run start or finish successfully: after `runReady` the worker
+must wait for `resumeRun`. Between `runHeld` and `resumeRun` the run is charged
+nothing, so it must not do any work. After `resumeRun` it's an ordinary run
+holding its own weight: it can announce subtasks, finish, or be held again.
+
+- `runHeld` is legal only before the run announces subtasks, and not while the
+  run is already held. `runReady` is legal once per hold.
+- A non-empty `spawnSubtasks` is illegal until `resumeRun`.
+- `done` with code `0` fails the job with a protocol error if the run is still
+  held. Don't rely on this to catch a worker that sends `runReady` and then
+  `done` with code `0` without waiting for `resumeRun`. If the weight is
+  granted before the engine reads that `done`, the engine accepts it, so the
+  outcome depends on timing. A non-zero `done` is allowed at any point: it
+  cancels the pending acquisition and fails the task as usual.
+- If the worker crashes, or `resumeRun` can't be written to it, the job goes
+  down the crash path: the retry acquires the full weight before `run` is sent
+  again and isn't held until the worker says so.
+
+None of the bundled workers or wrappers send `runHeld` yet. They do relay the
+three frames for a worker behind them.
+
 ##### Completion contract
 
 A worker must send `subtaskDone` for every grant it received before it sends
@@ -1114,10 +1176,11 @@ job's units to stop before it frees their weight; see [Known gaps](#known-gaps).
   weight and fails the task as usual. This is not a protocol violation.
 - These are protocol errors: `spawnSubtasks` when the run wasn't offered
   subtasks, a `spawnSubtasks` without `version` (or with `"version": null`), a
-  `version` from `0` to `4294967295` that is outside `1..=offered`, and a
-  duplicate key. The worker is terminated and handled like a crash (sibling
-  jobs are retried once, the offending job is not) and all of the job's weight
-  is released.
+  `version` from `0` to `4294967295` that is outside `1..=offered`, a duplicate
+  key, and a `runHeld`, `runReady` or `spawnSubtasks` that breaks the [held-run
+  rules](#held-runs-version-2). The worker is terminated and handled like a
+  crash (sibling jobs are retried once, the offending job is not) and all of
+  the job's weight is released.
 - Any other `version` (negative, above `4294967295`, written with decimal or
   exponent notation such as `1.0` or `1e0`, or not a number) makes the frame
   undecodable. The engine treats an undecodable worker
@@ -1151,14 +1214,17 @@ The bundled wrapper workers (`luchta-worker-watcher`, `luchta-lazy-worker`,
 `spawn_subtasks(..)` (sends the version negotiated from the offer: the lower of
 the offer and `SUBTASK_PROTOCOL_VERSION`), `next_subtask_grant()` and
 `subtask_done(&grant)` (echoes the grant) implement the worker side; the SDK
-drops subtask frames a job writes after its `done`.
+drops subtask frames a job writes after its `done`. The SDK has types for the
+held-run frames but no `JobContext` support for holding a run, and ignores a
+`resumeRun` that reaches it. The TypeScript runtime does the same, and
+announces its subtasks as version 1.
 `luchta_worker::SUBTASK_PROTOCOL_VERSION` and `MAX_SUBTASK_GRANT` hold the
 version and the grant bound.
 
-If `luchta-worker-watcher` can't write a `runSubtask` grant (or any request) to
-its delegate, it fails the parent with `done(1)`, but a `done` the watcher
-already received or reads within 500 ms of the failed write still wins (output
-still in the OS pipe past that cap can be lost); see
+If `luchta-worker-watcher` can't write a `runSubtask` grant, a `resumeRun` or
+any request to its delegate, it fails the job with `done(1)`, but a `done` the
+watcher already received or reads within 500 ms of the failed write still wins
+(output still in the OS pipe past that cap can be lost); see
 [its README](crates/luchta-worker-watcher/README.md#3-output-after-a-failed-stdin-write-is-kept-for-at-most-500-ms)
 for exactly what is and isn't delivered.
 
@@ -1183,16 +1249,17 @@ of view, without waiting for the worker's own processes:
 - A worker crash. The worker process itself is usually gone, but its children
   may not be: the engine waits at most 250 ms for the exit status, signals
   nothing, and retries the job on a fresh worker.
-- A `spawnSubtasks` protocol violation, fast stop after the first failure on
-  `luchta run` without `--continue`, Ctrl-C on `luchta run`, or a second Ctrl-C
-  on `luchta watch`. The engine signals the worker's process group and waits
-  for that process to exit, but wrapper workers start their delegates in
-  process groups of their own, and children a worker detaches (Jest children
-  started in a new session, for example) aren't signalled either.
-- `done(0)` with unsettled subtasks fails the job and frees its grants without
-  signalling the worker. On `luchta run` without `--continue` the fast stop
-  that follows signals it; with `--continue`, and on `luchta watch`, the worker
-  keeps running.
+- A protocol violation in `spawnSubtasks`, `runHeld` or `runReady`, fast stop
+  after the first failure on `luchta run` without `--continue`, Ctrl-C on
+  `luchta run`, or a second Ctrl-C on `luchta watch`. The engine signals the
+  worker's process group and waits for that process to exit, but wrapper
+  workers start their delegates in process groups of their own, and children a
+  worker detaches (Jest children started in a new session, for example) aren't
+  signalled either.
+- `done(0)` with unsettled subtasks, or while the run is held, fails the job
+  without signalling the worker, and frees any grants it had. On `luchta run`
+  without `--continue` the fast stop that follows signals it; with
+  `--continue`, and on `luchta watch`, the worker keeps running.
 - A failed cycle on `luchta watch`. Watch shares its workers across cycles, so
   it signals nothing and the workers keep running into the next cycle. The
   first Ctrl-C on `luchta watch` closes the workers' stdin and waits up to 5 s
@@ -1226,10 +1293,11 @@ See
 Set `LUCHTA_SCHED_TRACE=<path>` to append a JSON-lines trace of scheduling
 events: `run_start` (with `max_weight`), `acquire_requested`/`acquire_granted`/
 `acquire_cancelled`/`released` (task and subtask acquisitions),
-`subtasks_announced`, `subtask_dispatched`, `gate_wait_start`/`gate_wait_end`,
-`io_totals` (worker frames and bytes) and `run_end`. Unset or empty turns it
-off; a path that can't be opened prints a warning and the run continues. Each
-run (and each watch cycle) appends a new segment starting with `run_start`.
+`subtasks_announced`, `subtask_dispatched`, `run_held`/`run_resumed`,
+`gate_wait_start`/`gate_wait_end`, `io_totals` (worker frames and bytes) and
+`run_end`. Unset or empty turns it off; a path that can't be opened prints a
+warning and the run continues. Each run (and each watch cycle) appends a new
+segment starting with `run_start`.
 
 Summarise a trace with `scripts/sched-trace-analyze.py` (Python standard
 library only):

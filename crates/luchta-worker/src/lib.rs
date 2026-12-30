@@ -113,8 +113,9 @@ pub struct WorkerRequest {
     /// The subtask offer: `Some(n)` means the engine offers dynamic subtask
     /// capacity for this job and speaks subtask protocol versions `1..=n`, so
     /// the worker may answer with `spawnSubtasks` and receives `runSubtask`
-    /// grants. `None` (omitted on the wire) means subtasks aren't offered, and
-    /// legacy requests stay byte-identical.
+    /// grants. From version 2 it may also hold the run with `runHeld` and
+    /// `runReady`, and receives `resumeRun`. `None` (omitted on the wire)
+    /// means subtasks aren't offered, and legacy requests stay byte-identical.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subtasks: Option<u32>,
 }
@@ -165,8 +166,9 @@ impl WorkerRequest {
     }
 
     /// Offer the worker dynamic subtasks for this run at
-    /// [`SUBTASK_PROTOCOL_VERSION`] (`"subtasks": 1`), or withdraw the offer.
-    /// Only offer when the caller will answer `spawnSubtasks` with grants.
+    /// [`SUBTASK_PROTOCOL_VERSION`] (`"subtasks": 2`), or withdraw the offer.
+    /// Only offer when the caller will answer `spawnSubtasks` with grants and
+    /// `runReady` with `resumeRun`.
     pub fn with_subtasks(mut self, offer: bool) -> Self {
         self.subtasks = offer.then_some(SUBTASK_PROTOCOL_VERSION);
         self
@@ -187,8 +189,11 @@ impl WorkerRequest {
 /// it as the `run` request's `subtasks` offer; a worker echoes the version it
 /// speaks (`1..=offer`) in `spawnSubtasks.version`.
 ///
-/// Version 1 is frozen: later changes are additive or bump the version.
-pub const SUBTASK_PROTOCOL_VERSION: u32 = 1;
+/// Version 1 is frozen. Version 2 adds held runs: `runHeld` and `runReady`
+/// from the worker and `resumeRun` from the engine, which let a worker give a
+/// run's weight back while the run waits to start. Everything version 1
+/// defines works the same under a version 2 offer.
+pub const SUBTASK_PROTOCOL_VERSION: u32 = 2;
 
 /// Largest grant token the engine issues: JavaScript's
 /// `Number.MAX_SAFE_INTEGER` (2^53 - 1), so a JavaScript worker that parses
@@ -292,6 +297,16 @@ pub enum WorkerResponse {
     /// `id`) has settled and its capacity can be returned.
     #[serde(rename_all = "camelCase")]
     SubtaskDone { id: String, key: String, grant: u64 },
+    /// Non-terminal, version 2: run `id` can't start yet, so the engine may
+    /// lend its weight to other work. Only valid while the run holds its own
+    /// weight, before it announces subtasks.
+    #[serde(rename_all = "camelCase")]
+    RunHeld { id: String },
+    /// Non-terminal, version 2: held run `id` can start. The engine acquires
+    /// its weight again and answers with [`WorkerMessage::ResumeRun`]; the run
+    /// must not start before that.
+    #[serde(rename_all = "camelCase")]
+    RunReady { id: String },
 }
 
 /// Returns true when `name` is safe to use as worker report basename.
@@ -419,6 +434,18 @@ impl WorkerResponse {
         }
     }
 
+    /// The `runHeld` frame giving back run `id`'s weight.
+    // qual:api
+    pub fn run_held(id: impl Into<String>) -> Self {
+        Self::RunHeld { id: id.into() }
+    }
+
+    /// The `runReady` frame asking for held run `id`'s weight back.
+    // qual:api
+    pub fn run_ready(id: impl Into<String>) -> Self {
+        Self::RunReady { id: id.into() }
+    }
+
     pub fn id(&self) -> &str {
         match self {
             Self::Log { id, .. }
@@ -427,7 +454,9 @@ impl WorkerResponse {
             | Self::Done { id, .. }
             | Self::Resolved { id, .. }
             | Self::SpawnSubtasks { id, .. }
-            | Self::SubtaskDone { id, .. } => id,
+            | Self::SubtaskDone { id, .. }
+            | Self::RunHeld { id }
+            | Self::RunReady { id } => id,
         }
     }
 
@@ -441,6 +470,8 @@ impl WorkerResponse {
             Self::Resolved { .. } => "resolved",
             Self::SpawnSubtasks { .. } => "spawnSubtasks",
             Self::SubtaskDone { .. } => "subtaskDone",
+            Self::RunHeld { .. } => "runHeld",
+            Self::RunReady { .. } => "runReady",
         }
     }
 
@@ -505,6 +536,10 @@ pub enum WorkerMessage {
     /// job: no response is correlated with it, and forwarders must not track
     /// it as a new request.
     RunSubtask(RunSubtask),
+    /// Version 2: the engine holds run `id`'s weight again after `runReady`,
+    /// so the run may start. A continuation, like [`RunSubtask`](Self::RunSubtask).
+    #[serde(rename_all = "camelCase")]
+    ResumeRun { id: String },
 }
 
 impl WorkerMessage {
@@ -514,7 +549,25 @@ impl WorkerMessage {
             Self::Run(request) => &request.id,
             Self::ResolveTask(resolve) => &resolve.id,
             Self::RunSubtask(grant) => &grant.id,
+            Self::ResumeRun { id } => id,
         }
+    }
+
+    /// The message's wire `type`, for diagnostics.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Run(_) => "run",
+            Self::ResolveTask(_) => "resolveTask",
+            Self::RunSubtask(_) => "runSubtask",
+            Self::ResumeRun { .. } => "resumeRun",
+        }
+    }
+
+    /// Whether the message continues an in-flight `run` instead of starting a
+    /// job. Forwarders send continuations to whatever holds that run and never
+    /// queue them or wait for a response.
+    pub fn is_continuation(&self) -> bool {
+        matches!(self, Self::RunSubtask(_) | Self::ResumeRun { .. })
     }
 
     /// Lower a `run` request's subtask offer to the version this crate
@@ -1338,6 +1391,33 @@ mod tests {
     }
 
     #[test]
+    fn only_grants_and_resumes_are_continuations() {
+        let resolve = json!({"id": "pkg#task", "name": "task", "package": "pkg"});
+        let resolve: ResolveTask = serde_json::from_value(resolve).expect("valid resolveTask");
+        let messages = [
+            WorkerMessage::Run(WorkerRequest::new("pkg#task", "true")),
+            WorkerMessage::ResolveTask(resolve),
+            WorkerMessage::RunSubtask(super::RunSubtask::new("pkg#task", "a", 1, 1)),
+            WorkerMessage::ResumeRun {
+                id: "pkg#task".to_owned(),
+            },
+        ];
+        let summary: Vec<_> = messages
+            .iter()
+            .map(|message| (message.kind(), message.id(), message.is_continuation()))
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                ("run", "pkg#task", false),
+                ("resolveTask", "pkg#task", false),
+                ("runSubtask", "pkg#task", true),
+                ("resumeRun", "pkg#task", true),
+            ]
+        );
+    }
+
+    #[test]
     fn subtask_version_rejects_zero_and_clamps_to_this_crate() {
         let offered = |subtasks: Option<u32>| {
             let mut request = WorkerRequest::new("pkg#task", "true");
@@ -1347,7 +1427,8 @@ mod tests {
         assert_eq!(offered(None), None);
         assert_eq!(offered(Some(0)), None);
         assert_eq!(offered(Some(1)), Some(1));
-        assert_eq!(offered(Some(2)), Some(1));
+        assert_eq!(offered(Some(2)), Some(2));
+        assert_eq!(offered(Some(3)), Some(2));
         assert_eq!(
             offered(Some(u32::MAX)),
             Some(super::SUBTASK_PROTOCOL_VERSION)

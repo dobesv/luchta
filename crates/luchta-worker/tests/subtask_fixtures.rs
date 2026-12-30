@@ -50,6 +50,14 @@ fn build_request() -> WorkerRequest {
 fn run_request_offering_subtasks_round_trips() {
     let request = build_request().with_subtasks(true);
     assert_eq!(request.subtasks, Some(SUBTASK_PROTOCOL_VERSION));
+    assert_round_trip("run-request-offer-v2.json", &WorkerMessage::Run(request));
+}
+
+#[test]
+fn version_one_offer_round_trips_and_stays_version_one() {
+    let mut request = build_request();
+    request.subtasks = Some(1);
+    assert_eq!(request.subtask_version(), Some(1));
     assert_round_trip("run-request-offer.json", &WorkerMessage::Run(request));
 }
 
@@ -80,8 +88,9 @@ fn run_request_without_offer_omits_the_subtasks_field() {
 
 #[test]
 fn spawn_subtasks_round_trips() {
-    let response = WorkerResponse::spawn_subtasks(
+    let response = WorkerResponse::spawn_subtasks_at(
         "pkg#build",
+        1,
         [
             SubtaskSpec::new("project-a", 1),
             SubtaskSpec::new("project-b", 3),
@@ -111,6 +120,18 @@ fn run_subtask_with_largest_grant_round_trips() {
 fn subtask_done_round_trips() {
     let grant = RunSubtask::new("pkg#build", "project-b", 3, 42);
     assert_round_trip("subtask-done.json", &WorkerResponse::subtask_done(&grant));
+}
+
+#[test]
+fn held_run_frames_round_trip() {
+    assert_round_trip("run-held.json", &WorkerResponse::run_held("pkg#build"));
+    assert_round_trip("run-ready.json", &WorkerResponse::run_ready("pkg#build"));
+    assert_round_trip(
+        "resume-run.json",
+        &WorkerMessage::ResumeRun {
+            id: "pkg#build".to_owned(),
+        },
+    );
 }
 
 #[test]

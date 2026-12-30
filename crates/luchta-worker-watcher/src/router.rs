@@ -15,8 +15,8 @@ pub enum RouterEvent {
     StdoutClosed(u64),
     /// Writing to a generation's stdin failed after the router had already
     /// handed it a line. The delegate may still hold its stdout open, so this
-    /// is the only signal that a job (or a `runSubtask` grant its parent is
-    /// waiting on) was lost.
+    /// is the only signal that a job (or a `runSubtask` or `resumeRun` its run
+    /// is waiting on) was lost.
     StdinFailed(u64, String),
     FileChanged,
     /// A generation has been draining longer than [`DRAIN_TIMEOUT`]; carries the
@@ -162,10 +162,9 @@ impl MessageRouter {
         // Generations relay subtask frames through luchta-worker's types, so
         // never offer the worker more than this build can relay.
         let message = message.clamp_subtask_offer();
-        if matches!(message, WorkerMessage::RunSubtask(_)) {
-            // Routed even while shutting down: the parent may need the grant
-            // to finish.
-            return self.route_subtask_grant(message).await;
+        if message.is_continuation() {
+            // Routed even while shutting down: the run may need it to finish.
+            return self.route_continuation(message).await;
         }
         if self.shutting_down {
             return Ok(());
@@ -203,32 +202,33 @@ impl MessageRouter {
         }
     }
 
-    /// Delivers a `runSubtask` grant to the generation running its parent.
+    /// Delivers a `runSubtask` or `resumeRun` to the generation that has the run.
     ///
-    /// A grant continues an in-flight run, so it is never queued in `pending`
-    /// (that would deadlock a draining parent waiting for it) and never goes to
-    /// a generation that doesn't own the parent. If no generation owns it, the
-    /// parent already finished or was failed when its generation was reaped,
-    /// so the grant is dropped.
+    /// Both continue an in-flight run, so they are never queued in `pending`
+    /// (that would deadlock a draining run waiting for one) and never go to a
+    /// generation that doesn't own the run. If no generation owns it, the run
+    /// already finished or was failed when its generation was reaped, so the
+    /// message is dropped.
     ///
-    /// If the grant can't be written, the parent can't finish. When the
+    /// If the message can't be written, the run can't finish. When the
     /// generation's end is already on its way (an earlier write failed, so
     /// `StdinFailed` follows the output the delegate already wrote, or the
     /// router is shutting down, which ends with stdout closing or the forced
-    /// shutdown after the grace and output drain), the parent stays in
+    /// shutdown after the grace and output drain), the run stays in
     /// flight and that end fails it, unless a `done` the delegate wrote
     /// first gets there before. Shutdown
     /// is how stdin gets closed on purpose (`StdinClosed`), so that case is
-    /// covered too. Any other error (a grant that can't be serialized, or a
-    /// poisoned stdin channel) leaves nothing that would end the parent, so
+    /// covered too. Any other error (a message that can't be serialized, or a
+    /// poisoned stdin channel) leaves nothing that would end the run, so
     /// the router fails it with `done(1)` at once.
-    async fn route_subtask_grant(&mut self, message: WorkerMessage) -> Result<(), ProxyError> {
+    async fn route_continuation(&mut self, message: WorkerMessage) -> Result<(), ProxyError> {
         let id = message.id().to_owned();
+        let kind = message.kind();
         let shutting_down = self.shutting_down;
         let Some(slot) = self.run_owner(&id) else {
             log_router_error(
                 &self.stderr_writer,
-                format!("worker-watcher: dropping runSubtask for {id}: no worker generation is running that job"),
+                format!("worker-watcher: dropping {kind} for {id}: no worker generation is running that job"),
             )
             .await;
             return Ok(());
@@ -243,7 +243,7 @@ impl MessageRouter {
         if shutting_down || matches!(error, ProxyError::StdinWriterFailed) {
             log_router_error(
                 &self.stderr_writer,
-                format!("router failed to send runSubtask for {id} to generation {gen_id}: {error}; {id} ends with the generation"),
+                format!("router failed to send {kind} for {id} to generation {gen_id}: {error}; {id} ends with the generation"),
             )
             .await;
             return Ok(());
@@ -251,7 +251,7 @@ impl MessageRouter {
         generation.abandon(&id);
         log_router_error(
             &self.stderr_writer,
-            format!("router failed to send runSubtask for {id} to generation {gen_id}: {error}"),
+            format!("router failed to send {kind} for {id} to generation {gen_id}: {error}"),
         )
         .await;
         self.synthesize_terminal_for_failed_send(&id, InFlightKind::Run)
@@ -1273,6 +1273,41 @@ exit 1
         assert!(output.contains(&done_a), "{output:?}");
         assert!(output.contains(&done_b), "{output:?}");
         assert_eq!(done_codes_for(&output, "old"), [0], "{output:?}");
+    }
+
+    #[tokio::test]
+    async fn draining_generation_receives_resume_run_while_new_work_waits() {
+        let (events_tx, router_task, reader_task) =
+            spawn_router(luchta_test_support::subtasks::subtask_delegate_command()).await;
+        let held = |id: &str| {
+            let command = luchta_test_support::subtasks::HELD_COMMAND;
+            WorkerMessage::Run(WorkerRequest::new(id, command).with_subtasks(true))
+        };
+        let resume = |id: &str| WorkerMessage::ResumeRun { id: id.to_owned() };
+
+        for event in [
+            RouterEvent::Inbound(held("old")),
+            RouterEvent::FileChanged,
+            RouterEvent::Inbound(run_message("new", "build")),
+            // No generation runs this one, so it is dropped.
+            RouterEvent::Inbound(resume("stranger")),
+            RouterEvent::Inbound(resume("old")),
+        ] {
+            events_tx.send(event).await.expect("send event");
+        }
+
+        let output = finish_router(events_tx, router_task, reader_task).await;
+        // As with grants: sent to the replacement or queued, the resume would
+        // leave `old` in flight and `new` pending.
+        assert_eq!(
+            output,
+            [
+                WorkerResponse::run_held("old"),
+                WorkerResponse::run_ready("old"),
+                WorkerResponse::done("old", 0),
+                WorkerResponse::done("new", 0),
+            ]
+        );
     }
 
     /// The draining worker can't take the grant, and it keeps stdout open, so

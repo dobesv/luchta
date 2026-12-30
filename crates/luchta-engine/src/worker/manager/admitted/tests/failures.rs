@@ -1,6 +1,6 @@
 //! Protocol failures (E5): criteria (iv) and (xi).
 
-use super::harness::{is, take_grants, Conn, Rig};
+use super::harness::{is, settle_grants, take_grants, Conn, Rig};
 
 /// After a failure, a task needing the whole budget can still run.
 async fn full_budget_task_runs(rig: &Rig, conn: &mut Conn, max: u32) {
@@ -95,18 +95,34 @@ async fn spawn_with_null_version_is_a_protocol_error() {
 async fn spawn_with_version_zero_is_a_protocol_error() {
     let detail = bad_spawn_version_fails_task_and_retries_sibling(Some("0")).await;
     assert!(
-        detail.contains("subtask protocol version 0; offered 1..=1"),
+        detail.contains("subtask protocol version 0; offered 1..=2"),
         "{detail}"
     );
 }
 
 #[tokio::test]
 async fn spawn_with_unsupported_version_is_a_protocol_error() {
-    let detail = bad_spawn_version_fails_task_and_retries_sibling(Some("2")).await;
+    let detail = bad_spawn_version_fails_task_and_retries_sibling(Some("3")).await;
     assert!(
-        detail.contains("subtask protocol version 2; offered 1..=1"),
+        detail.contains("subtask protocol version 3; offered 1..=2"),
         "{detail}"
     );
+}
+
+/// A version 1 worker answers a version 2 offer at version 1.
+#[tokio::test]
+async fn spawn_at_version_one_is_accepted_under_a_later_offer() {
+    let rig = Rig::new(1);
+    let (parent, mut conn) = rig.start_on_new_worker("parent", 1).await;
+    conn.send_raw_frame(&format!(
+        r#"{{"type":"spawnSubtasks","id":"{}","version":1,"subtasks":[{{"key":"a","weight":1}}]}}"#,
+        parent.id
+    ))
+    .await;
+    settle_grants(&mut conn, &parent.id, 1).await;
+    conn.done(&parent.id, 0).await;
+    parent.succeeds().await;
+    rig.finish_quiet().await;
 }
 
 /// (xi) E5(c) `spawnSubtasks` on a job that was not offered subtasks gets the

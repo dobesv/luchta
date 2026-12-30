@@ -22,7 +22,11 @@ export interface WorkerRequest {
   outputs?: string[];
 }
 
-/** The subtask protocol version this runtime speaks. */
+/**
+ * The subtask protocol version this runtime speaks. Version 2 lets a worker
+ * hold a run (`runHeld`, `runReady`, `resumeRun`); this runtime starts every
+ * run at once, so it stays at version 1. The types cover both.
+ */
 const subtaskProtocolVersion = 1;
 
 /** Whether `request` offers a subtask protocol version this runtime speaks. */
@@ -75,6 +79,8 @@ export interface ResolveTask {
 export type WorkerMessage =
   | ({ type: 'run' } & WorkerRequest)
   | ({ type: 'runSubtask' } & RunSubtask)
+  /** Version 2: the engine holds the run's weight again, so it may start. */
+  | { type: 'resumeRun'; id: string }
   | ({ type: 'resolveTask' } & ResolveTask);
 
 // ResolveResult is serde(transparent) over the tagged ResolveDecision in rust,
@@ -116,7 +122,11 @@ export type WorkerResponse =
       version: number;
       subtasks: SubtaskSpec[];
     }
-  | { type: 'subtaskDone'; id: string; key: string; grant: number };
+  | { type: 'subtaskDone'; id: string; key: string; grant: number }
+  /** Version 2: the run can't start yet, so the engine may lend its weight. */
+  | { type: 'runHeld'; id: string }
+  /** Version 2: the held run can start once `resumeRun` arrives. */
+  | { type: 'runReady'; id: string };
 
 export const log = (
   id: string,

@@ -247,6 +247,12 @@ const drainLines = async (
       case 'resolveTask':
         handlers.handleResolve(message);
         break;
+      case 'resumeRun':
+        // This runtime never sends runHeld, so no run is waiting for this.
+        process.stderr.write(
+          `luchta worker: ignoring resumeRun for ${message.id}: the run isn't held\n`,
+        );
+        break;
       default:
         process.stderr.write(
           `luchta worker: ignoring unknown message type ${JSON.stringify((message as { type?: unknown }).type)}\n`,

@@ -7,8 +7,11 @@ STATE_DIR/plan.json maps run ids (`pkg#task`) to a behaviour object; ids
 without an entry just log `start` and send `done 0`. Keys of a behaviour:
 
 - `wait_event`: event line prefix (see below) to wait for before doing
-  anything else. Every `*_event`/`hold_until`/`fallback_after` value is
-  matched as a line prefix.
+  anything else. Every `*_event`/`held_until`/`hold_until`/
+  `fallback_after` value is matched as a line prefix.
+- `held_until`: log `held`, send `runHeld`, wait for this event, log `ready`,
+  send `runReady`, and log `resumed` once `resumeRun` arrives. The run fails
+  if it wasn't offered subtask protocol version 2 or later.
 - `subtasks`: list of `[key, weight]` to announce with `spawnSubtasks` when the
   run offers subtask protocol version 1 or later (`"subtasks": 1`). Without
   an offer the worker takes its fallback path: it logs `fallback` and runs the
@@ -48,6 +51,7 @@ POLL = 0.02
 STATE_DIR = sys.argv[1]
 OUT_LOCK = threading.Lock()
 LOG_LOCK = threading.Lock()
+# Engine-to-worker frames for each running job: `runSubtask` and `resumeRun`.
 GRANTS = {}
 GRANTS_LOCK = threading.Lock()
 
@@ -132,6 +136,10 @@ def run_job(request):
         finish(job_id, 1)
         return
 
+    if "held_until" in plan and not hold(job_id, plan["held_until"], offered and version >= 2):
+        finish(job_id, 1)
+        return
+
     units = plan.get("subtasks")
     if not units:
         finish(job_id, 0)
@@ -140,6 +148,33 @@ def run_job(request):
         run_subtasks(job_id, plan, units)
     else:
         run_fallback(job_id, plan, units)
+
+
+def hold(job_id, until, offered):
+    """Hold the run until the event `until`, then get its weight back. False
+    when a step went wrong, which fails the run."""
+    if not offered:
+        event(job_id, "hold not offered")
+        return False
+    # Logged before sending, so a run the engine admits on the released weight
+    # always starts after this line.
+    event(job_id, "held")
+    send({"type": "runHeld", "id": job_id})
+    if not wait_event(until):
+        event(job_id, f"timeout waiting for {until}")
+        return False
+    event(job_id, "ready")
+    send({"type": "runReady", "id": job_id})
+    try:
+        frame = GRANTS[job_id].get(timeout=WAIT_LIMIT)
+    except queue.Empty:
+        event(job_id, "timeout waiting for resumeRun")
+        return False
+    if frame["type"] != "resumeRun":
+        event(job_id, f"unexpected {frame['type']} while held")
+        return False
+    event(job_id, "resumed")
+    return True
 
 
 def run_subtasks(job_id, plan, units):
@@ -229,11 +264,11 @@ def main():
             with GRANTS_LOCK:
                 GRANTS[job_id] = queue.Queue()
             threading.Thread(target=run_job, args=(message,), daemon=True).start()
-        elif kind == "runSubtask":
+        elif kind in ("runSubtask", "resumeRun"):
             with GRANTS_LOCK:
                 grants = GRANTS.get(job_id)
             if grants is None:
-                event(job_id, f"grant for unknown job {message.get('key')}")
+                event(job_id, f"{kind} for unknown job")
             else:
                 grants.put(message)
         else:

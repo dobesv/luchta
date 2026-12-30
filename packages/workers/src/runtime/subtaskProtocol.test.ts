@@ -10,9 +10,10 @@ import {
   subtasksOffered,
   type RunSubtask,
   type WorkerRequest,
+  type WorkerResponse,
 } from './protocol.ts';
 
-// The Rust crate's subtask protocol v1 fixtures, read in place: one compact JSON
+// The Rust crate's subtask protocol fixtures, read in place: one compact JSON
 // line plus a trailing newline each.
 const fixtureDir = path.join(
   import.meta.dirname,
@@ -26,7 +27,7 @@ const line = (text: string): string => `${text}\n`;
 
 void test('every fixture re-encodes to its own bytes', () => {
   const names = readdirSync(fixtureDir).filter(name => name.endsWith('.json'));
-  assert.equal(names.length, 7);
+  assert.equal(names.length, 11);
   for (const name of names) {
     const bytes = readFileSync(path.join(fixtureDir, name), 'utf8');
     assert.equal(line(JSON.stringify(JSON.parse(bytes))), bytes, name);
@@ -57,6 +58,11 @@ void test('a later engine offering a higher version still gets version 1', () =>
   const offer = (subtasks: unknown): boolean =>
     subtasksOffered({ id: 'a', command: 'x', subtasks } as WorkerRequest);
   assert.equal(offer(2), true);
+  const versionTwo = parseMessage(fixture('run-request-offer-v2'));
+  assert.equal((versionTwo as WorkerRequest).subtasks, 2);
+  assert.equal(subtasksOffered(versionTwo as WorkerRequest), true);
+  const spawn = spawnSubtasks('pkg#build', []);
+  assert.equal(spawn.type === 'spawnSubtasks' && spawn.version, 1);
   assert.equal(offer(0), false);
   assert.equal(offer(true), false);
   assert.equal(offer(1.5), false);
@@ -71,6 +77,17 @@ void test('runSubtask parses into the grant fields', () => {
     weight: 3,
     grant: 42,
   });
+});
+
+void test('the version 2 held-run frames match their fixtures', () => {
+  assert.deepEqual(parseMessage(fixture('resume-run')), {
+    type: 'resumeRun',
+    id: 'pkg#build',
+  });
+  const held: WorkerResponse = { type: 'runHeld', id: 'pkg#build' };
+  const ready: WorkerResponse = { type: 'runReady', id: 'pkg#build' };
+  assert.equal(line(encodeResponse(held)), fixture('run-held'));
+  assert.equal(line(encodeResponse(ready)), fixture('run-ready'));
 });
 
 void test('spawnSubtasks encodes to the fixture bytes, version included', () => {

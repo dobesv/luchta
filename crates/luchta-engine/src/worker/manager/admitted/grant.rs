@@ -1,5 +1,7 @@
-//! One subtask acquisition: wait on the pressure gate, take the weight, then
-//! hand `runSubtask` to the worker's writer.
+//! The acquisitions an attempt makes while its worker runs: a subtask's weight
+//! (wait on the pressure gate, take the weight, hand `runSubtask` to the
+//! worker's writer) and a held run's own weight (take it, hand over
+//! `resumeRun`).
 
 use std::{
     future::Future,
@@ -40,7 +42,7 @@ fn grant_token_from(counter: &AtomicU64) -> u64 {
 
 pub(super) type GrantFuture = Pin<Box<dyn Future<Output = Grant> + Send>>;
 
-/// Result of one subtask acquisition.
+/// Result of one acquisition.
 pub(super) enum Grant {
     /// Weight granted and `runSubtask` handed to the writer.
     Sent {
@@ -49,6 +51,8 @@ pub(super) enum Grant {
         grant: u64,
         permit: Option<TracedPermit>,
     },
+    /// A held run's weight granted and `resumeRun` handed to the writer.
+    Resumed(TracedPermit),
     /// The worker's writer is gone; treated as a crash.
     WriteFailed,
 }
@@ -63,23 +67,58 @@ pub(super) struct GrantSource {
 }
 
 impl GrantSource {
-    /// Start acquiring `weight` for `key`. `running` counts the attempt's
-    /// dispatched, unsettled subtasks for the gate's progress exception.
-    pub(super) fn acquire(
-        &self,
-        running: watch::Receiver<usize>,
-        key: String,
-        weight: u32,
-    ) -> GrantFuture {
-        let ctx = GrantContext {
-            source: self.clone(),
-            running,
-        };
-        Box::pin(ctx.run(key, weight))
+    /// Trace `event` for this task and attempt.
+    pub(super) fn emit(&self, event: &str, extra: serde_json::Value) {
+        self.budget.trace.emit(event, self.trace_fields(extra));
+    }
+
+    /// The task/attempt identity of a trace event, merged with `extra`.
+    fn trace_fields(&self, mut extra: serde_json::Value) -> serde_json::Value {
+        extra["task"] = json!(self.budget.task);
+        extra["attempt"] = json!(self.attempt);
+        extra
     }
 }
 
-/// An acquisition's owned state, so its future is `'static`.
+/// Hand `message` to the worker's writer; `false` when it is gone.
+async fn send(writer_tx: &SharedWriterTx, message: WorkerMessage) -> bool {
+    let sender: Option<mpsc::Sender<WorkerMessage>> = writer_tx.lock().await.clone();
+    let Some(sender) = sender else {
+        return false;
+    };
+    sender.send(message).await.is_ok()
+}
+
+/// Start acquiring `weight` for `key`. `running` counts the attempt's
+/// dispatched, unsettled subtasks for the gate's progress exception.
+pub(super) fn acquire_subtask(
+    source: GrantSource,
+    running: watch::Receiver<usize>,
+    key: String,
+    weight: u32,
+) -> GrantFuture {
+    Box::pin(GrantContext { source, running }.run(key, weight))
+}
+
+/// Start taking a held run's own `weight` back. It queues like the run's
+/// first acquisition did, without the pressure gate: the gate only delays
+/// extra subtasks.
+pub(super) fn resume_run(source: GrantSource, weight: u32) -> GrantFuture {
+    Box::pin(async move {
+        let acquired = source.budget.acquire_parent(source.attempt, weight).await;
+        let Ok(permit) = acquired else {
+            return Grant::WriteFailed;
+        };
+        let id = source.job_id.to_string();
+        if !send(&source.writer_tx, WorkerMessage::ResumeRun { id }).await {
+            return Grant::WriteFailed;
+        }
+        source.emit("run_resumed", json!({}));
+        Grant::Resumed(permit)
+    })
+}
+
+/// A subtask acquisition's owned state, so its future is `'static`.
 struct GrantContext {
     source: GrantSource,
     running: watch::Receiver<usize>,
@@ -104,19 +143,16 @@ impl GrantContext {
             }
         };
         let grant = issue_grant_token();
-        if !self.send_run_subtask(&key, weight, grant).await {
+        let job_id = self.source.job_id.to_string();
+        let message = WorkerMessage::RunSubtask(RunSubtask::new(job_id, &*key, weight, grant));
+        if !send(&self.source.writer_tx, message).await {
             return Grant::WriteFailed;
         }
-        let fields = self.trace_fields(json!({ "key": key, "weight": weight, "grant": grant }));
-        self.source.budget.trace.emit("subtask_dispatched", fields);
+        self.source.emit(
+            "subtask_dispatched",
+            json!({ "key": key, "weight": weight, "grant": grant }),
+        );
         Grant::Sent { key, grant, permit }
-    }
-
-    /// The task/attempt identity of a trace event, merged with `extra`.
-    fn trace_fields(&self, mut extra: serde_json::Value) -> serde_json::Value {
-        extra["task"] = json!(self.source.budget.task);
-        extra["attempt"] = json!(self.source.attempt);
-        extra
     }
 
     /// Waits at the memory-pressure gate. Tracing uses `would_hold`'s pressure
@@ -125,21 +161,10 @@ impl GrantContext {
         let gate = &self.source.budget.gate;
         let fields = gate
             .would_hold(*self.running.borrow())
-            .then(|| self.trace_fields(json!({})));
+            .then(|| self.source.trace_fields(json!({})));
         let mut span = GateWaitSpan::begin_wait(&self.source.budget.trace, fields);
         let pass = gate.pass(&mut self.running).await;
         span.close(gate_wait_reason(pass));
-    }
-
-    async fn send_run_subtask(&self, key: &str, weight: u32, grant: u64) -> bool {
-        let writer_tx = &self.source.writer_tx;
-        let sender: Option<mpsc::Sender<WorkerMessage>> = writer_tx.lock().await.clone();
-        let Some(sender) = sender else {
-            return false;
-        };
-        let job_id = self.source.job_id.to_string();
-        let message = WorkerMessage::RunSubtask(RunSubtask::new(job_id, key, weight, grant));
-        sender.send(message).await.is_ok()
     }
 }
 
@@ -211,6 +236,81 @@ mod token_tests {
         for _ in 0..3 {
             let token = grant_token_from(&counter);
             assert!((1..=MAX_SUBTASK_GRANT).contains(&token), "token {token}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod resume_tests {
+    use tokio::sync::Semaphore;
+
+    use super::*;
+    use crate::admission::AdmissionGate;
+
+    /// Trace output the test can read back.
+    #[derive(Clone, Default)]
+    struct TraceLines(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl TraceLines {
+        fn text(&self) -> String {
+            String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+        }
+    }
+
+    impl std::io::Write for TraceLines {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().write(buf)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn source(writer: Option<mpsc::Sender<WorkerMessage>>) -> (GrantSource, TraceLines) {
+        let lines = TraceLines::default();
+        let budget = JobBudget {
+            semaphore: Arc::new(Semaphore::new(4)),
+            max_weight: 4,
+            gate: AdmissionGate::open(),
+            trace: SchedTrace::from_writer(Box::new(lines.clone())),
+            task: "a#b".to_owned(),
+        };
+        let source = GrantSource {
+            budget: Arc::new(budget),
+            attempt: 1,
+            job_id: "a#b".into(),
+            writer_tx: Arc::new(tokio::sync::Mutex::new(writer)),
+        };
+        (source, lines)
+    }
+
+    #[tokio::test]
+    async fn resume_takes_the_weight_before_sending_resume_run() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let (source, trace) = source(Some(tx));
+        let Grant::Resumed(_permit) = resume_run(source.clone(), 3).await else {
+            panic!("expected the run to resume");
+        };
+        assert_eq!(source.budget.semaphore.available_permits(), 1);
+        let sent = rx.recv().await.expect("resumeRun sent");
+        assert_eq!((sent.kind(), sent.id()), ("resumeRun", "a#b"));
+        assert!(trace.text().contains("run_resumed"), "{}", trace.text());
+    }
+
+    #[tokio::test]
+    async fn failed_resume_write_is_reported_and_returns_the_weight() {
+        let (closed, _) = mpsc::channel(1);
+        for writer in [None, Some(closed)] {
+            let (source, trace) = source(writer);
+            assert!(matches!(
+                resume_run(source.clone(), 3).await,
+                Grant::WriteFailed
+            ));
+            assert_eq!(source.budget.semaphore.available_permits(), 4);
+            let trace = trace.text();
+            assert!(trace.contains("acquire_granted"), "{trace}");
+            assert!(!trace.contains("run_resumed"), "{trace}");
         }
     }
 }

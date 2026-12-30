@@ -96,6 +96,13 @@ impl Conn {
         }
     }
 
+    pub(crate) async fn expect_resume(&mut self, id: &str) {
+        match self.recv().await {
+            Some(WorkerMessage::ResumeRun { id: resumed }) if resumed == id => {}
+            other => panic!("expected resumeRun for {id}, got {other:?}"),
+        }
+    }
+
     pub(crate) async fn expect_closed(&mut self) {
         if let Some(frame) = self.recv().await {
             panic!("expected worker to be terminated, got {frame:?}");
@@ -141,6 +148,14 @@ impl Conn {
             grant,
         })
         .await;
+    }
+
+    pub(crate) async fn held(&mut self, id: &str) {
+        self.send(WorkerResponse::run_held(id)).await;
+    }
+
+    pub(crate) async fn ready(&mut self, id: &str) {
+        self.send(WorkerResponse::run_ready(id)).await;
     }
 
     pub(crate) async fn done(&mut self, id: &str, exit_code: i32) {
@@ -205,19 +220,19 @@ impl RecorderState {
     }
 
     fn request_violation(&self, task: &str, attempt: u64, subtask: bool) -> Option<&'static str> {
-        let second_pending = || {
-            self.waiting
-                .values()
-                .any(|(t, a, s)| *s && t == task && *a == attempt)
-        };
-        let parent_held = || self.held.values().any(|(t, s, _)| !*s && t == task);
-        if subtask && second_pending() {
-            Some("second pending subtask acquisition")
-        } else if !subtask && parent_held() {
-            Some("parent weight charged twice")
-        } else {
-            None
+        // Parent acquisitions count across attempts: a retry must not queue
+        // for the weight while the crashed attempt is still waiting for it.
+        let pending = self
+            .waiting
+            .values()
+            .any(|(t, a, s)| t == task && *s == subtask && (!subtask || *a == attempt));
+        if subtask {
+            return pending.then_some("second pending subtask acquisition");
         }
+        if self.held.values().any(|(t, s, _)| !*s && t == task) {
+            return Some("parent weight charged twice");
+        }
+        pending.then_some("second pending parent acquisition")
     }
 
     fn check_conservation(&mut self, event: &Value, semaphore: &Semaphore, max: u64) {

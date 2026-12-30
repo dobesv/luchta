@@ -13,7 +13,7 @@ Luchta is a Cargo workspace with the following crate layout:
 - `crates/luchta-engine`: Graph logic and execution engine.
 - `crates/luchta-cli`: CLI interface, configuration, `--since` selection, and task cache/watch orchestration. See `crates/luchta-cli/AGENTS.md` for `--since` base-ref closure and fail-closed rules.
 - `crates/luchta-cache`: Filesystem-backed build cache, hashing, and skip logic (`thiserror`, filesystem records, no embedded DB). See `crates/luchta-cache/AGENTS.md` for shared-cache sharding, GC/writer concurrency, and schema-version rules.
-- `crates/luchta-worker`: Worker JSONL protocol, SDK runtime, and delegate proxy helpers. See `crates/luchta-worker/AGENTS.md` for subtask protocol v1 invariants, forwarder offer clamping, watcher paused-time stdout tests, and subtask E2E conventions.
+- `crates/luchta-worker`: Worker JSONL protocol, SDK runtime, and delegate proxy helpers. See `crates/luchta-worker/AGENTS.md` for subtask protocol invariants, forwarder offer clamping, watcher paused-time stdout tests, and subtask E2E conventions.
 - `crates/luchta-yarn-env`: Computes the environment Yarn Berry injects when running a script (bin shims, `NODE_OPTIONS`, `npm_*`) from the PnP manifest via the `pnp` crate; `luchta-yarn-worker` uses it for direct execution. Its `test-fixture` feature exposes `PnpFixture`, a synthetic PnP project builder for other crates' tests.
 - `packages/workers`: The TypeScript worker runtime, an npm package published as
   `@dobesv/luchta-workers` and not part of the Cargo workspace. See
@@ -26,14 +26,17 @@ Luchta is a Cargo workspace with the following crate layout:
 Agents must respect these fundamental design choices:
 - **Runtime:** Uses `tokio` for async I/O-bound process spawning. **Rayon is explicitly excluded** from Luchta's own code. Dependencies may run their own rayon pools internally (tsrs's type checkers do); that's fine, don't "fix" it.
 - **Concurrency Model:** Implements **weight-based concurrency** using `tokio::sync::Semaphore::acquire_many_owned(weight)`.
-  Worker subtasks (protocol v1, see the README's Worker subtasks section) don't
+  Worker subtasks (see the README's Worker subtasks section) don't
   change that: each subtask is a plain FIFO `acquire_many_owned` on the same
   semaphore, made on behalf of a running parent task. The parent drops its own
   permit on its first non-empty `spawnSubtasks`, and each attempt has at most one subtask
   acquisition waiting, so nothing holds weight while it waits for more and a
   flood of subtasks can't queue ahead of tasks that become ready later.
+  A held run (subtask protocol version 2) follows the same rule: `runHeld`
+  drops the parent permit, and `runReady` makes one plain FIFO acquisition of
+  the full weight, with nothing held until it succeeds.
   Subtasks are not task-graph nodes; don't add a separate allocator or loan
-  pool for them (`luchta-engine/src/admission.rs`, `worker/manager/admitted.rs`).
+  pool for them (`luchta-engine/src/admission.rs`, `worker/manager/admitted.rs` and its submodules).
 - **Graph Logic:** Uses `petgraph::DiGraph` and `petgraph::algo::toposort` for cycle detection.
 - **Dual-Graph Separation:** Maintains separate **Package Graph** (package topology) and **Task Graph** (task execution units).
 - **Lockfile Abstraction:** All lockfile interactions must go through the `Lockfile` trait.

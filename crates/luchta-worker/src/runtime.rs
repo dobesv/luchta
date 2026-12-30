@@ -504,6 +504,11 @@ fn spawn_request<W: Worker>(
             spawn_resolve(resolve, Arc::clone(&serve.worker), &serve.writer, jobs)
         }
         WorkerMessage::RunSubtask(grant) => route_subtask_grant(grant, &serve.subtasks),
+        // This runtime starts every run at once and never sends `runHeld`, so
+        // no job is waiting for this.
+        WorkerMessage::ResumeRun { id } => {
+            eprintln!("ignoring resumeRun for job {id}: the job isn't held");
+        }
     }
 }
 
@@ -1388,6 +1393,39 @@ mod tests {
                 WorkerResponse::subtask_done(&RunSubtask::new("parent", "a", 1, MAX_SUBTASK_GRANT)),
                 WorkerResponse::done("parent", 0),
             ]
+        );
+        drop(requests);
+        server.await.expect("join").expect("worker exits cleanly");
+    }
+
+    #[tokio::test]
+    async fn version_one_offer_is_answered_at_version_one_and_resume_is_ignored() {
+        let (mut requests, mut responses, server) = serve_subtask_worker();
+        let mut request = WorkerRequest::new("parent", "ignored");
+        request.subtasks = Some(1);
+        send_message(&mut requests, request.into()).await;
+        assert_eq!(
+            next_response(&mut responses).await,
+            WorkerResponse::spawn_subtasks_at(
+                "parent",
+                1,
+                [SubtaskSpec::new("a", 1), SubtaskSpec::new("b", 2)]
+            )
+        );
+
+        let resume = WorkerMessage::ResumeRun {
+            id: "parent".to_owned(),
+        };
+        send_message(&mut requests, resume).await;
+        let grant = RunSubtask::new("parent", "a", 1, 1);
+        send_message(&mut requests, WorkerMessage::RunSubtask(grant.clone())).await;
+        assert_eq!(
+            next_response(&mut responses).await,
+            WorkerResponse::log("parent", LogStream::Stdout, "ran a at 1")
+        );
+        assert_eq!(
+            next_response(&mut responses).await,
+            WorkerResponse::subtask_done(&grant)
         );
         drop(requests);
         server.await.expect("join").expect("worker exits cleanly");

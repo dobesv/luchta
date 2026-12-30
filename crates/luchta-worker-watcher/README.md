@@ -26,9 +26,10 @@ delegate version at a time:
 2. **Idle restart**: If the current delegate has no jobs in flight, it is shut
    down and a new generation starts at once.
 3. **Draining**: Otherwise the current delegate drains: it finishes its
-   in-flight jobs, and `runSubtask` grants for those jobs still go to it. New
-   `run` and `resolve` requests are held in the watcher meanwhile. Further
-   file changes during a drain are folded into the restart already under way.
+   in-flight jobs, and `runSubtask` grants and `resumeRun` for those jobs
+   still go to it. New `run` and `resolve` requests are held in the watcher
+   meanwhile. Further file changes during a drain are folded into the restart
+   already under way.
 4. **Replacement**: When the draining delegate has no jobs left (or exits),
    it is shut down, the new generation starts and the held requests are sent
    to it in order.
@@ -77,15 +78,15 @@ its own `done`:
 - Output still in the OS pipe, or written after that point, is lost.
 - The failure is reported once the router takes events again; it can't
   overtake the delegate's earlier responses.
-- A `runSubtask` grant that can't be written after such a failure doesn't
-  fail its parent on the spot: the parent ends with the generation, so a
-  `done` the delegate wrote first still wins. The same holds during
-  shutdown, when the watcher has closed the delegate's stdin itself: the
-  parent ends with the delegate's own `done`, or with `done(1)` about 4 s
-  after shutdown began (the 3 s grace plus the 1 s output drain). Any other
-  error writing a grant (it can't be serialized, or the stdin channel's lock
-  is poisoned) fails the parent with `done(1)` right away, since nothing else
-  would end it.
+- A `runSubtask` grant or `resumeRun` that can't be written after such a
+  failure doesn't fail its run on the spot: the run ends with the generation,
+  so a `done` the delegate wrote first still wins. The same holds during
+  shutdown, when the watcher has closed the delegate's stdin itself: the run
+  ends with the delegate's own `done`, or with `done(1)` about 4 s after
+  shutdown began (the 3 s grace plus the 1 s output drain). Any other error
+  writing either frame (it can't be serialized, or the stdin channel's lock is
+  poisoned) fails the run with `done(1)` right away, since nothing else would
+  end it.
 
 When a delegate is shut down while nobody reads its stdout, its stdout reader
 gets 1 s to finish and is then aborted; that abort is logged to stderr too.
@@ -94,7 +95,7 @@ gets 1 s to finish and is then aborted; that abort is logged to stderr too.
 
 When a watched file changes, the old delegate drains: it finishes its
 in-flight jobs while new `run` requests wait in the watcher until it exits.
-`runSubtask` grants for a draining job still go to the old delegate. The
+`runSubtask` grants and `resumeRun` for a draining job still go to the old delegate. The
 engine doesn't know the watcher is holding a `run`, so that task already holds
 its weight.
 
