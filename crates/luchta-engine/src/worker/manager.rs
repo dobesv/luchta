@@ -3,6 +3,19 @@ use std::{collections::HashMap, io, time::Duration};
 #[cfg(unix)]
 const CRASH_DETAIL_WAIT_TIMEOUT: Duration = Duration::from_millis(250);
 
+/// Environment variable the CLI reads for [`WorkerManager::with_resolve_timeout`].
+pub const RESOLVE_TIMEOUT_ENV: &str = "LUCHTA_RESOLVE_TIMEOUT_SECS";
+
+/// Default for [`WorkerManager::with_resolve_timeout`]. Twice the slowest reply
+/// of a bundled worker: `luchta-command-filter` gives its predicate and its
+/// delegate 30 seconds each.
+pub const DEFAULT_RESOLVE_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// How long a worker may stay silent before a waiting resolve request prints a
+/// warning.
+#[cfg(unix)]
+const RESOLVE_WARNING_DELAY: Duration = Duration::from_secs(10);
+
 #[cfg(unix)]
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -15,13 +28,18 @@ use luchta_worker::WorkerDonePayload;
 use tokio::sync::{mpsc, Mutex};
 
 use crate::sched_trace::{IoCounters, IoTotals};
-use crate::worker::protocol::{ResolveResult, ResolveTask, WorkerRequest};
+use crate::worker::protocol::WorkerRequest;
 #[cfg(unix)]
 use crate::worker::{
     io_tasks::ReaperContext,
-    protocol::{LogStream, WorkerMessage, WorkerResponse},
+    protocol::{WorkerMessage, WorkerResponse},
 };
-use crate::{ExecutionLogSink, TaskResolver};
+use crate::ExecutionLogSink;
+#[cfg(not(unix))]
+use crate::{
+    worker::protocol::{ResolveResult, ResolveTask},
+    TaskResolver,
+};
 // `CollectedReport` is only referenced from the `#[cfg(unix)]` worker
 // implementation, so gate the import to avoid an unused-import error on
 // non-unix targets (e.g. Windows CI).
@@ -52,6 +70,19 @@ pub enum WorkerError {
         id: String,
         detail: String,
     },
+    #[error(
+        "worker '{worker}' did not answer the resolve request for task '{id}': \
+         it sent nothing for {}s, so it was stopped. \
+         Set {RESOLVE_TIMEOUT_ENV} to allow more time.\n{detail}",
+        .limit.as_secs_f64()
+    )]
+    ResolveTimeout {
+        worker: String,
+        id: String,
+        limit: Duration,
+        /// The worker's command and the end of its stderr.
+        detail: String,
+    },
     #[error("resident workers are only supported on Unix (worker '{worker}', job '{id}')")]
     Unsupported { worker: String, id: String },
 }
@@ -63,6 +94,7 @@ use super::{
         collect_worker_handles, print_log_line, spawn_reader_task, spawn_reaper_task,
         spawn_stderr_task, spawn_writer_task, LogLineContext, ReaderContext,
     },
+    reply_clock::ReplyClock,
     spawn::spawn_worker_process,
 };
 
@@ -77,9 +109,12 @@ pub struct WorkerManager {
     prefix_width: usize,
     workspace_root: std::path::PathBuf,
     io: Arc<IoCounters>,
+    resolve_timeout: Duration,
+    resolve_warning_delay: Duration,
 }
 
 #[cfg(unix)]
+// qual:allow(dry, boilerplate) reason: "three setters don't justify a builder dependency"
 impl WorkerManager {
     pub fn new(definitions: HashMap<String, WorkerDefinition>) -> Self {
         Self::with_shutdown_timeout(definitions, Duration::from_secs(5))
@@ -98,6 +133,8 @@ impl WorkerManager {
             prefix_width: 0,
             workspace_root: std::path::PathBuf::new(),
             io: Arc::new(IoCounters::default()),
+            resolve_timeout: DEFAULT_RESOLVE_TIMEOUT,
+            resolve_warning_delay: RESOLVE_WARNING_DELAY,
         }
     }
 
@@ -117,27 +154,42 @@ impl WorkerManager {
         self
     }
 
-    /// Spawns (or reuses) the worker, registers a job channel keyed by the
-    /// message's id, and sends the message. Returns the worker handle, the job
-    /// id, and the receiver for that job's responses. On any failure the job is
-    /// removed and a `Crashed` error returned. Shared by `run_job` /
-    /// `resolve_task`, which differ only in how they consume the responses.
-    async fn dispatch_message(
+    /// How long a worker may go without sending any protocol message while a
+    /// resolve request waits on it. After that the worker is killed and the
+    /// request fails. `run` jobs have no limit.
+    pub fn with_resolve_timeout(mut self, limit: Duration) -> Self {
+        self.resolve_timeout = limit;
+        self
+    }
+
+    /// Spawns (or reuses) the worker that will handle job `job_id`.
+    async fn worker_for_job(
         &self,
         worker_name: &str,
-        message: WorkerMessage,
-    ) -> Result<(Arc<WorkerHandle>, String, mpsc::Receiver<WorkerResponse>), WorkerError> {
-        let job_id = message.id().to_owned();
-
+        job_id: &str,
+    ) -> Result<Arc<WorkerHandle>, WorkerError> {
         // Once a shutdown is underway, refuse to start new work. Without this a
         // run interrupted mid-flight could spawn a fresh worker for a queued
         // task (e.g. under a concurrency limit), leaving an orphaned worker
         // that shutdown never sees.
         if self.is_shutdown.load(Ordering::SeqCst) {
-            return Err(self.crashed_error(worker_name, &job_id, None));
+            return Err(self.crashed_error(worker_name, job_id, None));
         }
 
-        let handle = self.get_or_spawn(worker_name).await?;
+        self.get_or_spawn(worker_name).await
+    }
+
+    /// Registers a job channel keyed by the message's id and sends the message.
+    /// Returns the job id and the receiver for that job's responses. On any
+    /// failure the job is removed and a `Crashed` error returned. Waits for as
+    /// long as the worker leaves its request queue full.
+    async fn dispatch_message(
+        &self,
+        worker_name: &str,
+        handle: &Arc<WorkerHandle>,
+        message: WorkerMessage,
+    ) -> Result<(String, mpsc::Receiver<WorkerResponse>), WorkerError> {
+        let job_id = message.id().to_owned();
         let (tx, rx) = mpsc::channel(64);
 
         {
@@ -150,18 +202,18 @@ impl WorkerManager {
             match writer_tx.as_ref() {
                 Some(writer_tx) => writer_tx.clone(),
                 None => {
-                    self.remove_job(&handle, &job_id).await;
-                    return Err(self.crashed_error_for(worker_name, &handle, &job_id).await);
+                    self.remove_job(handle, &job_id).await;
+                    return Err(self.crashed_error_for(worker_name, handle, &job_id).await);
                 }
             }
         };
 
         if writer_tx.send(message).await.is_err() {
-            self.remove_job(&handle, &job_id).await;
-            return Err(self.crashed_error_for(worker_name, &handle, &job_id).await);
+            self.remove_job(handle, &job_id).await;
+            return Err(self.crashed_error_for(worker_name, handle, &job_id).await);
         }
 
-        Ok((handle, job_id, rx))
+        Ok((job_id, rx))
     }
 
     /// Sends `message` to the worker and drains the job's response channel —
@@ -170,25 +222,24 @@ impl WorkerManager {
     /// (e.g. a `Done` for a resolve job, or a `Resolved` for a run job, from a
     /// buggy or version-skewed worker) is a protocol error and fails fast rather
     /// than looping forever. Returns `Crashed` if the channel closes before a
-    /// terminal arrives. This is the single round-trip primitive shared by
-    /// `run_job` and `resolve_task`; they differ only in the message sent and
-    /// the response they select.
-    async fn round_trip<T>(
+    /// terminal arrives.
+    ///
+    /// Waits as long as the worker process lives, which is what `run_job` wants.
+    /// `resolve_once` puts a time limit around it by dropping this future.
+    async fn exchange<T>(
         &self,
         worker_name: &str,
+        handle: &Arc<WorkerHandle>,
         message: WorkerMessage,
-        mut on_log: impl FnMut(&str, LogStream, &str),
         sink: Option<&ExecutionLogSink>,
         mut select: impl FnMut(WorkerResponse) -> Option<T>,
     ) -> Result<T, WorkerError> {
-        let (handle, job_id, mut rx) = self.dispatch_message(worker_name, message).await?;
+        let (job_id, mut rx) = self.dispatch_message(worker_name, handle, message).await?;
 
         let outcome = loop {
-            let response = rx.recv().await;
-            if let Some(WorkerResponse::Log { stream, line, .. }) = &response {
-                on_log(&job_id, *stream, line);
-            }
-            match response
+            match rx
+                .recv()
+                .await
                 .map(|response| self.consume_stream_frame(worker_name, &job_id, sink, response))
             {
                 Some(None) => {}
@@ -205,11 +256,11 @@ impl WorkerManager {
                         }
                     }
                 }
-                None => break Err(self.crashed_error_for(worker_name, &handle, &job_id).await),
+                None => break Err(self.crashed_error_for(worker_name, handle, &job_id).await),
             }
         };
 
-        self.finish_job(&handle, &job_id, sink).await;
+        self.finish_job(handle, &job_id, sink).await;
         outcome
     }
 
@@ -267,37 +318,26 @@ impl WorkerManager {
         }
     }
 
-    async fn round_trip_retry_once_on_crash<T, F>(
+    /// Whether to send a job again after its first attempt: yes, once, if the
+    /// worker crashed. Prints a warning when it says yes.
+    fn should_retry<T>(
         &self,
-        worker_name: &str,
-        first_message: WorkerMessage,
-        retry_message: WorkerMessage,
+        outcome: &Result<T, WorkerError>,
         sink: Option<&ExecutionLogSink>,
-        select: F,
-    ) -> Result<T, WorkerError>
-    where
-        F: Fn(WorkerResponse) -> Option<T> + Copy,
-    {
-        match self
-            .round_trip(worker_name, first_message, |_, _, _| {}, sink, select)
-            .await
-        {
-            // A crash mid-run is retried once. But a channel close observed
-            // while the manager is shutting down is not a real crash — the
-            // worker was intentionally killed during teardown — so suppress the
-            // warning and the retry and surface the error as-is.
-            Err(WorkerError::Crashed { worker, id, .. })
-                if !self.is_shutdown.load(Ordering::SeqCst) =>
-            {
-                write_diagnostic(
-                    sink,
-                    &format!("warning: worker '{worker}' crashed during job '{id}', retrying once"),
-                );
-                self.round_trip(worker_name, retry_message, |_, _, _| {}, sink, select)
-                    .await
-            }
-            other => other,
+    ) -> bool {
+        // A channel close observed during manager shutdown is teardown, not a
+        // crash; surface it without a retry.
+        let Err(WorkerError::Crashed { worker, id, .. }) = outcome else {
+            return false;
+        };
+        if self.is_shutdown() {
+            return false;
         }
+        write_diagnostic(
+            sink,
+            &format!("warning: worker '{worker}' crashed during job '{id}', retrying once"),
+        );
+        true
     }
 
     pub async fn run_job(
@@ -307,13 +347,25 @@ impl WorkerManager {
         sink: Option<&ExecutionLogSink>,
     ) -> Result<WorkerDonePayload, WorkerError> {
         request.progress = sink.is_some();
-        let retry_request = request.clone();
+        let first = self.run_once(worker_name, request.clone(), sink).await;
+        if !self.should_retry(&first, sink) {
+            return first;
+        }
+        self.run_once(worker_name, request, sink).await
+    }
 
-        // Terminal response is `Done`; logs are streamed, other responses ignored.
-        self.round_trip_retry_once_on_crash(
+    async fn run_once(
+        &self,
+        worker_name: &str,
+        request: WorkerRequest,
+        sink: Option<&ExecutionLogSink>,
+    ) -> Result<WorkerDonePayload, WorkerError> {
+        let handle = self.worker_for_job(worker_name, &request.id).await?;
+        // The terminal response is `Done`; logs are streamed.
+        self.exchange(
             worker_name,
+            &handle,
             WorkerMessage::Run(request),
-            WorkerMessage::Run(retry_request),
             sink,
             WorkerResponse::into_done,
         )
@@ -429,12 +481,14 @@ impl WorkerManager {
         let writer_tx = Arc::new(Mutex::new(Some(writer_sender)));
         let is_shutdown = Arc::new(AtomicBool::new(false));
         let crash_state = new_crash_state(&definition.command);
+        let reply_clock = Arc::new(ReplyClock::new());
 
         let reader_task = spawn_reader_task(
             ReaderContext {
                 jobs: Arc::clone(&jobs),
                 is_shutdown: Arc::clone(&is_shutdown),
                 crash_state: Arc::clone(&crash_state),
+                reply_clock: Arc::clone(&reply_clock),
             },
             stdout,
             Arc::clone(&self.io),
@@ -463,19 +517,9 @@ impl WorkerManager {
             reaper_task: Mutex::new(None),
             is_shutdown,
             crash_state,
+            reply_clock,
         });
-        let reaper_task = spawn_reaper_task(ReaperContext {
-            worker: worker_name.to_owned(),
-            workers: Arc::clone(&self.workers),
-            handle: Arc::downgrade(&handle),
-            child: Arc::clone(&handle.child),
-            exit_notify: Arc::clone(&handle.exit_notify),
-            exited: Arc::clone(&handle.exited),
-            writer_tx: Arc::clone(&handle.writer_tx),
-            jobs: Arc::clone(&handle.jobs),
-            is_shutdown: Arc::clone(&handle.is_shutdown),
-            crash_state: Arc::clone(&handle.crash_state),
-        });
+        let reaper_task = spawn_reaper_task(self.reaper_context(worker_name, &handle));
         *handle.reaper_task.lock().await = Some(reaper_task);
 
         // Return the same `Arc` the reaper holds a `Weak` to, so the registry
@@ -483,6 +527,21 @@ impl WorkerManager {
         // fresh `Arc` here would orphan the reaper's `Weak` (it could never
         // upgrade), silently disabling reaper-side eviction.
         Ok(handle)
+    }
+
+    fn reaper_context(&self, worker_name: &str, handle: &Arc<WorkerHandle>) -> ReaperContext {
+        ReaperContext {
+            worker: worker_name.to_owned(),
+            workers: Arc::clone(&self.workers),
+            handle: Arc::downgrade(handle),
+            child: Arc::clone(&handle.child),
+            exit_notify: Arc::clone(&handle.exit_notify),
+            exited: Arc::clone(&handle.exited),
+            writer_tx: Arc::clone(&handle.writer_tx),
+            jobs: Arc::clone(&handle.jobs),
+            is_shutdown: Arc::clone(&handle.is_shutdown),
+            crash_state: Arc::clone(&handle.crash_state),
+        }
     }
 
     fn crashed_error(
@@ -584,6 +643,8 @@ impl Drop for WorkerManager {
 
 #[cfg(unix)]
 mod admitted;
+#[cfg(unix)]
+mod resolve;
 
 #[cfg(all(test, unix))]
 mod tests;
@@ -596,9 +657,11 @@ pub struct WorkerManager {
     prefix_width: usize,
     workspace_root: std::path::PathBuf,
     io: std::sync::Arc<IoCounters>,
+    resolve_timeout: Duration,
 }
 
 #[cfg(not(unix))]
+// qual:allow(dry, boilerplate) reason: "three setters don't justify a builder dependency"
 impl WorkerManager {
     pub fn new(definitions: HashMap<String, WorkerDefinition>) -> Self {
         Self::with_shutdown_timeout(definitions, Duration::from_secs(5))
@@ -614,6 +677,7 @@ impl WorkerManager {
             prefix_width: 0,
             workspace_root: std::path::PathBuf::new(),
             io: std::sync::Arc::new(IoCounters::default()),
+            resolve_timeout: DEFAULT_RESOLVE_TIMEOUT,
         }
     }
 
@@ -627,6 +691,12 @@ impl WorkerManager {
         self
     }
 
+    /// Has no effect: no workers run on this platform.
+    pub fn with_resolve_timeout(mut self, limit: Duration) -> Self {
+        self.resolve_timeout = limit;
+        self
+    }
+
     fn unsupported<T>(&self, worker_name: &str, id: String) -> Result<T, WorkerError> {
         let _ = (
             &self.definitions,
@@ -634,6 +704,7 @@ impl WorkerManager {
             self.prefix_width,
             &self.workspace_root,
             &self.io,
+            self.resolve_timeout,
         );
         Err(WorkerError::Unsupported {
             worker: worker_name.to_owned(),
@@ -670,25 +741,6 @@ impl WorkerManager {
     pub async fn shutdown(&self) {}
 
     pub async fn shutdown_immediate(&self) {}
-}
-
-#[cfg(unix)]
-impl TaskResolver for WorkerManager {
-    /// Resolves a task by sending a `ResolveTask` to its worker and awaiting the
-    /// single `Resolved` decision (logs are streamed; other responses ignored).
-    async fn resolve(&self, worker: &str, request: ResolveTask) -> Result<ResolveResult, String> {
-        let retry_request = request.clone();
-
-        self.round_trip_retry_once_on_crash(
-            worker,
-            WorkerMessage::ResolveTask(request),
-            WorkerMessage::ResolveTask(retry_request),
-            None,
-            WorkerResponse::into_resolve_result,
-        )
-        .await
-        .map_err(|error| error.to_string())
-    }
 }
 
 #[cfg(not(unix))]

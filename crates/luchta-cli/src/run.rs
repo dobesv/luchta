@@ -277,7 +277,8 @@ pub async fn prepare_workspace(
 
     let worker_manager = Arc::new(
         WorkerManager::new(config.workers.clone())
-            .with_workspace_root(workspace_root.to_path_buf()),
+            .with_workspace_root(workspace_root.to_path_buf())
+            .with_resolve_timeout(crate::config::worker_resolve_timeout()),
     );
     let resolve_info = PackageResolveInfo::map_from_packages_with_root(&packages, workspace_root);
     let (task_graph, pruned) = TaskGraph::build_resolved(

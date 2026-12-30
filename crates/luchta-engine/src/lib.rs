@@ -25,7 +25,9 @@ pub use task_graph::{
     TaskValidationDiagnostic, TaskValidationReason, ROOT_PACKAGE_NAME,
 };
 pub use walker::{CompletionSignal, ReadyTaskMessage, Walker};
-pub use worker::manager::{WorkerError, WorkerManager};
+pub use worker::manager::{
+    WorkerError, WorkerManager, DEFAULT_RESOLVE_TIMEOUT, RESOLVE_TIMEOUT_ENV,
+};
 
 #[derive(Debug, Error)]
 pub enum EngineError {

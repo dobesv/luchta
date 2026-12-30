@@ -10,6 +10,7 @@ use std::{
     time::Duration,
 };
 
+use luchta_engine::{DEFAULT_RESOLVE_TIMEOUT, RESOLVE_TIMEOUT_ENV};
 use miette::{bail, miette, Context, IntoDiagnostic, Result};
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -323,25 +324,35 @@ fn configure_config_script_command(command: &mut Command, workspace_root: &Path)
 }
 
 fn config_timeout() -> Duration {
-    resolve_timeout(env::var(CONFIG_TIMEOUT_ENV_VAR).ok())
+    timeout_from_env(CONFIG_TIMEOUT_ENV_VAR, DEFAULT_CONFIG_TIMEOUT)
 }
 
-/// Resolve the config-script timeout from a raw `LUCHTA_CONFIG_TIMEOUT_SECS` value.
+/// How long a worker may stay silent while a task waits to be resolved, from
+/// `LUCHTA_RESOLVE_TIMEOUT_SECS`.
+pub fn worker_resolve_timeout() -> Duration {
+    timeout_from_env(RESOLVE_TIMEOUT_ENV, DEFAULT_RESOLVE_TIMEOUT)
+}
+
+fn timeout_from_env(name: &str, default: Duration) -> Duration {
+    parse_timeout(name, env::var(name).ok(), default)
+}
+
+/// Parse the raw value of the timeout variable `name`.
 ///
 /// Accepts a positive integer number of seconds. Unset, empty, zero, or
-/// unparseable values fall back to [`DEFAULT_CONFIG_TIMEOUT`]; a non-empty but
-/// invalid value also emits a warning so the silent fallback is visible.
-fn resolve_timeout(raw: Option<String>) -> Duration {
+/// unparseable values fall back to `default`; a non-empty but invalid value
+/// also emits a warning so the silent fallback is visible.
+fn parse_timeout(name: &str, raw: Option<String>, default: Duration) -> Duration {
     let Some(value) = raw else {
-        return DEFAULT_CONFIG_TIMEOUT;
+        return default;
     };
 
     if let Some(duration) = parse_positive_secs(&value) {
         return duration;
     }
 
-    warn_invalid_timeout(&value);
-    DEFAULT_CONFIG_TIMEOUT
+    warn_invalid_timeout(name, &value, default);
+    default
 }
 
 /// Parses a trimmed positive integer number of seconds into a [`Duration`].
@@ -353,12 +364,12 @@ fn parse_positive_secs(value: &str) -> Option<Duration> {
 }
 
 /// Warns about a non-empty but invalid timeout value being ignored.
-fn warn_invalid_timeout(value: &str) {
+fn warn_invalid_timeout(name: &str, value: &str, default: Duration) {
     if !value.trim().is_empty() {
         eprintln!(
-            "warning: ignoring invalid {CONFIG_TIMEOUT_ENV_VAR}=\"{value}\"; \
+            "warning: ignoring invalid {name}=\"{value}\"; \
              using default of {}s",
-            DEFAULT_CONFIG_TIMEOUT.as_secs()
+            default.as_secs()
         );
     }
 }
@@ -560,8 +571,8 @@ mod tests {
     use tokio::process::Command;
 
     use super::{
-        load_config, load_config_with_timeout, resolve_timeout, spawn_with_retry, RetryConfig,
-        DEFAULT_CONFIG_TIMEOUT, EXECUTE_CONFIG_ETXTBSY_RETRIES,
+        load_config, load_config_with_timeout, parse_timeout, spawn_with_retry,
+        worker_resolve_timeout, RetryConfig, EXECUTE_CONFIG_ETXTBSY_RETRIES, RESOLVE_TIMEOUT_ENV,
     };
 
     const TEST_CONFIG_ERROR: &str = "failed to execute config script /tmp/luchta-config.sh";
@@ -593,34 +604,39 @@ mod tests {
         (attempts.load(Ordering::SeqCst), error)
     }
 
-    #[test]
-    fn resolve_timeout_uses_positive_override() {
-        assert_eq!(
-            resolve_timeout(Some("5".to_owned())),
-            Duration::from_secs(5)
-        );
-        assert_eq!(
-            resolve_timeout(Some("  12 ".to_owned())),
-            Duration::from_secs(12)
-        );
+    /// Parses `raw` with a default no test value matches.
+    fn parse_or_seven(raw: &str) -> Duration {
+        parse_timeout(
+            "LUCHTA_TEST_SECS",
+            Some(raw.to_owned()),
+            Duration::from_secs(7),
+        )
     }
 
     #[test]
-    fn resolve_timeout_falls_back_on_unset_or_invalid() {
-        assert_eq!(resolve_timeout(None), DEFAULT_CONFIG_TIMEOUT);
-        assert_eq!(resolve_timeout(Some(String::new())), DEFAULT_CONFIG_TIMEOUT);
-        assert_eq!(
-            resolve_timeout(Some("0".to_owned())),
-            DEFAULT_CONFIG_TIMEOUT
-        );
-        assert_eq!(
-            resolve_timeout(Some("abc".to_owned())),
-            DEFAULT_CONFIG_TIMEOUT
-        );
-        assert_eq!(
-            resolve_timeout(Some("-3".to_owned())),
-            DEFAULT_CONFIG_TIMEOUT
-        );
+    fn parse_timeout_uses_positive_override() {
+        assert_eq!(parse_or_seven("5"), Duration::from_secs(5));
+        assert_eq!(parse_or_seven("  12 "), Duration::from_secs(12));
+    }
+
+    #[test]
+    fn parse_timeout_falls_back_on_unset_or_invalid() {
+        let default = Duration::from_secs(7);
+        assert_eq!(parse_timeout("LUCHTA_TEST_SECS", None, default), default);
+        for raw in ["", "0", "abc", "-3", "1.5"] {
+            assert_eq!(parse_or_seven(raw), default, "raw value {raw:?}");
+        }
+    }
+
+    #[test]
+    fn worker_resolve_timeout_reads_its_own_variable() {
+        luchta_test_support::require_nextest();
+        std::env::remove_var(RESOLVE_TIMEOUT_ENV);
+        std::env::set_var(super::CONFIG_TIMEOUT_ENV_VAR, "3");
+        assert_eq!(worker_resolve_timeout(), Duration::from_secs(120));
+        std::env::set_var(RESOLVE_TIMEOUT_ENV, "9");
+        assert_eq!(worker_resolve_timeout(), Duration::from_secs(9));
+        assert_eq!(super::config_timeout(), Duration::from_secs(3));
     }
 
     #[tokio::test]

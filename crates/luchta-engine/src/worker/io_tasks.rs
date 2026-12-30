@@ -26,6 +26,7 @@ use super::{
         WriterContext, WriterRuntime,
     },
     protocol::{LogStream, WorkerMessage, WorkerResponse},
+    reply_clock::ReplyClock,
 };
 
 // Worker report payloads can be large (e.g. multi-MiB SARIF), so the per-line
@@ -37,6 +38,7 @@ pub(crate) struct ReaderContext {
     pub(crate) jobs: JobMap,
     pub(crate) is_shutdown: Arc<std::sync::atomic::AtomicBool>,
     pub(crate) crash_state: Arc<Mutex<WorkerCrashState>>,
+    pub(crate) reply_clock: Arc<ReplyClock>,
 }
 
 pub(crate) struct LogLineContext<'a> {
@@ -70,7 +72,10 @@ pub(crate) fn spawn_reader_task(
             };
             io.count_from_worker(line.len() + 1);
 
-            if let Err(error) = route_worker_response(&context.jobs, &line).await {
+            context.reply_clock.frame_received();
+            let routed = route_worker_response(&context.jobs, &line).await;
+            context.reply_clock.frame_delivered();
+            if let Err(error) = routed {
                 crash_on_malformed_line(&context, error).await;
                 return;
             }
@@ -237,7 +242,7 @@ async fn route_worker_response(jobs: &JobMap, line: &str) -> Result<(), serde_js
         // process's stdout until the consumer catches up. A `SendError` means
         // the job already finished and removed its receiver; that is benign and
         // ignored. Every dispatched job has a dedicated active consumer
-        // (`round_trip`), so this cannot deadlock sibling jobs.
+        // (`exchange` or `run_attempt`), so this cannot deadlock sibling jobs.
         let _ = sender.send(response).await;
     }
 
@@ -461,7 +466,7 @@ mod tests {
     use tokio_stream::StreamExt;
     use tokio_util::codec::{FramedRead, LinesCodec, LinesCodecError};
 
-    use crate::worker::handle::WorkerCrashState;
+    use crate::worker::{handle::WorkerCrashState, reply_clock::ReplyClock};
 
     use super::{
         crash_on_malformed_line, handle_reader_frame, route_worker_response, wait_for_exit_signal,
@@ -475,6 +480,7 @@ mod tests {
             jobs: Arc::new(Mutex::new(std::collections::HashMap::new())),
             is_shutdown: Arc::new(AtomicBool::new(false)),
             crash_state: Arc::clone(&crash_state),
+            reply_clock: Arc::new(ReplyClock::new()),
         };
 
         let line = r#"{"type":"spawnSubtasks","id":"pkg#build","version":-1,"subtasks":[]}"#;
@@ -506,6 +512,7 @@ mod tests {
             jobs: Arc::new(Mutex::new(std::collections::HashMap::new())),
             is_shutdown: Arc::new(AtomicBool::new(false)),
             crash_state: Arc::clone(&crash_state),
+            reply_clock: Arc::new(ReplyClock::new()),
         };
 
         let (mut writer, reader) = tokio::io::duplex(MAX_LINE_LENGTH + 1024);
@@ -540,6 +547,7 @@ mod tests {
             jobs: Arc::new(Mutex::new(std::collections::HashMap::new())),
             is_shutdown: Arc::new(AtomicBool::new(false)),
             crash_state: Arc::clone(&crash_state),
+            reply_clock: Arc::new(ReplyClock::new()),
         };
 
         let io_error = std::io::Error::new(std::io::ErrorKind::BrokenPipe, "pipe gone");
@@ -594,6 +602,52 @@ mod tests {
             assert!(waited.is_ok());
             reaper.await.expect("reaper task");
         }
+    }
+
+    /// A job that is slow to take its frames blocks the reader. That isn't the
+    /// worker's silence, so the clock only runs again once the frame is handed
+    /// over.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reader_blocked_on_a_full_job_channel_stops_the_reply_clock() {
+        const LIMIT: Duration = Duration::from_millis(200);
+        let frame = r#"{"type":"log","id":"a#b","stream":"stdout","line":"x"}"#;
+        let mut child = tokio::process::Command::new("sh")
+            .args(["-c", "echo \"$0\"; echo \"$0\"; exec sleep 1000", frame])
+            .stdout(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn sh");
+        // Room for one frame, so the reader blocks on the second.
+        let (job_tx, mut job_rx) = tokio::sync::mpsc::channel(1);
+        let clock = Arc::new(ReplyClock::new());
+        let io = Arc::new(crate::sched_trace::IoCounters::default());
+        let reader = super::spawn_reader_task(
+            ReaderContext {
+                jobs: Arc::new(Mutex::new([("a#b".to_owned(), job_tx)].into())),
+                is_shutdown: Arc::new(AtomicBool::new(false)),
+                crash_state: Arc::new(Mutex::new(WorkerCrashState::default())),
+                reply_clock: Arc::clone(&clock),
+            },
+            child.stdout.take().expect("piped stdout"),
+            Arc::clone(&io),
+        );
+        let sent = tokio::time::Instant::now();
+        while io.totals().from_worker_frames < 2 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        let blocked = tokio::time::timeout(LIMIT * 5, clock.silence(sent, LIMIT)).await;
+        assert!(blocked.is_err(), "a blocked reader counted as silence");
+
+        let unblocked = tokio::time::Instant::now();
+        job_rx.recv().await.expect("first frame");
+        job_rx.recv().await.expect("second frame");
+        tokio::time::timeout(Duration::from_secs(30), clock.silence(sent, LIMIT))
+            .await
+            .expect("the clock runs again");
+        assert!(unblocked.elapsed() >= LIMIT, "the clock did not restart");
+        reader.abort();
     }
 
     /// `sh -c script` with piped stdin.

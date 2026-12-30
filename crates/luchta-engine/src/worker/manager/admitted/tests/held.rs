@@ -350,28 +350,41 @@ async fn done_nonzero_while_held_fails_the_task_and_cancels_the_resume() {
 #[tokio::test]
 async fn crash_while_held_retries_with_parent_weight() {
     for stage in STAGES {
-        let HeldRun {
-            rig,
-            run,
-            sibling,
-            conn,
-        } = HeldRun::at(stage).await;
-        drop(conn);
-        let mut fresh = rig.accept().await;
-        assert_eq!(fresh.expect_run().await.id, sibling.id);
-        fresh.done(&sibling.id, 0).await;
-        sibling.succeeds().await;
-
-        assert_eq!(fresh.expect_run().await.id, run.id);
-        assert_eq!(rig.available(), 0, "the retry holds the run's weight");
-        assert_eq!(run.starts.load(Ordering::SeqCst), 1, "on_start fires once");
-        fresh.held(&run.id).await;
-        fresh.ready(&run.id).await;
-        fresh.expect_resume(&run.id).await;
-        fresh.done(&run.id, 0).await;
-        run.succeeds().await;
-        rig.finish_quiet().await;
+        let held = HeldRun::at(stage).await;
+        drop(held.conn);
+        retries_with_parent_weight(held.rig, held.run, held.sibling).await;
     }
+}
+
+/// The same when the engine kills the worker for not answering a resolve.
+#[tokio::test]
+async fn kill_of_silent_worker_while_held_retries_with_parent_weight() {
+    for stage in STAGES {
+        let held = HeldRun::at(stage).await;
+        let manager = &held.rig.manager;
+        let handle = manager.get_or_spawn("fake").await.expect("live worker");
+        manager.kill_unresponsive("fake", &handle).await;
+        retries_with_parent_weight(held.rig, held.run, held.sibling).await;
+    }
+}
+
+/// Both runs are retried on a fresh worker: the sibling first, then the held
+/// run, which holds its weight and can be held again.
+async fn retries_with_parent_weight(rig: Rig, run: Running, sibling: Running) {
+    let mut fresh = rig.accept().await;
+    assert_eq!(fresh.expect_run().await.id, sibling.id);
+    fresh.done(&sibling.id, 0).await;
+    sibling.succeeds().await;
+
+    assert_eq!(fresh.expect_run().await.id, run.id);
+    assert_eq!(rig.available(), 0, "the retry holds the run's weight");
+    assert_eq!(run.starts.load(Ordering::SeqCst), 1, "on_start fires once");
+    fresh.held(&run.id).await;
+    fresh.ready(&run.id).await;
+    fresh.expect_resume(&run.id).await;
+    fresh.done(&run.id, 0).await;
+    run.succeeds().await;
+    rig.finish_quiet().await;
 }
 
 /// Fast-stop drops the executor future of a held run.

@@ -37,6 +37,7 @@ watcher's post-failure output boundary.
   (`src/wrapper_main.rs`): dropping the runtime waits for tokio's blocked stdin
   read, so a failed wrapper would hang its caller (#1406). Cover a new one with
   `luchta_test_support::stdin_open::assert_fails_with_stdin_open`.
+- `spawn_delegate_child` (`src/proxy.rs`) starts each delegate in its own process group (`process_group(0)` on Unix). Killing the wrapper's process group does not reach a delegate that also ignores stdin EOF (see `crates/luchta-engine/AGENTS.md`).
 - `RunSubtask` and `ResumeRun` continue a run the worker already has
   (`WorkerMessage::is_continuation`). A forwarder must send them to the
   delegate that owns the run and never filter or resolve them again.

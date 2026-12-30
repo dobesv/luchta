@@ -1090,7 +1090,7 @@ while IFS= read -r _; do
 }
 
 /// Wait for the child to start instead of assuming spawning finishes in 50 ms.
-async fn wait_for_startup_file(path: &Path) {
+pub(super) async fn wait_for_startup_file(path: &Path) {
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             match fs::read_to_string(path) {
@@ -1162,7 +1162,7 @@ done
     write_worker_script(dir, name, &body)
 }
 
-fn write_worker_script(dir: &Path, name: &str, body: &str) -> PathBuf {
+pub(super) fn write_worker_script(dir: &Path, name: &str, body: &str) -> PathBuf {
     let path = dir.join(name);
     fs::write(&path, body).expect("worker script written");
     let mut permissions = fs::metadata(&path).expect("metadata").permissions();

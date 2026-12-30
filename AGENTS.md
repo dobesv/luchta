@@ -10,7 +10,7 @@ Luchta is a Cargo workspace with the following crate layout:
 - `crates/luchta-types`: Core data structures and types.
 - `crates/luchta-lockfiles`: Lockfile parsing and abstraction.
 - `crates/luchta-workspace`: Workspace discovery and package graph construction. See `crates/luchta-workspace/AGENTS.md` for `build_for_workspace`, alias/`resolutions` precedence, `yarn.lock` walk rules, and CLI watch/cache coupling.
-- `crates/luchta-engine`: Graph logic and execution engine.
+- `crates/luchta-engine`: Graph logic and execution engine. See `crates/luchta-engine/AGENTS.md` for resolve timeout/`ReplyClock` invariants, process-group shutdown gaps, and resolve timeout test conventions.
 - `crates/luchta-cli`: CLI interface, configuration, `--since` selection, and task cache/watch orchestration. See `crates/luchta-cli/AGENTS.md` for `--since` base-ref closure and fail-closed rules.
 - `crates/luchta-cache`: Filesystem-backed build cache, hashing, and skip logic (`thiserror`, filesystem records, no embedded DB). See `crates/luchta-cache/AGENTS.md` for shared-cache sharding, GC/writer concurrency, and schema-version rules.
 - `crates/luchta-worker`: Worker JSONL protocol, SDK runtime, and delegate proxy helpers. See `crates/luchta-worker/AGENTS.md` for subtask protocol invariants, forwarder offer clamping, watcher paused-time stdout tests, and subtask E2E conventions.
