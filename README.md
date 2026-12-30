@@ -93,6 +93,10 @@ The project is organized into a multi-crate Cargo workspace under `crates/`:
 - `luchta-engine`: Task Graph construction and the weighted task executor.
 - `luchta-cli`: Entry point, `clap` CLI, and executable config script loading.
 
+`packages/workers` is an npm package, not a crate: the TypeScript runtime for
+writing workers, published as `@dobesv/luchta-workers`. See
+[Writing a worker in TypeScript](#writing-a-worker-in-typescript).
+
 Project automation lives in the `xtask/` crate (the standard Rust `xtask`
 pattern), invoked via the `cargo xtask` alias.
 
@@ -130,6 +134,7 @@ Repetitive project tasks live in the `xtask` crate, run through the
 ```bash
 cargo xtask install          # Install all workspace binary crates (including the Go worker)
 cargo xtask build-worker     # Build the TypeScript Go worker standalone (requires Go 1.26+)
+cargo xtask pack-workers     # Build and pack the @dobesv/luchta-workers npm tarball (requires Node and npm)
 cargo xtask quality          # Fail on rustqual findings a change adds or makes worse
 cargo xtask rustqual <path>  # Run the pinned rustqual with the workspace's settings
 ```
@@ -139,6 +144,13 @@ crates are added. `install` also builds the Go worker for the host and
 places `luchta-tsc-worker` in the cargo bin directory alongside the Rust
 binaries, so it requires Go 1.26+ and an initialized `vendor/typescript`
 submodule (`git submodule update --init`).
+
+`pack-workers` builds `packages/workers` and writes
+`luchta-workers-v<version>.tgz`, stamped with the Cargo workspace version, to
+`target/workers`. `--out-dir <dir>` changes the directory. It runs `npm ci`
+first, which needs access to the npm registry. `--expect-version <version>`,
+which the release workflow passes, makes it fail before building unless the
+workspace has that version; a leading `v` is ignored.
 
 #### Building the TypeScript Worker
 
@@ -330,8 +342,9 @@ To cut a release, run the **Prepare Release** GitHub Action (or `knope release`
 locally); knope bumps the version, updates `CHANGELOG.md`, and pushes a
 `luchta/v<version>` tag. The tag push triggers the **Release** workflow, which
 cross-builds platform binaries for Linux, macOS, and Windows and attaches the
-archives to the GitHub Release. The Release workflow can also be run on demand
-(`workflow_dispatch`) to build binaries without cutting a version.
+archives to the GitHub Release. It also attaches the `@dobesv/luchta-workers`
+tarball. The Release workflow can also be run on demand (`workflow_dispatch`) to
+build the binaries and the tarball without cutting a version.
 
 ## Usage Sketch
 
@@ -378,142 +391,14 @@ The prerequisite omits `cache` so every protected run checks the pin, even after
 
 A mismatch fails the prerequisite and blocks its dependents; graph queries such as `luchta list` and unrelated build tasks remain available. This lets CI use a newer binary to build baseline screenshots from an older revision. Avoid aborting config evaluation on a mismatch: that blocks every command that loads the config. Older revisions with an eager assertion retain that behavior until their baseline includes the updated config.
 
-Example `luchta-config.ts`:
-```typescript
-#!/usr/bin/env node
-
-/**
- * A dependency reference for a task. One of:
- * - `"^task"`   direct upstream packages' task
- * - `"^^task"`  transitive upstream packages' task
- * - `"task"`    same-package task
- * - `"pkg#task"` a specific package's task
- * - `"#task"`    a specific top-level task
- */
-type DependsOn = string;
-
-interface EnvSpec {
-  /** Explicit value for the variable. Pins the value and is cache-relevant. */
-  value?: string;
-  /** Fallback value if the variable is unset in the ambient environment. Cache-relevant. */
-  default?: string;
-  /** Whether the variable should be included in the build cache hash. Defaults to true. */
-  input?: boolean;
-}
-
-interface CacheConfig {
-  /** Optional nonce; change to force-bust this scope's cache. */
-  nonce?: string;
-}
-
-interface TaskDefinition {
-  /** Tasks that must finish before this one runs. */
-  dependsOn?: DependsOn[];
-  /**
-   * Optional filter for external package dependencies (yarn.lock).
-   * Reuses the Input Pattern grammar (^, ^^, pkg#, #, globs).
-   * Default: ["**/*"] (conservative).
-   */
-  dependencies?: string[];
-  /** Opt-in build cache configuration. */
-  cache?: CacheConfig;
-  /** Relative input paths/globs. */
-  inputs?: string[];
-  /** Exact .tool-versions entry names whose version changes select this task under --since. */
-  tools?: string[];
-  /** Relative output paths/globs. */
-  outputs?: string[];
-  /** Relative cost for the weighted scheduler. Defaults to 1. */
-  weight?: number;
-  /**
-   * Explicit command line. When omitted, the matching `scripts` entry from
-   * the package's `package.json` is used. For tasks routed to a `worker`,
-   * this is passed to the worker (e.g. the Yarn subcommand) and defaults to
-   * the task name.
-   */
-  command?: string;
-  /** Name of a worker (from `workers`) that should execute this task. */
-  worker?: string;
-  /** Environment variables for this task. Overrides worker and global env. */
-  env?: Record<string, EnvSpec>;
-}
-
-interface WorkerDefinition {
-  /** Command that launches the long-lived worker process. */
-  command: string;
-  /** Optional cache configuration for all tasks on this worker. */
-  cache?: CacheConfig;
-  /** Environment variables for all tasks running on this worker. Overrides global env. */
-  env?: Record<string, EnvSpec>;
-}
-
-interface LuchtaConfig {
-  /** Global environment variables for all tasks. */
-  env?: Record<string, EnvSpec>;
-  /** Global cache configuration for all tasks. */
-  cache?: CacheConfig;
-  /** Pipeline task definitions, keyed by task name (or pkg#task, #task). */
-  tasks?: Record<string, TaskDefinition>;
-  /** Stay-resident worker definitions, keyed by worker name (Unix only). */
-  workers?: Record<string, WorkerDefinition>;
-  /** Scheduler limits. */
-  concurrency?: {
-    /** Maximum cumulative task weight allowed to run at once. Overridden by --max-weight / LUCHTA_MAX_WEIGHT. */
-    maxWeight: number;
-  };
-}
-
-const config = {
-  env: {
-    NODE_ENV: { value: "production" }
-  },
-  cache: { nonce: "v1" },
-  tasks: {
-    build: {
-      dependsOn: ["^build"],
-      cache: { nonce: "v1" },
-      weight: 2,
-      env: {
-        BUILD_TYPE: { value: "full" }
-      }
-    },
-    "#prep": {
-      command: "echo 'Top-level prep'"
-    },
-    "web#test": {
-      dependsOn: ["build", "#prep"],
-      worker: "yarn",
-      env: {
-        CI: { input: false } // Passed to task but doesn't affect cache hash
-      }
-    },
-    test: {
-      dependsOn: ["build"],
-      worker: "yarn"
-    }
-  },
-  workers: {
-    yarn: {
-      command: "luchta-yarn-worker",
-      cache: { nonce: "v1" },
-      env: {
-        YARN_CACHE_FOLDER: { default: "./.yarn-cache" }
-      }
-    }
-  },
-  concurrency: {
-    maxWeight: 10
-  }
-} satisfies LuchtaConfig;
-
-console.log(JSON.stringify(config));
-```
+For a complete config to copy from, see [`examples/luchta-config.mts`](examples/luchta-config.mts). Its sections cover the TypeScript types for the config along with an input/output pattern reference, passing environment variables and `.env` values to tasks (`propagateEnv`), finding files by name (`findFiles`), starting a worker written in TypeScript (`workerCommand`), making tasks wait for `#yarn-install`, the `#check-luchta-version` task above, and a config that uses all of them.
 
 The top-level `tasks` map defines the pipeline. Each task may set:
 - `dependsOn`: dependency list (see syntax below).
 - `weight`: relative cost for the weighted scheduler (defaults to `1`).
-- `command`: explicit command line. When omitted, the matching `scripts` entry
-  from the package's `package.json` is used.
+- `command`: explicit command line for the task's `worker` to run. When omitted,
+  the worker is given the task name. A `command` without a `worker` is a
+  configuration error.
 - `worker`: name of a long-lived worker (from the `workers` map) that should
   execute this task. The named worker **must** be defined or the run fails.
 - `cache`: opt-in build cache. Provide an object (e.g. `cache: {}`) to enable change-detection skips for successful prior runs; omit the field to disable. Set the `nonce` field (e.g. `cache: { nonce: "v1" }`) to force-bust this task's cache. See [Cache Nonce](#cache-nonce-force-busting-stale-cache) for details.
@@ -1371,6 +1256,199 @@ Workers can attach report files (e.g., test results or linting findings) to a ta
 - **Duplicate filenames**: If multiple `report` messages use the same filename within one task, the last message wins.
 
 Reports are recorded in the task metadata and can be viewed via `luchta logs`.
+
+#### Writing a worker in TypeScript
+
+`@dobesv/luchta-workers` implements the worker protocol for Node, so a worker
+only has to say what to do for each task. It isn't on the npm registry. Luchta
+releases after 0.3.14 include it as a tarball, which you install by URL.
+
+```json
+{
+  "devDependencies": {
+    "@dobesv/luchta-workers": "https://github.com/dobesv/luchta/releases/download/luchta/v<version>/luchta-workers-v<version>.tgz"
+  }
+}
+```
+
+Replace `<version>` in both places with the `luchta` version pinned in your
+`.tool-versions`. The package and the `luchta` binary are released together and
+must be the same version, so update them together.
+
+You also need:
+
+- Node 22 or later to run the worker. Running a `.ts` file directly, as below,
+  needs 22.18 or later (23.6 or later on Node 23).
+- `@types/node` installed in your project. The package's type declarations use
+  Node's types, and it doesn't depend on `@types/node` itself.
+- TypeScript 5.0 or later to type-check against the package. Its declaration
+  files import each other by `.ts` path, which older compilers reject.
+- `moduleResolution` set to `node16`, `nodenext` or `bundler` in the worker's
+  `tsconfig.json`. With other settings TypeScript can't find the package's types.
+  `"module": "nodenext"` sets it for you.
+
+This worker fails a package whose `package.json` has no `license`:
+
+```typescript
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
+import { runWorkerMain, targetFromRequest } from "@dobesv/luchta-workers";
+
+runWorkerMain({
+  async run(req, ctx) {
+    const { cwd } = targetFromRequest(req);
+    const manifest = JSON.parse(await readFile(join(cwd, "package.json"), "utf8"));
+    if (manifest.license) return 0;
+    ctx.stderr(`${manifest.name}: package.json has no license`);
+    return 1;
+  },
+});
+```
+
+If it is saved as `tools/license-worker.mts`, this config runs it for every
+package:
+
+```typescript
+workers: {
+  license: "node --expose-gc tools/license-worker.mts"
+},
+tasks: {
+  "check-license": {
+    worker: "license",
+    inputs: ["package.json", "#tools/license-worker.mts"],
+    cache: {}
+  }
+}
+```
+
+The worker's own source is an input so that changing the rule discards cached
+results.
+
+Luchta starts the command from the workspace root. `--expose-gc` is optional and
+lets the runtime free memory while the worker is idle. With Yarn Plug'n'Play,
+`node` also needs options to find installed packages; `workerCommand` in
+[`examples/luchta-config.mts`](examples/luchta-config.mts) adds them, and can
+also skip packages the worker doesn't apply to and restart the worker when its
+source changes.
+
+##### The `Worker` object
+
+`runWorkerMain` takes an object with these members. Only `run` is required.
+
+- `run(req, ctx)`: runs one task. `req` is the protocol's `run` request;
+  `targetFromRequest(req)` turns it into the package directory (`cwd`), package
+  name, task name, split command arguments and task environment. The task's
+  environment is not applied to `process.env`. `run` is async, and the task's
+  result is what its promise resolves to:
+  - nothing: success.
+  - a number: the task's exit code.
+  - `{ exitCode, outputs }`: `exitCode` defaults to `0`. `outputs` lists the
+    files the run wrote, as exact paths relative to `cwd`, and replaces the
+    task's configured `outputs` in the build cache. It is ignored if the exit
+    code isn't `0`. `relativizeOutputs(cwd, files)` converts absolute paths.
+
+  If `run` throws, the error goes to the task's stderr and the task fails with
+  exit code 1.
+- `maxConcurrency`: how many tasks may run at once in this process; the rest
+  wait. Without it, only Luchta's own concurrency limit applies.
+- `purge()`: drop in-memory caches. It is called when no task has been running
+  for 5 seconds, and again every 5 seconds while the worker stays idle. It is
+  also called as soon as the last running task finishes if the heap is nearly
+  full.
+- `shutdown()`: clean up before exit. It is called once, after Luchta closes the
+  worker's stdin or the worker gets `SIGTERM` or `SIGINT`, and after the running
+  tasks have finished.
+
+"Nearly full" means 80% of V8's heap limit, which `node --max-old-space-size`
+sets. Above that level the runtime also holds back new tasks while another is
+running. Set `LUCHTA_WORKER_HEAP_PRESSURE` to a fraction between 0 and 1 in the
+worker's process environment to change it.
+
+The runtime accepts every task as configured. To skip the worker for some
+packages, put a [filter](#wrapper--filter-workers) in front of it.
+
+##### The `JobContext` object
+
+`run` gets a `ctx` for the task it is running:
+
+- `ctx.stdout(line)` and `ctx.stderr(line)` write a line to the task's log. Use
+  them instead of `console.log`, whose output goes to the worker process's
+  stderr and isn't tied to a task.
+- `ctx.spawn(cmd, args, opts)` runs a program, sends its output to the task's
+  log, and resolves to its exit code. Pass `cwd` in `opts` to run it in the
+  package directory. Pass `env` from `targetFromRequest(req)` too: without it,
+  the program gets only the worker process's environment.
+- `ctx.report(filename, mimeType, content)` attaches a
+  [report](#worker-reports), such as a SARIF file.
+- `ctx.progress(snapshot)` sends [progress](#worker-progress) counts. It does
+  nothing if Luchta didn't ask for progress.
+- `ctx.signal` is an `AbortSignal` that fires when the worker is shutting down.
+- `ctx.subtasks` splits the task into [subtasks](#worker-subtasks). It is
+  undefined when Luchta doesn't offer them, and the worker must then do all the
+  work itself. Otherwise call `spawn` with the subtasks' keys and weights, start
+  each one when `onGrant` delivers its grant, and pass the grant to `done` when
+  that work has ended, even if it failed. Return from `run` only after every
+  grant is done.
+
+##### Other entry points
+
+- `@dobesv/luchta-workers/sarif` has `relativizeSarifUris(sarif, baseDir)`, which
+  rewrites the `file://` URIs in a SARIF report as relative paths, and
+  `findRepoRoot(startDir)`, which finds the nearest directory with a `yarn.lock`
+  to use as `baseDir`.
+- `@dobesv/luchta-workers/testing` has `driveSubtaskWorker(worker, runLines,
+  options)` for testing a worker without Luchta. It sends the given `run`
+  requests, grants every subtask, and resolves to the messages the worker sent.
+
+##### Updating with Renovate
+
+Renovate doesn't recognize the version in the tarball URL, and its `asdf` manager
+doesn't know the `luchta` entry in `.tool-versions`. These rules for your
+`renovate.json` read both versions, look for new ones in this repository's GitHub
+releases, and group the two updates in one pull request so they stay equal:
+
+```json
+{
+  "customManagers": [
+    {
+      "customType": "regex",
+      "description": "Update the luchta workers tarball",
+      "managerFilePatterns": ["/(^|/)package\\.json$/"],
+      "matchStrings": [
+        "https://github\\.com/dobesv/luchta/releases/download/luchta/v(?<currentValue>[^/\"]+)/luchta-workers-v[^/\"]+\\.tgz"
+      ],
+      "autoReplaceStringTemplate": "https://github.com/dobesv/luchta/releases/download/luchta/v{{{newValue}}}/luchta-workers-v{{{newValue}}}.tgz",
+      "depNameTemplate": "dobesv/luchta",
+      "datasourceTemplate": "github-releases",
+      "extractVersionTemplate": "^luchta/v(?<version>.+)$",
+      "versioningTemplate": "semver"
+    },
+    {
+      "customType": "regex",
+      "description": "Update luchta in .tool-versions",
+      "managerFilePatterns": ["/(^|/)\\.tool-versions$/"],
+      "matchStrings": ["(?:^|\\n)luchta (?<currentValue>[^\\s]+)"],
+      "depNameTemplate": "dobesv/luchta",
+      "datasourceTemplate": "github-releases",
+      "extractVersionTemplate": "^luchta/v(?<version>.+)$",
+      "versioningTemplate": "semver"
+    }
+  ],
+  "packageRules": [
+    {
+      "matchPackageNames": ["dobesv/luchta"],
+      "groupName": "luchta"
+    }
+  ]
+}
+```
+
+These rules follow Renovate's documentation but haven't been run in Renovate, so
+treat them as a starting point. On the first pull request, check that both
+occurrences of the version in the URL changed, that `.tool-versions` changed to
+the same version, and that your lockfile was updated. If it wasn't, run
+`yarn install` (or `npm install`) on the pull request's branch and commit the
+result.
 
 #### Standard Worker Binaries
 

@@ -1,0 +1,35 @@
+{
+  "name": "@dobesv/luchta-workers",
+  "version": "0.0.0",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./sarif": {
+      "types": "./dist/sarif/index.d.ts",
+      "default": "./dist/sarif/index.js"
+    },
+    "./testing": {
+      "types": "./dist/testing/index.d.ts",
+      "default": "./dist/testing/index.js"
+    }
+  },
+  "files": ["dist", "LICENSE"],
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "node --disable-warning=ExperimentalWarning --test 'src/**/*.test.ts'",
+    "test:e2e": "node --disable-warning=ExperimentalWarning --test 'e2e/**/*.test.ts'",
+    "smoke": "node scripts/smoke-tarball.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "^24",
+    "typescript": "~5.9.3"
+  }
+}

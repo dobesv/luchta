@@ -279,3 +279,103 @@ jobs:
       with:
         name: luchta-${{ matrix.target }}
         path: ${{ steps.package.outputs.archive }}
+
+  workers:
+    name: Build & publish workers package
+    # Whichever job publishes first creates the GitHub Release, and
+    # scripts/install.sh downloads binaries from the latest one, so wait for them.
+    # A failed platform build doesn't block this job: partial success still ships.
+    # If none of them published, a step below fails before the tarball is published.
+    needs: release
+    if: ${{ !cancelled() }}
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+
+    steps:
+    - uses: actions/checkout@v7
+
+    - name: Check tag
+      id: check-tag
+      shell: bash
+      run: |
+        # For tag pushes the version is the ref tail; for workflow_dispatch
+        # there is no tag, so fall back to the short SHA.
+        if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+          ver=${GITHUB_REF##*/}
+        else
+          ver=$(git rev-parse --short HEAD)
+        fi
+        echo "version=$ver" >> "$GITHUB_OUTPUT"
+        # A plain X.Y.Z tail is a final release; anything else (rc, beta, a
+        # bare SHA) is treated as a prerelease.
+        if [[ "$ver" =~ [0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+          echo "rc=false" >> "$GITHUB_OUTPUT"
+        else
+          echo "rc=true" >> "$GITHUB_OUTPUT"
+        fi
+
+    - name: Install Rust toolchain
+      uses: dtolnay/rust-toolchain@stable
+
+    - uses: Swatinem/rust-cache@v2
+
+    - name: Set up Node.js
+      uses: actions/setup-node@v7
+      with:
+        node-version-file: .tool-versions
+
+    # The package is stamped with the Cargo workspace version, not the tag's, so
+    # a tag that disagrees would publish a mislabelled tarball.
+    - name: Pack the package
+      shell: bash
+      env:
+        version: ${{ steps.check-tag.outputs.version }}
+      run: |
+        args=(--out-dir dist)
+        if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+          args+=(--expect-version "$version")
+        fi
+        cargo xtask pack-workers "${args[@]}"
+
+    # pack-workers has already run `npm ci`, which the type-check needs.
+    - name: Smoke test the tarball
+      shell: bash
+      working-directory: packages/workers
+      run: npm run smoke -- "$GITHUB_WORKSPACE"/dist/luchta-workers-*.tgz
+
+    # Publishing would otherwise create the release, and `releases/latest` would
+    # then have no binaries for scripts/install.sh to download.
+    - name: Check that a platform binary was published
+      if: ${{ startsWith(github.ref, 'refs/tags/') }}
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        # Leaves out the workers tarball, which an earlier attempt may have uploaded.
+        if ! count="$(gh release view "$GITHUB_REF_NAME" --repo ${{ github.repository }} \
+          --json assets \
+          --jq '[.assets[] | select(.name | startswith("luchta-workers-") | not)] | length')"; then
+          echo "::error::Could not read a GitHub release for $GITHUB_REF_NAME: no platform binary was published for the tag" >&2
+          exit 1
+        fi
+        if [[ ! "$count" -gt 0 ]]; then
+          echo "::error::The GitHub release for $GITHUB_REF_NAME has no platform binary: none was published for the tag" >&2
+          exit 1
+        fi
+
+    - name: Publish package
+      uses: softprops/action-gh-release@v3
+      if: ${{ startsWith(github.ref, 'refs/tags/') }}
+      with:
+        draft: false
+        files: dist/luchta-workers-*.tgz
+        prerelease: ${{ steps.check-tag.outputs.rc == 'true' }}
+
+    - name: Upload package as workflow artifact
+      if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+      uses: actions/upload-artifact@v7
+      with:
+        name: luchta-workers
+        path: dist/luchta-workers-*.tgz
