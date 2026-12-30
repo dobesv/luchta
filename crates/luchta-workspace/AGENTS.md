@@ -69,6 +69,60 @@ See root `AGENTS.md` for workspace-wide validation, `walkdir` error rules, and r
   keying in `cache_ctx.rs` does ask for every non-local specifier, since
   there an extra hashed entry is harmless and a missing one is a stale cache.
 
+## Single declarations and staleness checks
+
+- `src/manifest_identity.rs` turns manifest text into what a dependent's cache
+  key needs. `canonical_manifest_bytes` encodes the built-in fields plus
+  caller-supplied ones and fails only when the manifest isn't an object or one
+  of those fields can't be read. It doesn't look at the dependency maps unless
+  asked to. `manifest_declarations` reads all four maps, with no precedence
+  between them, and fails when any isn't an object of strings, including
+  `optionalDependencies` and `peerDependencies` values that graph construction
+  accepts.
+- `PackageGraph::declared_workspace` applies only the declaration's own rules
+  (`WorkspaceTargets::dependency_target`). Callers check root `resolutions`
+  and the lockfile first. `file:` and `link:` bind by declared name, whatever
+  the path. It also finds a root without a `name`, which has no graph node;
+  `WorkspaceTargets::with_unnamed_root` adds that after edges are built,
+  because an edge to it would fail construction.
+- The graph keeps what each manifest said when it was built
+  (`src/package_graph/snapshot.rs`). `check_manifest`, `check_root_manifest`
+  and `check_lockfile` return `WorkspaceError::ChangedSinceGraph` when what they
+  cover differs from what the graph was built from. All three are needed: the first per
+  package, the others once. Construction must take the snapshot from the same
+  read it parses, so read manifests through `ManifestReads`.
+- Discovery reads the manifests before graph construction does. Its
+  `PackageNode`s carry the root `name` and `workspaces` it read
+  (`PackageNode::discovered_from`; node equality ignores it). If either had
+  changed when construction read the root again, or a package's `name` had,
+  that manifest is recorded as `RecordedManifest::Inconsistent`, which no later
+  content matches. Those are the only fields compared, because discovery goes
+  by no others that affect resolution. The comparison itself never fails a
+  build. Nodes made with `PackageNode::new` skip it, and a workspace where
+  discovery found no packages has no node to carry the record. A new package
+  directory that the globs already match isn't noticed.
+- `check_lockfile` covers what applies to every package: the Yarn dialect and
+  the `npm:` replacements in root `resolutions`
+  (`src/resolutions/lockfile_facts.rs`). It finds the dialect the way
+  construction did. A Yarn version in root `packageManager` wins. Otherwise
+  it's the parsed format when a lockfile was supplied, else the first 4 KiB of
+  text: the two can disagree, and an unchanged lockfile must never count as
+  changed.
+- `check_manifest` also covers the `npm:` aliases that package declares, so a
+  flip between registry and workspace elsewhere doesn't matter to it. It
+  checks the ones construction asked the lockfile about: effective
+  `dependencies` and `devDependencies` entries that name a workspace,
+  self-links included. That holds for a graph built without a root too, if the
+  caller supplied a lockfile; with neither, nothing was asked, so no lockfile
+  can contradict it. It skips aliases to external packages, ones a root
+  `resolutions` entry replaces, optional and peer ones, and anything a root
+  without a `name` declares.
+- In these checks `None` for the lockfile means there is none. A lockfile that
+  can't be read or parsed must be a failure before it gets here.
+- Known limit: no check notices a lockfile change that moves edges from the
+  lockfile redirect walk. Workspaces reached only through an override below an
+  external package aren't part of a dependent's identity.
+
 ## Alias and `resolutions` precedence
 
 - **Root `resolutions` first (`src/resolutions.rs`):** The root manifest

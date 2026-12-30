@@ -71,7 +71,9 @@ petgraph = "0.8.3"
 tokio = { version = "1.38.0", features = ["full"] }
 futures = "0.3.30"
 serde = { version = "1.0.203", features = ["derive"] }
-serde_json = "1.0.117"
+# Manifest digests and `resolutions` depend on key order. Without this, only
+# builds that include oxc_linter keep it, not `cargo install` of the CLI.
+serde_json = { version = "1.0.117", features = ["preserve_order"] }
 serde_norway = "0.9.42"
 toml = "1.1.6"
 thiserror = "2.0.20"

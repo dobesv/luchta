@@ -13,7 +13,7 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-use luchta_types::PackageName;
+use luchta_types::{PackageName, ROOT_PACKAGE_NAME};
 
 /// Returns the package name an `npm:` alias installs, such as `@example/fork`
 /// for `npm:@example/fork@1.0.0` or `left-pad` for `npm:left-pad`.
@@ -98,6 +98,19 @@ impl WorkspaceTargets {
             targets.paths.insert(normalize_path(path), name.clone());
         }
         targets
+    }
+
+    /// Also resolves paths that name the workspace root when it isn't among
+    /// the packages because its manifest has no `name`. It comes back as
+    /// [`ROOT_PACKAGE_NAME`], which isn't a graph node, so graph construction
+    /// must not use these targets for edges.
+    pub(crate) fn with_unnamed_root(mut self) -> Self {
+        if let Some(root) = &self.root {
+            self.paths
+                .entry(root.clone())
+                .or_insert_with(|| ROOT_PACKAGE_NAME.into());
+        }
+        self
     }
 
     /// Returns the workspace root used for root-relative paths, if known.

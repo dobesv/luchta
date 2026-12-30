@@ -8,6 +8,7 @@ use serde::Deserialize;
 
 use crate::{
     dependency_spec::WorkspaceTargets,
+    manifest_identity::RecordedManifest,
     resolutions::{Override, Redirects},
     ManifestSource, PackageNode, WorkspaceError,
 };
@@ -27,11 +28,12 @@ pub(crate) struct PackageJsonDependencies {
 }
 
 impl PackageJsonDependencies {
-    /// Reads the dependency maps of `package`'s manifest from `source`.
+    /// Reads the dependency maps of `package`'s manifest from `source`, and
+    /// records what the same text says for later comparison.
     pub(crate) fn read(
         package: &PackageNode,
         source: &dyn ManifestSource,
-    ) -> Result<Self, WorkspaceError> {
+    ) -> Result<(Self, RecordedManifest), WorkspaceError> {
         let package_json_path = package.path.join("package.json");
         let contents = source.read_to_string(&package_json_path).map_err(|error| {
             WorkspaceError::Graph(format!(
@@ -39,12 +41,13 @@ impl PackageJsonDependencies {
                 package_json_path.display()
             ))
         })?;
-        serde_json::from_str(&contents).map_err(|error| {
+        let dependencies = serde_json::from_str(&contents).map_err(|error| {
             WorkspaceError::Graph(format!(
                 "failed to parse {}: {error}",
                 package_json_path.display()
             ))
-        })
+        })?;
+        Ok((dependencies, RecordedManifest::from_text(&contents)))
     }
 
     /// Effective non-optional declarations: a key `optionalDependencies` also
@@ -98,10 +101,6 @@ pub(crate) fn workspace_dependency_bindings(
     redirects: &Redirects,
     lockfile: Option<&dyn Lockfile>,
 ) -> BTreeMap<String, PackageName> {
-    let installed_externally = |key: &str, spec: &str| {
-        spec.starts_with("npm:")
-            && lockfile.is_some_and(|lockfile| lockfile.resolves_outside_workspaces("", key, spec))
-    };
     manifest
         .entries()
         .filter_map(|(key, spec)| {
@@ -120,7 +119,7 @@ pub(crate) fn workspace_dependency_bindings(
                 Some(Override::External(_)) => None,
                 None => targets
                     .dependency_target(&package.path, key, spec)
-                    .filter(|_| !installed_externally(key, spec)),
+                    .filter(|_| !installed_externally(lockfile, key, spec)),
             };
             target.map(|target| (key.clone(), target))
         })
@@ -129,4 +128,60 @@ pub(crate) fn workspace_dependency_bindings(
         // graph edge.
         .filter(|(_, target)| *target != package.name)
         .collect()
+}
+
+/// Whether `lockfile` records `key@spec`, an `npm:` declaration or root
+/// `resolutions` replacement, as installed from outside the project. `false`
+/// for any other `spec`, without asking.
+pub(crate) fn installed_externally(lockfile: Option<&dyn Lockfile>, key: &str, spec: &str) -> bool {
+    spec.starts_with("npm:")
+        && lockfile.is_some_and(|lockfile| lockfile.resolves_outside_workspaces("", key, spec))
+}
+
+/// An `npm:` declaration that names a workspace, and what the lockfile said
+/// about it: the workspace, or a registry package of the same name.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct DeclaredAlias {
+    pub(crate) name: String,
+    pub(crate) range: String,
+    external: bool,
+}
+
+impl DeclaredAlias {
+    /// Whether `lockfile` gives a different answer.
+    pub(crate) fn differs_with(&self, lockfile: Option<&dyn Lockfile>) -> bool {
+        self.external != installed_externally(lockfile, &self.name, &self.range)
+    }
+}
+
+/// Returns the declarations for which [`workspace_dependency_bindings`] let
+/// `lockfile` decide, sorted. One that a root `resolutions` entry replaces
+/// isn't among them. One that names `package` itself is, though it never
+/// makes an edge: whether it's a self-link still depends on the lockfile.
+pub(crate) fn declared_aliases(
+    package: &PackageNode,
+    manifest: &PackageJsonDependencies,
+    targets: &WorkspaceTargets,
+    redirects: &Redirects,
+    lockfile: Option<&dyn Lockfile>,
+) -> Vec<DeclaredAlias> {
+    let mut aliases: Vec<_> = manifest
+        .entries()
+        .filter(|(key, spec)| {
+            spec.starts_with("npm:")
+                && redirects
+                    .target_for_workspace(package.name.as_str(), &package.path, key, spec)
+                    .is_none()
+                && targets
+                    .dependency_target(&package.path, key, spec)
+                    .is_some()
+        })
+        .map(|(key, spec)| DeclaredAlias {
+            name: key.clone(),
+            range: spec.clone(),
+            external: installed_externally(lockfile, key, spec),
+        })
+        .collect();
+    aliases.sort();
+    aliases
 }

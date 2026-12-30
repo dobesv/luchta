@@ -27,8 +27,10 @@ const LOCKFILE_MARKER: &[u8] = b"__metadata:";
 /// Which Yarn reads the `resolutions`. They disagree on `**/name`: Yarn 1
 /// applies it at any depth, Yarn Berry ignores it (YN0057), so a later
 /// plain `name` entry wins there.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Dialect {
+    /// Also the answer when nothing says which Yarn is in use.
+    #[default]
     Classic,
     Berry,
 }
@@ -43,38 +45,53 @@ impl Dialect {
     /// ignores is not the safe side.
     ///
     /// A lockfile the caller supplied stands in for the one in `source`.
+    /// [`Dialect::without_sniffing`] makes the same choice from known facts.
     pub(super) fn detect(
         root: &Path,
         package_manager: Option<&str>,
         lockfile: Option<LockfileFormat>,
         source: &dyn ManifestSource,
     ) -> Self {
+        Self::without_sniffing(package_manager, lockfile)
+            .unwrap_or_else(|| Self::sniff(root, source))
+    }
+
+    /// The dialect the start of `<root>/yarn.lock` shows.
+    fn sniff(root: &Path, source: &dyn ManifestSource) -> Self {
+        // Bytes, not a string: the prefix can end inside a multibyte
+        // character.
+        source
+            .read_prefix(&root.join("yarn.lock"), LOCKFILE_SNIFF_BYTES)
+            .map_or(Self::Classic, |head| Self::sniff_text(&head))
+    }
+
+    /// The dialect the start of a `yarn.lock` shows, given its content or
+    /// any prefix at least [`LOCKFILE_SNIFF_BYTES`] long.
+    pub(super) fn sniff_text(lockfile: &[u8]) -> Self {
+        let limit = usize::try_from(LOCKFILE_SNIFF_BYTES).unwrap_or(usize::MAX);
+        lockfile[..lockfile.len().min(limit)]
+            .windows(LOCKFILE_MARKER.len())
+            .find(|window| *window == LOCKFILE_MARKER)
+            .map_or(Self::Classic, |_| Self::Berry)
+    }
+
+    /// The dialect `packageManager` names, else the one that writes
+    /// `lockfile`'s format, or `None` when neither says.
+    pub(super) fn without_sniffing(
+        package_manager: Option<&str>,
+        lockfile: Option<LockfileFormat>,
+    ) -> Option<Self> {
         if let Some(version) = package_manager.and_then(|pm| pm.strip_prefix("yarn@")) {
-            return if version.starts_with("1.") {
+            return Some(if version.starts_with("1.") {
                 Self::Classic
             } else {
                 Self::Berry
-            };
-        }
-        if let Some(format) = lockfile {
-            return match format {
-                LockfileFormat::Yarn1 => Self::Classic,
-                LockfileFormat::YarnBerry => Self::Berry,
-            };
-        }
-        // Bytes, not a string: the prefix can end inside a multibyte
-        // character.
-        let berry_lockfile = source
-            .read_prefix(&root.join("yarn.lock"), LOCKFILE_SNIFF_BYTES)
-            .is_ok_and(|head| {
-                head.windows(LOCKFILE_MARKER.len())
-                    .any(|window| window == LOCKFILE_MARKER)
             });
-        if berry_lockfile {
-            Self::Berry
-        } else {
-            Self::Classic
         }
+        lockfile.map(|format| match format {
+            LockfileFormat::Yarn1 => Self::Classic,
+            LockfileFormat::YarnBerry => Self::Berry,
+        })
     }
 }
 

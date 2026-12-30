@@ -18,8 +18,10 @@ use globset::{GlobBuilder, GlobMatcher};
 use luchta_lockfiles::Lockfile;
 use luchta_types::PackageName;
 
+mod lockfile_facts;
 mod root_manifest;
 
+pub use lockfile_facts::CurrentLockfile;
 use root_manifest::{Dialect, RootManifest};
 
 use crate::{
@@ -38,8 +40,11 @@ struct Redirect {
     range: Option<String>,
     /// Replacement specifier as written in the manifest.
     replacement: String,
+    /// Workspace the replacement names, going by manifests alone.
+    named_target: Option<PackageName>,
     /// Workspace the replacement resolves to, or `None` when it replaces the
-    /// dependency with an outside package.
+    /// dependency with an outside package. Differs from `named_target` when
+    /// the lockfile shows an `npm:` alias came from the registry.
     target: Option<PackageName>,
 }
 
@@ -145,6 +150,13 @@ pub(crate) struct Redirects {
     /// The root manifest's `name`, which parent-scoped entries use to target
     /// the root when it isn't a graph node.
     root_name: Option<String>,
+    /// The root manifest's `packageManager`.
+    package_manager: Option<String>,
+    /// The Yarn whose rules the entries were parsed by.
+    dialect: Dialect,
+    /// Whether the caller supplied the lockfile, so that its parsed format
+    /// was consulted for `dialect` rather than the start of `yarn.lock`.
+    lockfile_supplied: bool,
 }
 
 /// The ident Berry gives a root manifest without a `name`:
@@ -159,23 +171,23 @@ impl Redirects {
     ///
     /// Entries with unparsable patterns or non-string values are skipped, as
     /// Yarn Berry does: it warns (YN0057) and installs without them, so the
-    /// graph still matches what was installed. A missing or unreadable
-    /// manifest yields no entries: discovery already reports a broken root
-    /// manifest. `lockfile` is one the caller supplied in place of the root
-    /// `yarn.lock`; its format picks the Yarn dialect when `packageManager`
-    /// doesn't. Files are read from `source`.
+    /// graph still matches what was installed. `root_manifest` is the root
+    /// `package.json`'s text. A missing or unreadable manifest yields no
+    /// entries: discovery already reports a broken root manifest. `lockfile`
+    /// is one the caller supplied in place of the root `yarn.lock`; its format
+    /// picks the Yarn dialect when `packageManager` doesn't. Without one, the
+    /// start of `yarn.lock` is read from `source`.
     pub(crate) fn read(
         targets: &WorkspaceTargets,
+        root_manifest: Option<&str>,
         lockfile: Option<&dyn Lockfile>,
         source: &dyn ManifestSource,
     ) -> Self {
         let Some(root) = targets.root() else {
             return Self::default();
         };
-        let manifest = source
-            .read_to_string(&root.join("package.json"))
-            .ok()
-            .and_then(|contents| serde_json::from_str::<RootManifest>(&contents).ok())
+        let manifest = root_manifest
+            .and_then(|contents| serde_json::from_str::<RootManifest>(contents).ok())
             .unwrap_or_default();
         let dialect = Dialect::detect(
             root,
@@ -194,6 +206,8 @@ impl Redirects {
                 .map(|(pattern, value)| (pattern.as_str(), value.as_str())),
         );
         redirects.root_name = manifest.name;
+        redirects.package_manager = manifest.package_manager;
+        redirects.lockfile_supplied = lockfile.is_some();
         redirects
     }
 
@@ -221,6 +235,7 @@ impl Redirects {
                     name,
                     range,
                     replacement: replacement.to_string(),
+                    named_target: target.clone(),
                     target,
                 })
             })
@@ -229,25 +244,9 @@ impl Redirects {
             redirects,
             root: Some(root.to_path_buf()),
             root_name: None,
-        }
-    }
-
-    /// Drops the workspace target of `npm:` alias replacements the lockfile
-    /// records as installed from the registry. `"hf": "npm:has-flag@^4"`
-    /// names a local `has-flag`, but when that one is at 1.0.0 Yarn installs
-    /// `has-flag@npm:4.0.0`, so the entry is an outside replacement. Without
-    /// a lockfile entry for the alias, the name match stands.
-    pub(crate) fn confirm_alias_targets(&mut self, lockfile: Option<&dyn Lockfile>) {
-        let Some(lockfile) = lockfile else {
-            return;
-        };
-        for redirect in &mut self.redirects {
-            if redirect.target.is_some()
-                && redirect.replacement.starts_with("npm:")
-                && lockfile.resolves_outside_workspaces("", &redirect.name, &redirect.replacement)
-            {
-                redirect.target = None;
-            }
+            package_manager: None,
+            lockfile_supplied: false,
+            dialect,
         }
     }
 
