@@ -4,6 +4,7 @@
 use std::fs;
 
 use super::*;
+use crate::workspace_identity::WorkspaceIdentities;
 use luchta_types::PackageName;
 use luchta_workspace::PackageNode;
 use tempfile::TempDir;
@@ -787,6 +788,39 @@ fn portal_workspace_replacement_hashes_installed_children() {
             "workspace identity's installed closure did not change"
         );
     }
+}
+
+/// Cache keys already have these pairs for a dependency replaced with a
+/// portal. The workspace pairs added next to them have to spell them the same
+/// way, so that merging the two changes nothing.
+#[test]
+fn portal_workspace_pairs_include_the_ones_hashed_today() {
+    let root = TempDir::new().unwrap();
+    let packages = workspace(
+        root.path(),
+        r#"{"left-pad":"portal:./packages/c","left-pad/has-flag":"~4"}"#,
+        &[
+            ("a", r#"{"name":"a","dependencies":{"left-pad":"^1"}}"#),
+            ("c", r#"{"name":"c","dependencies":{"has-flag":"^4"}}"#),
+        ],
+    );
+    let lockfile = include_str!("../tests/common/portal-workspace.lock");
+    let graph = graph_with_lockfile(root.path(), &packages, lockfile);
+    let lockfile = parse_lockfile_content(lockfile);
+    let today = gather_pkg_dep_pairs(&packages[0], &graph, &lockfile).unwrap();
+    assert_eq!(has_flag_versions(&today), ["4.0.1"], "{today:?}");
+
+    let selected = SelectedDependencyRoot {
+        name: "left-pad".to_owned(),
+        version: "^1".to_owned(),
+        origin_package_path: packages[0].path.clone(),
+    };
+    let manifests = CheckedManifests::new(&graph, &lockfile, &FileSystemManifests).unwrap();
+    let mut pairs = WorkspaceIdentities::new(Vec::new())
+        .pairs(&manifests, &BTreeSet::from([selected]))
+        .unwrap();
+    pairs.retain(|(name, _)| !name.starts_with("workspace"));
+    assert_eq!(pairs.into_iter().collect::<Vec<_>>(), today);
 }
 
 #[test]

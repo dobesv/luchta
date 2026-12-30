@@ -124,6 +124,13 @@ See root `AGENTS.md` for workspace-wide validation, `walkdir` error rules, and r
 - Known limit: no check notices a lockfile change that moves edges from the
   lockfile redirect walk. Workspaces reached only through an override below an
   external package aren't part of a dependent's identity.
+- `PackageGraph::path_in_workspace` is the form of a package path that may go
+  into a cache key: relative to the root, with `/` separators. It's `None`
+  outside the root and for a graph built without one; don't fall back to the
+  absolute path, which differs between checkouts.
+- `PackageGraph::locator_bound_range` spells a declared path range the way
+  Berry's lockfile keys it. The rules and the expected values in its tests
+  come from Yarn 4.18.1 and lockfiles it wrote.
 
 ## Alias and `resolutions` precedence
 

@@ -600,3 +600,84 @@ fn unchanged_files_never_mismatch() {
         }
     }
 }
+
+#[test]
+fn path_in_workspace_is_relative_to_the_root() {
+    let (graph, _) = app_and_lib(ROOT, None);
+    assert_eq!(graph.workspace_root(), Some(Path::new("/ws")));
+    for (path, expected) in [
+        ("/ws", Some(".")),
+        ("/ws/", Some(".")),
+        ("/ws/packages/app", Some("packages/app")),
+        ("/ws/packages/lib/../app", Some("packages/app")),
+        ("/ws2/packages/app", None),
+        ("/ws/../app", None),
+    ] {
+        let relative = graph.path_in_workspace(Path::new(path));
+        assert_eq!(relative.as_deref(), expected, "{path}");
+    }
+
+    let without_root = PackageGraph::build_with_source(
+        Vec::new(),
+        None,
+        None,
+        &MemoryManifests::new([("/ws/package.json", ROOT)]),
+    )
+    .expect("build graph");
+    assert_eq!(without_root.workspace_root(), None);
+    assert_eq!(without_root.path_in_workspace(Path::new("/ws")), None);
+}
+
+/// The expected ranges are the ones Yarn 4.18.1 writes.
+#[test]
+fn locator_bound_range_names_the_declaring_package() {
+    let (graph, _) = app_and_lib(ROOT, None);
+    let bound = |path: &str, range| graph.locator_bound_range(Path::new(path), range);
+    let lib = "locator=%40org%2Flib%40workspace%3Apackages%2Flib";
+    for range in [
+        "file:./v",
+        "portal:../app",
+        "link:./v",
+        "patch:x@npm%3A1#./p",
+        "patch:x@npm:1#./p",
+        "patch:x@1#optional!./p",
+        "patch:x@npm%3A1#~/p&./p",
+    ] {
+        assert_eq!(
+            bound("/ws/packages/lib", range),
+            Some(format!("{range}::{lib}"))
+        );
+    }
+    for range in [
+        "^1",
+        "workspace:*",
+        "npm:x@1",
+        "portal:../app::locator=x",
+        "patch:x@npm%3A1#~/p",
+        "patch:x@npm%3A1#optional!~/p",
+        "patch:x@npm%3A1#/p",
+        "patch:x@npm%3A1#optional!builtin<compat/x>",
+    ] {
+        assert_eq!(bound("/ws/packages/lib", range), None, "{range}");
+    }
+    assert_eq!(bound("/ws/packages/other", "file:./v"), None);
+}
+
+#[test]
+fn package_at_normalizes_the_path() {
+    let (graph, _) = app_and_lib(r#"{"workspaces":["packages/*"]}"#, None);
+    let name = |path| graph.package_at(Path::new(path)).map(|p| p.name.as_str());
+    assert_eq!(name("/ws/packages/app"), Some("app"));
+    assert_eq!(name("/ws/packages/app/../lib"), Some("@org/lib"));
+    assert_eq!(name("/ws"), None, "a root without a name is no node");
+    assert_eq!(name("/ws/packages/other"), None);
+}
+
+#[test]
+fn locator_bound_range_covers_an_unnamed_root() {
+    let (graph, _) = app_and_lib(r#"{"workspaces":["packages/*"]}"#, None);
+    assert_eq!(
+        graph.locator_bound_range(Path::new("/ws"), "file:./v"),
+        Some("file:./v::locator=root-workspace-0b6124%40workspace%3A.".to_owned())
+    );
+}

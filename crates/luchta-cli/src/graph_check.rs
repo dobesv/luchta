@@ -1,7 +1,7 @@
 //! Reads manifests for a dependency collection, refusing any that no longer
 //! match the package graph.
 
-use std::path::Path;
+use std::{path::Path, sync::Arc};
 
 use luchta_lockfiles::Lockfile;
 use luchta_workspace::{CurrentLockfile, FileSystemManifests, ManifestSource, PackageGraph};
@@ -18,6 +18,7 @@ use crate::lockfile_state::LockfileState;
 pub(crate) struct CheckedManifests<'a> {
     package_graph: &'a PackageGraph,
     lockfile: Option<CurrentLockfile<'a>>,
+    shared_lockfile: Option<&'a Arc<dyn Lockfile>>,
     source: &'a dyn ManifestSource,
 }
 
@@ -30,6 +31,7 @@ impl<'a> CheckedManifests<'a> {
         lockfile: &'a LockfileState,
         source: &'a dyn ManifestSource,
     ) -> Result<Self> {
+        let shared_lockfile = lockfile.shared();
         let lockfile = lockfile.current()?;
         if package_graph.is_empty() {
             return Err(miette::miette!(
@@ -43,6 +45,7 @@ impl<'a> CheckedManifests<'a> {
         Ok(Self {
             package_graph,
             lockfile,
+            shared_lockfile,
             source,
         })
     }
@@ -54,6 +57,14 @@ impl<'a> CheckedManifests<'a> {
     /// The lockfile this collection uses, `None` when the project has none.
     pub(crate) fn lockfile(&self) -> Option<&'a dyn Lockfile> {
         self.lockfile.map(|lockfile| lockfile.parsed)
+    }
+
+    /// [`CheckedManifests::lockfile`] as a handle to keep. Two handles for
+    /// which [`Arc::ptr_eq`] holds are the same parsed lockfile. That isn't
+    /// true of plain addresses, which a new lockfile can take over once the
+    /// old one is dropped.
+    pub(crate) fn shared_lockfile(&self) -> Option<&'a Arc<dyn Lockfile>> {
+        self.shared_lockfile
     }
 
     /// The text of the manifest in `package_path`. The text that was checked

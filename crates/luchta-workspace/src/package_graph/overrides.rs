@@ -4,9 +4,26 @@
 use std::path::Path;
 
 use luchta_types::PackageName;
+use percent_encoding::{percent_decode_str, utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 
 use super::PackageGraph;
-use crate::resolutions::{Override, Parent};
+use crate::{
+    dependency_spec::normalize_path,
+    resolutions::{workspace_relative_path, Override, Parent},
+};
+
+/// What Node's `querystring.stringify`, which Berry encodes locators with,
+/// escapes in a value.
+const QUERY_VALUE: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'_')
+    .remove(b'.')
+    .remove(b'!')
+    .remove(b'~')
+    .remove(b'*')
+    .remove(b'\'')
+    .remove(b'(')
+    .remove(b')');
 
 /// What a root `resolutions` entry does to a dependency a workspace declares.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,15 +67,20 @@ impl PackageGraph {
         name: &str,
         range: &str,
     ) -> Option<ResolutionOverride> {
-        if let Some(package) = self.package_at(path) {
-            return self.override_for(package.name.as_str(), &package.path, name, range);
-        }
-        if self.redirects.root_is(path) {
-            // Parent-scoped entries name the root by its ident, such as
-            // `root-workspace-0b6124/left-pad` for one without a `name`.
-            return self.override_for(self.redirects.root_ident(), path, name, range);
-        }
-        None
+        // Parent-scoped entries name an unnamed root by its ident too, such as
+        // `root-workspace-0b6124/left-pad`.
+        self.override_for(self.ident_at(path)?, path, name, range)
+    }
+
+    /// The ident Yarn gives the workspace in the directory `path`.
+    fn ident_at(&self, path: &Path) -> Option<&str> {
+        self.package_at(path)
+            .map(|package| package.name.as_str())
+            .or_else(|| {
+                self.redirects
+                    .root_is(path)
+                    .then(|| self.redirects.root_ident())
+            })
     }
 
     /// Like [`PackageGraph::resolution_override`] for a dependency of an
@@ -75,6 +97,45 @@ impl PackageGraph {
         self.redirects
             .target_for(parent, name, range)
             .map(ResolutionOverride::from)
+    }
+
+    /// The workspace root the graph was built with, normalized, or `None`
+    /// when it was built without one.
+    pub fn workspace_root(&self) -> Option<&Path> {
+        self.targets.root()
+    }
+
+    /// Returns `path` relative to the workspace root with `/` separators, and
+    /// `.` for the root itself. `None` for a path outside the root, or when
+    /// the graph was built without one.
+    pub fn path_in_workspace(&self, path: &Path) -> Option<String> {
+        let root = self.workspace_root()?;
+        normalize_path(path)
+            .starts_with(root)
+            .then(|| workspace_relative_path(root, path))
+    }
+
+    /// Returns the range Berry's lockfile records for a path dependency
+    /// (`file:`, `portal:`, `link:` or `patch:`) that the workspace at `path`
+    /// declares as `range`, or that root `resolutions` contain when `path` is
+    /// the root:
+    /// `portal:../lib::locator=app%40workspace%3Apackages%2Fapp`. Two
+    /// packages can declare the same relative path and get different entries,
+    /// which only the bound range tells apart.
+    ///
+    /// `None` when Berry records `range` as it is, and for directories that
+    /// aren't workspaces. It leaves other specifiers and ranges that already
+    /// have a locator alone, as well as a `patch:` whose patch files don't
+    /// depend on the declaring package: absolute, `~/` for the project root,
+    /// or built in.
+    pub fn locator_bound_range(&self, path: &Path, range: &str) -> Option<String> {
+        if range.contains("::") || !depends_on_declaring_package(range) {
+            return None;
+        }
+        let ident = self.ident_at(path)?;
+        let locator = format!("{ident}@workspace:{}", self.path_in_workspace(path)?);
+        let locator = utf8_percent_encode(&locator, QUERY_VALUE);
+        Some(format!("{range}::locator={locator}"))
     }
 
     fn override_for(
@@ -101,4 +162,28 @@ impl From<Override<'_>> for ResolutionOverride {
             Override::External(replacement) => Self::Replacement(replacement.to_owned()),
         }
     }
+}
+
+/// Whether the directory of the package declaring `range` decides what it
+/// installs.
+fn depends_on_declaring_package(range: &str) -> bool {
+    match range.strip_prefix("patch:") {
+        Some(patch) => has_relative_patch_file(patch),
+        None => ["file:", "portal:", "link:"]
+            .iter()
+            .any(|protocol| range.starts_with(protocol)),
+    }
+}
+
+/// Reads the patch files of `<source>#<file>[&<file>...]` as Berry's
+/// `patchUtils` does. Each can have flags in front: `optional!./fix.patch`.
+fn has_relative_patch_file(patch: &str) -> bool {
+    let Some((_, files)) = patch.split_once('#') else {
+        return false;
+    };
+    let files = percent_decode_str(files).decode_utf8_lossy();
+    files.split('&').any(|file| {
+        let path = file.rsplit('!').next().unwrap_or(file);
+        !(path.starts_with("~/") || path.starts_with('/') || path.starts_with("builtin<"))
+    })
 }

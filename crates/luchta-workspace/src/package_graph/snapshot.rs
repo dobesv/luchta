@@ -146,7 +146,6 @@ impl PackageGraph {
     ///
     /// The result is a [`PackageNode::path`], or the workspace root when a
     /// path specifier names a root without a `name`, which has no node.
-    // qual:api
     pub fn declared_workspace(
         &self,
         package_path: &Path,

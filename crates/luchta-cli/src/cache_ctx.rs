@@ -117,10 +117,11 @@ struct PackageJsonExternalDeps {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct SelectedDependencyRoot {
-    name: String,
-    version: String,
-    origin_package_path: PathBuf,
+pub(crate) struct SelectedDependencyRoot {
+    pub(crate) name: String,
+    pub(crate) version: String,
+    /// The directory of the package that declares it.
+    pub(crate) origin_package_path: PathBuf,
 }
 
 pub(crate) fn gather_pkg_dep_pairs(
@@ -438,7 +439,15 @@ fn specific_package_path(
         })
 }
 
-fn collect_dep_pairs_for_package(
+/// Adds the pairs of dependency `name@version`, declared by the package at
+/// `package_path`, and of its lockfile closure. Adds none when the lockfile
+/// has no entry for it. `replacement` is looked up first, if there is one.
+///
+/// An edge that root `resolutions` send to a workspace ends the walk without a
+/// trace, so a workspace reached only that way is part of no cache key. That
+/// is deliberate: a filter that selects external packages only must not start
+/// depending on workspace manifests.
+pub(crate) fn collect_dep_pairs_for_package(
     lockfile: &dyn luchta_lockfiles::Lockfile,
     package_graph: &PackageGraph,
     package_path: &Path,
@@ -508,7 +517,7 @@ pub fn build_current_state<'a>(
 /// enter the closure through another package's edge (such as `app`'s
 /// `hf1: npm:has-flag@^1`), so a plain range is checked too. Local protocols
 /// never resolve to the registry.
-fn installed_from_registry(
+pub(crate) fn installed_from_registry(
     lockfile: &dyn luchta_lockfiles::Lockfile,
     package_path: &Path,
     name: &str,

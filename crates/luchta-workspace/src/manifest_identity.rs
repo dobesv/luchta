@@ -64,7 +64,6 @@ const DISCOVERY_FIELDS: [&str; 2] = ["name", "workspaces"];
 /// their order, because the order of `exports` conditions picks the winner.
 ///
 /// Fails when `manifest` isn't a JSON object or a covered field can't be read.
-// qual:api
 pub fn canonical_manifest_bytes(
     manifest: &str,
     extra_fields: &[String],
@@ -120,7 +119,6 @@ pub struct ManifestDeclaration {
 /// here, unlike in [`crate::effective_dependencies`]. A map that isn't an
 /// object of strings is an error, including the optional and peer maps, whose
 /// values graph construction doesn't check.
-// qual:api
 pub fn manifest_declarations(manifest: &str) -> Result<Vec<ManifestDeclaration>, WorkspaceError> {
     let mut fields = read_fields(manifest, &|field| {
         DependencyKind::ALL.iter().any(|kind| kind.field() == field)

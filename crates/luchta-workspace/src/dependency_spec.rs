@@ -113,6 +113,12 @@ impl WorkspaceTargets {
         self
     }
 
+    /// Returns the workspace in the directory `path`. That is
+    /// [`ROOT_PACKAGE_NAME`] for a root without a `name`.
+    pub(crate) fn name_at(&self, path: &Path) -> Option<&PackageName> {
+        self.paths.get(&normalize_path(path))
+    }
+
     /// Returns the workspace root used for root-relative paths, if known.
     pub(crate) fn root(&self) -> Option<&Path> {
         self.root.as_deref()
