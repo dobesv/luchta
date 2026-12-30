@@ -15,6 +15,9 @@ Luchta is a Cargo workspace with the following crate layout:
 - `crates/luchta-cache`: Filesystem-backed build cache, hashing, and skip logic (`thiserror`, filesystem records, no embedded DB). See `crates/luchta-cache/AGENTS.md` for shared-cache sharding, GC/writer concurrency, and schema-version rules.
 - `crates/luchta-worker`: Worker JSONL protocol, SDK runtime, and delegate proxy helpers. See `crates/luchta-worker/AGENTS.md` for subtask protocol v1 invariants, forwarder offer clamping, watcher paused-time stdout tests, and subtask E2E conventions.
 - `crates/luchta-yarn-env`: Computes the environment Yarn Berry injects when running a script (bin shims, `NODE_OPTIONS`, `npm_*`) from the PnP manifest via the `pnp` crate; `luchta-yarn-worker` uses it for direct execution. Its `test-fixture` feature exposes `PnpFixture`, a synthetic PnP project builder for other crates' tests.
+- `packages/workers`: The TypeScript worker runtime, an npm package published as
+  `@dobesv/luchta-workers` and not part of the Cargo workspace. See
+  [TypeScript workers package](#typescript-workers-package).
 - `xtask`: Project automation crate (standard Rust `xtask` pattern), run via the `cargo xtask` alias.
   `xtask/rustqual` pins the rustqual version `cargo xtask quality` builds; it is
   its own workspace, not a member of this one. `rustqual.toml` holds its settings.
@@ -180,6 +183,41 @@ need.
 The `Code quality` CI job runs the gate on pull requests and annotates the diff
 with what it finds. It is advisory: `.mergify.yml` doesn't require it.
 
+### TypeScript workers package
+
+`cargo nextest` doesn't run the tests in `packages/workers`. CI runs them in the
+`Workers package` job. After changing the package, `examples/luchta-config.mts`
+or the worker protocol, run them yourself. The tests run the `.ts` sources
+directly, so use the Node version in `.tool-versions`. From `packages/workers`:
+
+```bash
+npm ci                          # Install dev dependencies
+npm run typecheck               # Type-check the package, its tests and examples/luchta-config.mts
+npm test                        # Unit tests
+cargo build --workspace         # The end-to-end tests run target/debug/luchta and its workers
+npm run test:e2e                # End-to-end tests against the luchta binary
+cargo xtask pack-workers        # Build and pack the tarball; its path is the last line printed
+npm run smoke -- <tarball>      # Install that tarball in a temporary project and use it
+```
+
+- **Protocol changes:** `packages/workers/src/runtime/protocol.ts` mirrors the
+  protocol types in `crates/luchta-worker/src/lib.rs`. A protocol change in
+  `crates/luchta-worker` must update `protocol.ts` and the shared fixtures in
+  `crates/luchta-worker/tests/fixtures/subtasks/` in the same change. Both the
+  Rust and the TypeScript tests read those fixtures.
+- **Version:** Leave `version` in `packages/workers/package.json` at `0.0.0`.
+  `cargo xtask pack-workers` stamps the Cargo workspace version into the tarball.
+- **The tarball ships compiled JavaScript:** Node refuses to strip types from a
+  file under `node_modules` (`ERR_UNSUPPORTED_NODE_MODULES_TYPE_STRIPPING`), and
+  that includes a package inside Yarn PnP's cache zip. So the package's
+  `exports` point at `dist/`, which `tsc` builds at pack time, while the tests
+  import the `.ts` sources. Don't point `exports` at the sources.
+- **Config helpers are an example, not exports:** a `luchta-config.*` script
+  runs under plain `node`, often before dependencies are installed, so it can't
+  import an installed package. Reusable config code goes in
+  `examples/luchta-config.mts` for people to copy, and that file imports only
+  Node built-ins.
+
 ## Conventions
 - **No `target/`:** Never commit `target/` directories.
 - **Error Types:** Library errors should be clear and descriptive using `thiserror`.
@@ -239,11 +277,19 @@ driven entirely from changeset files. The flow:
    `Cargo.lock`, commits, and pushes a `luchta/v<version>` tag.
 3. The tag push triggers the **Release** workflow
    (`.github/workflows/release.yaml`), which cross-builds platform binaries and
-   uploads them to the GitHub Release.
+   uploads them to the GitHub Release. Its `workers` job packs
+   `packages/workers` and attaches `luchta-workers-v<version>.tgz` to the same
+   release. It waits for the binaries, because the first job to publish creates
+   the release and `scripts/install.sh` downloads them from the latest one. It
+   still runs when some platform builds fail, but fails without publishing if no
+   platform binary was published for the tag. The job passes the tag's version
+   to `cargo xtask pack-workers --expect-version`, which fails if it differs
+   from the Cargo workspace version, because the tarball is stamped with the
+   latter.
 
 To build a release on demand without cutting a version, run the **Release**
-workflow manually (`workflow_dispatch`) — it builds the binaries and uploads
-them as workflow artifacts instead of publishing a release.
+workflow manually (`workflow_dispatch`) — it builds the binaries and the workers
+tarball and uploads them as workflow artifacts instead of publishing a release.
 
 ## Dependency Updates & Auto-merge
 
@@ -275,7 +321,7 @@ them as workflow artifacts instead of publishing a release.
   `renovate/tsrs-toolchain`, and any PR labeled `automerge`. A batch only
   merges once every CI check is green. The `Check` job runs as a per-OS matrix
   (ubuntu/windows/macos, and also runs clippy), producing `Check (<os>)`
-  check-runs; alongside `Test` and `Format` (the job names in
+  check-runs; alongside `Test`, `Format` and `Workers package` (the job names in
   `.github/workflows/ci.yml`). If you rename or add a CI job, update the
   `merge_conditions` in `.mergify.yml` to match.
 - A PR that leaves the Mergify queue (failed checks, `checks_timeout`, or a

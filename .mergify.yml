@@ -22,6 +22,7 @@ queue_rules:
       - check-success=Check (macos-latest)
       - check-success=Test
       - check-success=Format
+      - check-success=Workers package
 
 pull_request_rules:
   - name: Automerge passing Renovate PRs

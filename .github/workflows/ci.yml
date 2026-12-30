@@ -136,6 +136,71 @@ jobs:
         if: always()
         run: pkill -f 'rclone rcd' || true
 
+  # Tests packages/workers (@dobesv/luchta-workers) against the binaries built
+  # from the same commit, then installs the packed tarball in a scratch project.
+  workers:
+    name: Workers package
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      # .tool-versions, because the tests run the .ts sources directly, which
+      # needs Node's type stripping (22.18 or later).
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version-file: .tool-versions
+
+      # The end-to-end tests run target/debug/luchta, its workers and filters.
+      - name: Build workspace
+        run: cargo build --workspace
+
+      - name: Install npm dependencies
+        working-directory: packages/workers
+        run: npm ci
+
+      - name: Type-check
+        working-directory: packages/workers
+        run: npm run typecheck
+
+      - name: Unit tests
+        working-directory: packages/workers
+        run: npm test
+
+      - name: End-to-end tests
+        working-directory: packages/workers
+        run: npm run test:e2e
+
+      # The tarball's path is the last line pack-workers prints.
+      - name: Pack the package
+        id: pack
+        shell: bash
+        run: |
+          cargo xtask pack-workers | tee "$RUNNER_TEMP/pack-workers.log"
+          echo "tarball=$(tail -n 1 "$RUNNER_TEMP/pack-workers.log")" >> "$GITHUB_OUTPUT"
+
+      - name: Smoke test the tarball
+        working-directory: packages/workers
+        env:
+          tarball: ${{ steps.pack.outputs.tarball }}
+        run: npm run smoke -- "$tarball"
+
+      - name: Check the tree is clean
+        run: |
+          changes="$(git status --porcelain)"
+          if [[ -n "$changes" ]]; then
+            echo "$changes"
+            echo "::error::The build modified tracked files or left untracked ones" >&2
+            exit 1
+          fi
+
   fmt:
     name: Format
     runs-on: ubuntu-latest

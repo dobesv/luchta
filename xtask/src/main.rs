@@ -6,6 +6,7 @@ use std::process::{Command, ExitCode, Stdio};
 use clap::{Args, Parser, Subcommand};
 use serde::Deserialize;
 
+mod pack_workers;
 mod quality;
 
 /// Project automation tasks for the Luchta workspace.
@@ -24,6 +25,8 @@ enum XtaskCommand {
     ListReleaseBins,
     /// Build Go TypeScript worker into target output directory.
     BuildWorker(BuildWorkerArgs),
+    /// Build the TypeScript worker runtime and pack its release tarball.
+    PackWorkers(pack_workers::PackWorkersArgs),
     /// Fail on rustqual findings a change adds or makes worse.
     ///
     /// Compares the working tree (or --head) with its merge base, using the
@@ -50,6 +53,7 @@ fn main() -> ExitCode {
         XtaskCommand::Install => install_bins(),
         XtaskCommand::ListReleaseBins => list_release_bins(),
         XtaskCommand::BuildWorker(args) => build_worker(args),
+        XtaskCommand::PackWorkers(args) => pack_workers::pack_workers(args),
         XtaskCommand::Quality(args) => quality::quality(args),
         XtaskCommand::Rustqual(args) => quality::rustqual(args),
     }

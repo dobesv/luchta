@@ -10,3 +10,7 @@
 # Isolated build dir used by agents
 /.harnx-target/
 test_scope
+
+# JavaScript packages
+node_modules/
+/packages/workers/dist/
