@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
+use futures::stream::{FuturesUnordered, StreamExt};
 use luchta_types::{DependsOn, PackageName, TaskDefinition, TaskId, TaskName, WorkerDefinition};
 use luchta_workspace::{PackageGraph, PackageNode};
 use petgraph::{
@@ -265,6 +266,41 @@ async fn resolve_one<R: TaskResolver>(
 ) -> (TaskId, Result<ResolveResult, String>) {
     let outcome = resolver.resolve(&worker, request).await;
     (task_id, outcome)
+}
+
+/// Resolve requests in flight at once when the CPU count is unknown.
+const FALLBACK_MAX_IN_FLIGHT: usize = 4;
+
+/// Runs the worker round-trips concurrently, bounded by the CPU count, and
+/// returns each task's outcome. `requests` must be sorted by task id.
+///
+/// A worker/IPC error is an outcome like any other, so that the caller can
+/// surface the first one in sorted order rather than the first to complete.
+///
+/// After an error no further requests are started, so a worker that doesn't
+/// answer costs one time limit rather than one per batch. That can't change
+/// which error surfaces: every request not started sorts after all those that
+/// were.
+async fn resolve_concurrently<R: TaskResolver>(
+    resolver: &R,
+    requests: Vec<(TaskId, String, ResolveTask)>,
+) -> HashMap<TaskId, Result<ResolveResult, String>> {
+    let max_in_flight = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(FALLBACK_MAX_IN_FLIGHT);
+    let mut outcomes = HashMap::with_capacity(requests.len());
+    let mut requests = requests
+        .into_iter()
+        .map(|(task_id, worker, request)| resolve_one(resolver, task_id, worker, request));
+    let mut in_flight: FuturesUnordered<_> = requests.by_ref().take(max_in_flight).collect();
+    let mut failed = false;
+
+    while let Some((task_id, outcome)) = in_flight.next().await {
+        failed |= outcome.is_err();
+        outcomes.insert(task_id, outcome);
+        in_flight.extend(requests.next().filter(|_| !failed));
+    }
+    outcomes
 }
 
 /// Abstraction over the worker round-trip used to resolve a task. The engine
@@ -927,19 +963,13 @@ impl ResolvedPipeline {
         resolver: &R,
         mode: ResolveMode,
     ) -> Result<Vec<PrunedTask>, ResolveError> {
-        use futures::stream::{FuturesUnordered, StreamExt};
-
         // Each task with a worker is resolved via an independent worker
         // round-trip (Accept / Modify / Prune / Reject). These round-trips are
         // IPC-bound and mutually independent, so they run concurrently (bounded)
         // rather than one-at-a-time. Task-graph mutations and prune collection
         // are then applied serially in a deterministic order, so diagnostics and
         // the resulting graph are identical to a sequential resolve.
-        let max_in_flight = std::thread::available_parallelism()
-            .map(std::num::NonZeroUsize::get)
-            .unwrap_or(4)
-            .max(1);
-
+        //
         // Deterministic iteration order so prune diagnostics are stable.
         let mut task_ids: Vec<TaskId> = self.tasks_by_id.keys().cloned().collect();
         task_ids.sort_by_key(TaskId::to_string);
@@ -969,26 +999,8 @@ impl ResolvedPipeline {
             requests.push((task_id, worker, request));
         }
 
-        // Phase 2: run the worker round-trips concurrently, bounded by
-        // `max_in_flight`, collecting each task's outcome. Completion order does
-        // not matter — outcomes are keyed by TaskId and applied deterministically
-        // in phase 3. A worker/IPC error is stored (not returned) here so that
-        // which error surfaces stays deterministic (sorted), matching the old
-        // sequential resolve rather than depending on completion order.
-        let mut in_flight = FuturesUnordered::new();
-        let mut outcomes: HashMap<TaskId, Result<ResolveResult, String>> =
-            HashMap::with_capacity(requests.len());
-        let mut requests = requests.into_iter();
-
-        for (task_id, worker, request) in requests.by_ref().take(max_in_flight) {
-            in_flight.push(resolve_one(resolver, task_id, worker, request));
-        }
-        while let Some((task_id, outcome)) = in_flight.next().await {
-            outcomes.insert(task_id, outcome);
-            if let Some((task_id, worker, request)) = requests.next() {
-                in_flight.push(resolve_one(resolver, task_id, worker, request));
-            }
-        }
+        // Phase 2: run the worker round-trips. Errors are among the outcomes.
+        let mut outcomes = resolve_concurrently(resolver, requests).await;
 
         // Phase 3: apply outcomes serially in deterministic (sorted) order so
         // graph mutations, prune diagnostics, and any surfaced worker/reject
@@ -2831,6 +2843,65 @@ mod tests {
                 assert_eq!(task.to_string(), "@repo/a#build");
             }
             other => panic!("expected Rejected error, got {other:?}"),
+        }
+    }
+
+    /// Fails `t000` slowly and `t001` at once; accepts anything else. Counts
+    /// the requests it was sent.
+    #[derive(Default)]
+    struct FailingResolver {
+        started: std::sync::atomic::AtomicUsize,
+    }
+
+    impl TaskResolver for FailingResolver {
+        async fn resolve(
+            &self,
+            _worker: &str,
+            request: ResolveTask,
+        ) -> Result<ResolveResult, String> {
+            self.started
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if request.name != "t001" {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+            match request.name.as_str() {
+                "t000" | "t001" => Err(format!("{} got no answer", request.name)),
+                _ => Ok(ResolveResult::accept()),
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn resolution_starts_no_requests_after_an_error() {
+        let max_in_flight =
+            std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get);
+        let pipeline = (0..max_in_flight * 3)
+            .map(|index| {
+                let name = TaskName::from(format!("@repo/a#t{index:03}").as_str());
+                (name, worker_task(vec![]))
+            })
+            .collect();
+        let resolver = FailingResolver::default();
+
+        let error = TaskGraph::build_resolved(
+            &package_graph_pair(),
+            &pipeline,
+            &empty_resolve_info(),
+            &HashMap::new(),
+            &resolver,
+            ResolveMode::Run,
+        )
+        .await
+        .expect_err("a failed request fails the build");
+
+        let started = resolver.started.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(started, max_in_flight, "requests started after the error");
+        // `t001` failed first, but `t000` sorts before it.
+        match error {
+            EngineError::Resolve(ResolveError::Worker { task, .. }) => {
+                assert_eq!(task.to_string(), "@repo/a#t000");
+            }
+            other => panic!("expected Worker error, got {other:?}"),
         }
     }
 

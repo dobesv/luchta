@@ -960,6 +960,34 @@ workers: {
 Then point a task at a worker with its `worker` field. Luchta ships several
 standard worker binaries and a set of composable filters.
 
+#### Workers that don't answer
+Before it builds the task graph, Luchta asks each worker how to handle its tasks
+(the `resolveTask` message). If a worker sends nothing at all for 120 seconds
+while a task waits for that answer, Luchta stops the worker, and the command
+fails with an error naming the worker and the task. If the limit is longer than
+10 seconds, it prints a warning after the first 10.
+
+The clock starts when Luchta sends the request, and starts over whenever the
+worker writes a protocol message to stdout, whichever task the message is for. A
+worker that answers a long queue slowly isn't stopped. Output on stderr doesn't
+count.
+
+Set `LUCHTA_RESOLVE_TIMEOUT_SECS` to a positive whole number of seconds to change
+the limit for all workers:
+
+```bash
+LUCHTA_RESOLVE_TIMEOUT_SECS=300 luchta check
+```
+
+Luchta ignores any other value and uses 120 seconds.
+
+The variable doesn't reach workers behind `luchta-yarn-filter`,
+`luchta-file-exists-filter`, `luchta-command-filter` or
+`luchta-extra-resolve-worker`. These give the worker they wrap a fixed 30 seconds
+to answer each `resolveTask`, and log messages from that worker don't extend it.
+
+Running a task has no time limit.
+
 #### Worker `dependsOn` and `dependencies`
 Workers can declare their own dependencies in the configuration.
 `workers.<name>.dependsOn` uses the same syntax as task `dependsOn` (see below).

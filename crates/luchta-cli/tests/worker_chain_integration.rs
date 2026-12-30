@@ -511,3 +511,36 @@ fn check_fails_fast_when_a_filtered_worker_cannot_start() {
         .stderr(predicate::str::contains("/nonexistent/worker"))
         .stderr(predicate::str::contains("No such file or directory"));
 }
+
+//------------------------------------------------------------------------------
+// Worker that never answers
+//------------------------------------------------------------------------------
+
+/// A live worker that reads requests but never replies must fail the command
+/// instead of leaving it waiting forever (#1413). The trailing `exit` keeps
+/// shells from replacing themselves with `cat`, which would close the worker's
+/// stdout and make this a crash.
+#[test]
+fn check_fails_when_a_worker_never_answers() {
+    let temp = assert_fs::TempDir::new().expect("create temp dir");
+    common::setup_workspace(&temp);
+    write_config(
+        &temp,
+        r#"{"concurrency":{"maxWeight":4},"tasks":{"build":{"worker":"x"}},"workers":{"x":{"command":"cat >/dev/null; exit"}}}"#,
+    );
+
+    assert_cmd::Command::cargo_bin("luchta")
+        .expect("find binary")
+        .env("NO_COLOR", "1")
+        .env("LUCHTA_RESOLVE_TIMEOUT_SECS", "1")
+        .arg("check")
+        .arg("--workspace-root")
+        .arg(temp.path())
+        .timeout(Duration::from_secs(60))
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("worker 'x'"))
+        .stderr(predicate::str::contains("a#build"))
+        .stderr(predicate::str::contains("sent nothing for 1s"))
+        .stderr(predicate::str::contains("LUCHTA_RESOLVE_TIMEOUT_SECS"));
+}

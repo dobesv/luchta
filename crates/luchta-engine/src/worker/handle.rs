@@ -11,7 +11,10 @@ use tokio::{
     task::JoinHandle,
 };
 
-use super::protocol::{WorkerMessage, WorkerResponse};
+use super::{
+    protocol::{WorkerMessage, WorkerResponse},
+    reply_clock::ReplyClock,
+};
 
 pub(crate) type JobSender = mpsc::Sender<WorkerResponse>;
 pub(crate) type WriterSender = mpsc::Sender<WorkerMessage>;
@@ -95,6 +98,18 @@ impl WorkerCrashState {
             Some(WorkerCrashInfo { detail })
         }
     }
+
+    /// The command and stderr tail, for a worker that was killed because it
+    /// stopped answering. Leaves out the exit status, which only shows the
+    /// signal we sent.
+    pub(crate) fn unresponsive_detail(&self, worker_name: &str) -> String {
+        let mut detail = format!("command: {}", self.command_line);
+        if !self.stderr_tail.is_empty() {
+            detail.push('\n');
+            detail.push_str(&format_stderr_block(worker_name, &self.stderr_tail));
+        }
+        detail
+    }
 }
 
 #[derive(Debug)]
@@ -109,6 +124,19 @@ pub(crate) struct WorkerHandle {
     pub(crate) reaper_task: Mutex<Option<JoinHandle<()>>>,
     pub(crate) is_shutdown: Arc<std::sync::atomic::AtomicBool>,
     pub(crate) crash_state: Arc<Mutex<WorkerCrashState>>,
+    pub(crate) reply_clock: Arc<ReplyClock>,
+}
+
+/// SIGKILLs a worker's process group when dropped. Held while an evicted worker
+/// shuts down: the kill still happens if that future is cancelled, and it also
+/// reaches a worker that ignored SIGTERM when only the group leader exited. The
+/// leader is `sh -c`, which many shells keep running as the worker's parent.
+pub(crate) struct KillGroupOnDrop(pub(crate) i32);
+
+impl Drop for KillGroupOnDrop {
+    fn drop(&mut self) {
+        super::io_tasks::kill_process_group(self.0);
+    }
 }
 
 pub(crate) struct WriterContext {

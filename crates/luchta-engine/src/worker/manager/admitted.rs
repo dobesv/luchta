@@ -191,26 +191,6 @@ impl WorkerManager {
             .await
     }
 
-    fn should_retry(
-        &self,
-        outcome: &Result<WorkerDonePayload, WorkerError>,
-        sink: Option<&ExecutionLogSink>,
-    ) -> bool {
-        // A channel close observed during manager shutdown is teardown, not a
-        // crash; surface it without a retry.
-        let Err(WorkerError::Crashed { worker, id, .. }) = outcome else {
-            return false;
-        };
-        if self.is_shutdown() {
-            return false;
-        }
-        write_diagnostic(
-            sink,
-            &format!("warning: worker '{worker}' crashed during job '{id}', retrying once"),
-        );
-        true
-    }
-
     // qual:allow(iosp) — the attempt's event loop: races the pending grant
     // against the next frame and hands each event to `attempt_step`.
     async fn run_attempt(
@@ -221,8 +201,9 @@ impl WorkerManager {
         (admission, attempt): (&mut RunAdmission, u32),
     ) -> Result<WorkerDonePayload, WorkerError> {
         let offered = request.subtask_version();
-        let (handle, job_id, mut rx) = self
-            .dispatch_message(worker_name, WorkerMessage::Run(request))
+        let handle = self.worker_for_job(worker_name, &request.id).await?;
+        let (job_id, mut rx) = self
+            .dispatch_message(worker_name, &handle, WorkerMessage::Run(request))
             .await?;
         let writer_tx = Arc::clone(&handle.writer_tx);
         let mut state = Attempt::new(admission, attempt, offered, (job_id.clone(), writer_tx));
