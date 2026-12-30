@@ -170,11 +170,10 @@ impl PackageGraph {
         })
     }
 
-    /// Returns the package whose root directory is `path`.
+    /// Returns the package whose root directory is `path`, spelled any way
+    /// that normalizes to it.
     pub fn package_at(&self, path: &Path) -> Option<&PackageNode> {
-        self.graph
-            .node_weights()
-            .find(|package| package.path == path)
+        self.node(self.targets.name_at(path)?).ok()
     }
 
     /// Tags graph with workspace root package name.

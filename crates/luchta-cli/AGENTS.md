@@ -49,6 +49,31 @@ Scoped invariants for dependency freshness in cache lookups and writes, and for
   An error on the first poll ends it at once. After that, `MAX_FAILED_POLLS`
   polls in a row that fail or reload end it.
 
+## What a workspace dependency adds to a cache key (`workspace_identity.rs`)
+
+`WorkspaceIdentities::pairs` gives the pairs for the workspaces that a task's
+selected dependencies bind to, and everything those depend on. Its module doc
+has the format. Nothing calls it yet: #1401's PR 4 merges its pairs into the
+key.
+
+- Use one `WorkspaceIdentities` per `PackageGraph`. Remembered digests are
+  checked against the manifest text and the lockfile, but not against the
+  graph, so the two sides of `--since`, a watch iteration that rebuilt the
+  graph, and a reload each need a new one.
+- A digest names the workspaces its package depends on by path and never
+  includes their digests. Folding those in would make it depend on where a
+  cycle was entered, and remembered digests would then depend on task order.
+- Read a package's manifest through `CheckedManifests` before asking for its
+  remembered digest. The read is what notices an edited dependency map.
+- In a Berry lockfile, look relative `file:`, `portal:`, `link:` and `patch:`
+  ranges up only as `PackageGraph::locator_bound_range` spells them. Looked up
+  as written, a missing entry is replaced by the root's or another package's.
+- `Binding::Portal` and `Binding::External` keep the `resolutions` value apart
+  from the range that is looked up, because only the first is what the user
+  wrote.
+- A workspace that `resolutions` put below an *external* package is left out;
+  `collect_dep_pairs_for_package` says why.
+
 ## `--since` base dependency closure (`base_workspace.rs`, `dep_closure_diff.rs`, `since.rs`)
 
 - `packages_changed_by_paths_and_lockfile` (`src/since.rs`) compares two

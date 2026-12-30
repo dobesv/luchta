@@ -31,6 +31,16 @@ impl LockfileState {
             })),
         }
     }
+
+    /// The parsed lockfile, `None` when there isn't one or it couldn't be
+    /// read or parsed;
+    /// [`LockfileState::current`] tells those apart.
+    pub(crate) fn shared(&self) -> Option<&Arc<dyn Lockfile>> {
+        match self {
+            Self::Parsed(parsed) => Some(&parsed.lockfile),
+            Self::Absent | Self::Failed(_) => None,
+        }
+    }
 }
 
 /// A parsed lockfile together with the text it was parsed from, which the

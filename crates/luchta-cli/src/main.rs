@@ -26,6 +26,7 @@ mod since;
 mod tool_versions;
 mod watch;
 mod why;
+mod workspace_identity;
 
 use std::path::Path;
 
