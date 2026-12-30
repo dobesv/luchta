@@ -195,6 +195,9 @@ impl WorkerRequest {
 /// defines works the same under a version 2 offer.
 pub const SUBTASK_PROTOCOL_VERSION: u32 = 2;
 
+/// First subtask protocol version with `runHeld`, `runReady` and `resumeRun`.
+pub const HELD_RUNS_VERSION: u32 = 2;
+
 /// Largest grant token the engine issues: JavaScript's
 /// `Number.MAX_SAFE_INTEGER` (2^53 - 1), so a JavaScript worker that parses
 /// `runSubtask` with `JSON.parse` echoes the token exactly.
@@ -435,13 +438,11 @@ impl WorkerResponse {
     }
 
     /// The `runHeld` frame giving back run `id`'s weight.
-    // qual:api
     pub fn run_held(id: impl Into<String>) -> Self {
         Self::RunHeld { id: id.into() }
     }
 
     /// The `runReady` frame asking for held run `id`'s weight back.
-    // qual:api
     pub fn run_ready(id: impl Into<String>) -> Self {
         Self::RunReady { id: id.into() }
     }

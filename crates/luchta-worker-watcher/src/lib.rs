@@ -11,6 +11,11 @@
 //!    work. Once the old worker has drained and exited, the replacement starts and the queued
 //!    work is replayed to it.
 //!
+//! A queued `run` that was offered subtask protocol version 2 or later gives its scheduling
+//! weight back while it waits (`runHeld`), and starts once the replacement is up and the engine
+//! has weight for it again (`runReady`, then `resumeRun`). Otherwise a draining job that uses
+//! subtasks could wait for weight the queued runs hold, while they wait for it to finish.
+//!
 //! In-flight tasks are never abandoned: the engine treats a `done` with a non-zero exit code as
 //! a real task failure (no retry), so failing a task on restart would spuriously break the
 //! build. Two worker versions are deliberately never run at once — it is low value (a restart
@@ -51,5 +56,7 @@
 
 pub mod cli;
 pub mod generation;
+mod held;
+mod output;
 pub mod router;
 pub mod watch;

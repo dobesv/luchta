@@ -12,7 +12,7 @@
 //! check who held weight when.
 
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::OnceLock;
@@ -49,7 +49,16 @@ enum Wrapper {
     LazyWorker,
     /// `luchta-worker-watcher`, watching a file nobody touches.
     Watcher,
+    /// `luchta-worker-watcher`, watching [`RELOAD_FILE`]. What luchta sends it
+    /// is copied to [`TO_WATCHER_LOG`], and its lifecycle log goes to
+    /// [`WATCHER_LOG`], so a test can wait for either.
+    ReloadedWatcher,
 }
+
+/// Files in the state directory, see [`Wrapper::ReloadedWatcher`].
+const RELOAD_FILE: &str = "reload.txt";
+const TO_WATCHER_LOG: &str = "to-watcher.log";
+const WATCHER_LOG: &str = "watcher.log";
 
 fn build_bin(name: &str) -> PathBuf {
     escargot::CargoBuild::new()
@@ -78,7 +87,7 @@ fn quoted(path: &Path) -> String {
 }
 
 /// The worker command line for `wrapper` around `worker`.
-fn worker_command(wrapper: Wrapper, worker: String) -> String {
+fn worker_command(wrapper: Wrapper, worker: String, state: &Path) -> String {
     match wrapper {
         Wrapper::None => worker,
         Wrapper::Legacy => format!("python3 {} {worker}", quoted(Path::new(LEGACY_WRAPPER))),
@@ -86,6 +95,13 @@ fn worker_command(wrapper: Wrapper, worker: String) -> String {
         Wrapper::Watcher => format!(
             "{} --watch never-touched.txt -- {worker}",
             quoted(watcher_bin())
+        ),
+        Wrapper::ReloadedWatcher => format!(
+            "tee {} | LUCHTA_WORKER_WATCHER_DEBUG=1 {} --watch {} --debounce-ms 50 -- {worker} 2>{}",
+            quoted(&state.join(TO_WATCHER_LOG)),
+            quoted(watcher_bin()),
+            quoted(&state.join(RELOAD_FILE)),
+            quoted(&state.join(WATCHER_LOG)),
         ),
     }
 }
@@ -126,7 +142,7 @@ impl Fixture {
             quoted(state.path())
         );
         // A JSON string literal, quotes included.
-        let command = Value::from(worker_command(wrapper, worker)).to_string();
+        let command = Value::from(worker_command(wrapper, worker, state.path())).to_string();
         common::write_executable(
             workspace.child("luchta-config.sh").path(),
             &format!(
@@ -231,6 +247,35 @@ impl Fixture {
             .expect("open local cache")
             .read(task_id)
             .is_some()
+    }
+
+    /// Adds a line to the worker's event log, for a `wait_event` in the plan.
+    fn log_event(&self, event: &str) {
+        self.append_line("events.log", event);
+    }
+
+    fn append_line(&self, name: &str, line: &str) {
+        fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.state.path().join(name))
+            .and_then(|mut file| file.write_all(format!("{line}\n").as_bytes()))
+            .unwrap_or_else(|error| panic!("append to {name}: {error}"));
+    }
+
+    /// Whether a line of the state file `name` contains all of `parts`.
+    fn logged(&self, name: &str, parts: &[&str]) -> bool {
+        read_lines(&self.state.path().join(name))
+            .iter()
+            .any(|line| parts.iter().all(|part| line.contains(part)))
+    }
+
+    /// Changes the watched file until the watcher has started a drain. The
+    /// first change can come before the watch is set up; changes during a
+    /// drain are ignored.
+    fn reload_until_draining(&self) -> bool {
+        self.append_line(RELOAD_FILE, "changed");
+        self.logged(WATCHER_LOG, &["draining generation 0"])
     }
 
     fn release(&self, barrier: &str) {
@@ -1004,4 +1049,63 @@ fn held_run_lends_its_weight_through_lazy_worker() {
 fn held_run_lends_its_weight_through_watcher() {
     require_nextest();
     held_run_lends_its_weight_through(Wrapper::Watcher);
+}
+
+/// Budget 4: the parent, `gate#prep` and `lib#build` all fit at once.
+const RELOAD_TASKS: &str = r#"{"app#test":{"worker":"fx","weight":1},"prep":{"worker":"fx","weight":1},"build":{"worker":"fx","weight":2,"dependsOn":["gate#prep"]}}"#;
+
+/// The reload stall of #1392: the parent's unit needs 3 of the 4 weight while
+/// the weight-2 build waits in the watcher for the parent to finish. If the
+/// build kept its weight, neither could go on.
+#[test]
+fn watcher_reload_finishes_while_a_run_waits_behind_a_subtask_parent() {
+    require_nextest();
+    let fx = Fixture::new(
+        OVERLAP_PACKAGES,
+        RELOAD_TASKS,
+        serde_json::json!({
+            "gate#prep": {"wait_event": "harness draining"},
+            "app#test": {
+                "wait_event": "harness build-sent",
+                "subtasks": [["unit-1", 3]],
+            },
+        }),
+        Wrapper::ReloadedWatcher,
+    );
+
+    let child = Drained::new(fx.spawn(&["test", "build"]))
+        .wait_until("the parent and the gate to start", || {
+            fx.has_event("app#test start") && fx.has_event("gate#prep start")
+        })
+        .wait_until("the drain", || fx.reload_until_draining());
+    fx.log_event("harness draining");
+    let child = child.wait_until("the build's run to reach the watcher", || {
+        fx.logged(TO_WATCHER_LOG, &[r#""type":"run""#, r#""id":"lib#build""#])
+    });
+    fx.log_event("harness build-sent");
+    let output = child.wait();
+    assert!(
+        output.status.success(),
+        "{}\nevents: {:#?}\nwatcher: {:#?}",
+        describe(&output),
+        fx.events(),
+        read_lines(&fx.state.path().join(WATCHER_LOG))
+    );
+
+    assert_eq!(fx.runs_for("app#test").len(), 1);
+    assert_eq!(fx.runs_for("lib#build").len(), 1);
+    fx.assert_before("app#test done 0", "lib#build start");
+    assert!(fx.logged(WATCHER_LOG, &["started worker generation 1"]));
+
+    let trace = fx.trace();
+    let index = |ev: &str, kind: &str, task: &str| {
+        trace_index(&trace, |e| {
+            e["ev"] == ev && e["task"] == task && (kind.is_empty() || e["kind"] == kind)
+        })
+        .unwrap_or_else(|| panic!("no {ev} for {task}: {trace:#?}"))
+    };
+    let held = index("run_held", "", "lib#build");
+    let unit_granted = index("acquire_granted", "subtask", "app#test");
+    let resumed = index("run_resumed", "", "lib#build");
+    assert!(held < unit_granted && unit_granted < resumed, "{trace:#?}");
 }

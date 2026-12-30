@@ -1,13 +1,13 @@
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-use luchta_worker::{
-    ProxyError, ResolveResult, SharedWriter, StdinFailure, WorkerMessage, WorkerResponse,
-};
+use luchta_worker::{ProxyError, SharedWriter, StdinFailure, WorkerMessage, WorkerResponse};
 use tokio::io::{stderr, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::generation::{in_flight_kind, Generation, InFlightKind};
+use crate::held::{can_hold, Backlog, Resumed};
+use crate::output::ResponseWriter;
 
 pub enum RouterEvent {
     Inbound(WorkerMessage),
@@ -80,12 +80,11 @@ pub struct MessageRouter {
     /// A predecessor finishing its in-flight tasks before the replacement starts.
     /// Present only while `current` is `None`; the two are never live together.
     draining: Option<Generation>,
-    /// Work received while draining, replayed to the replacement once the old
-    /// worker has finished and exited (no work runs on two worker versions at once).
-    pending: VecDeque<WorkerMessage>,
+    /// Work that arrived while draining.
+    backlog: Backlog,
     next_gen_id: u64,
     command: Vec<String>,
-    stdout: Box<dyn AsyncWrite + Unpin + Send>,
+    output: ResponseWriter,
     stderr_writer: SharedWriter,
     events_tx: mpsc::Sender<RouterEvent>,
     shutting_down: bool,
@@ -116,10 +115,10 @@ impl MessageRouter {
         Ok(Self {
             current: Some(current),
             draining: None,
-            pending: VecDeque::new(),
+            backlog: Backlog::default(),
             next_gen_id: 1,
             command,
-            stdout,
+            output: ResponseWriter::new(stdout),
             stderr_writer,
             events_tx,
             shutting_down: false,
@@ -128,18 +127,28 @@ impl MessageRouter {
         })
     }
 
+    /// Handles events until shutdown is complete or an error means the router
+    /// can't go on, for example because the replacement didn't start or stdout
+    /// is broken.
+    ///
+    /// After an error the watcher exits without answering the jobs it still
+    /// has. The engine treats that as a worker crash and retries them, held
+    /// runs included, while a `done(1)` would fail them for good. The
+    /// delegates are shut down either way: dropping one doesn't reach the
+    /// processes it started.
     pub async fn run(
         mut self,
         mut events_rx: mpsc::Receiver<RouterEvent>,
     ) -> Result<(), ProxyError> {
+        let mut outcome = Ok(());
         while let Some(event) = events_rx.recv().await {
-            self.handle_event(event).await?;
-            if self.should_stop() {
+            outcome = self.handle_event(event).await;
+            if outcome.is_err() || self.should_stop() {
                 break;
             }
         }
-
-        self.shutdown_remaining().await
+        let stopped = self.shutdown_remaining().await;
+        outcome.and(stopped)
     }
 
     async fn handle_event(&mut self, event: RouterEvent) -> Result<(), ProxyError> {
@@ -162,6 +171,12 @@ impl MessageRouter {
         // Generations relay subtask frames through luchta-worker's types, so
         // never offer the worker more than this build can relay.
         let message = message.clamp_subtask_offer();
+        let can_start = self.current.is_some();
+        if let Some(resumed) = self.backlog.held.resume(&message, can_start) {
+            // No generation has this run yet, so it can't be routed like the
+            // continuations below.
+            return self.continue_held_run(resumed).await;
+        }
         if message.is_continuation() {
             // Routed even while shutting down: the run may need it to finish.
             return self.route_continuation(message).await;
@@ -172,10 +187,51 @@ impl MessageRouter {
         if self.current.is_some() {
             self.send_to_current(message).await
         } else {
-            // A predecessor is draining; hold new work until the replacement starts.
-            self.pending.push_back(message);
-            Ok(())
+            self.queue_during_drain(message).await
         }
+    }
+
+    /// Keeps new work until the replacement starts.
+    ///
+    /// The engine gave a `run` its weight before sending it. If the draining
+    /// worker has a job with subtasks left to start, those need weight too,
+    /// and a queued run that kept its own could leave too little for the drain
+    /// ever to finish. So a run gives its weight back where the engine
+    /// supports that. An engine or wrapper that offers no more than version 1
+    /// can't take it back, and a `resolveTask` has no weight.
+    async fn queue_during_drain(&mut self, message: WorkerMessage) -> Result<(), ProxyError> {
+        if !can_hold(&message) {
+            self.backlog.pending.push_back(message);
+            return Ok(());
+        }
+        let id = message.id().to_owned();
+        self.backlog.held.hold(message);
+        self.log_lifecycle(format!("holding run {id} until the replacement starts"))
+            .await;
+        self.output.write_frame(&WorkerResponse::run_held(id)).await
+    }
+
+    /// Answers a `resumeRun` for a held run: the engine has given it weight
+    /// again.
+    async fn continue_held_run(&mut self, resumed: Resumed) -> Result<(), ProxyError> {
+        match resumed {
+            Resumed::Start(message) => self.send_to_current(message).await,
+            Resumed::HeldAgain(id) => self.output.write_frame(&WorkerResponse::run_held(id)).await,
+        }
+    }
+
+    /// Ends every held run with `done(1)` at shutdown. Allowed at any point of
+    /// a hold, including after `runReady`.
+    async fn fail_held_runs(&mut self) -> Result<(), ProxyError> {
+        for id in self.backlog.held.take_all() {
+            log_router_error(
+                &self.stderr_writer,
+                format!("worker-watcher: failing held run {id}: the watcher is shutting down"),
+            )
+            .await;
+            self.output.fail_job(&id, InFlightKind::Run).await?;
+        }
+        Ok(())
     }
 
     async fn send_to_current(&mut self, message: WorkerMessage) -> Result<(), ProxyError> {
@@ -192,19 +248,19 @@ impl MessageRouter {
                         ),
                     )
                     .await;
-                    self.synthesize_terminal_for_failed_send(&id, kind).await?;
+                    self.output.fail_job(&id, kind).await?;
                 }
                 Ok(())
             }
             // No live worker (only reachable during shutdown teardown). Fail the job
             // so the engine is not left waiting for a response.
-            None => self.synthesize_terminal_for_failed_send(&id, kind).await,
+            None => self.output.fail_job(&id, kind).await,
         }
     }
 
     /// Delivers a `runSubtask` or `resumeRun` to the generation that has the run.
     ///
-    /// Both continue an in-flight run, so they are never queued in `pending`
+    /// Both continue an in-flight run, so they are never queued in the backlog
     /// (that would deadlock a draining run waiting for one) and never go to a
     /// generation that doesn't own the run. If no generation owns it, the run
     /// already finished or was failed when its generation was reaped, so the
@@ -254,8 +310,7 @@ impl MessageRouter {
             format!("router failed to send {kind} for {id} to generation {gen_id}: {error}"),
         )
         .await;
-        self.synthesize_terminal_for_failed_send(&id, InFlightKind::Run)
-            .await?;
+        self.output.fail_job(&id, InFlightKind::Run).await?;
         match slot {
             Slot::Draining => self.finish_drain_if_idle().await,
             Slot::Current => Ok(()),
@@ -286,13 +341,13 @@ impl MessageRouter {
     ) -> Result<(), ProxyError> {
         if self.current.as_ref().is_some_and(|c| c.id() == gen_id) {
             if self.current.as_mut().unwrap().on_response(&response) {
-                self.write_response(&response).await?;
+                self.output.write_frame(&response).await?;
             }
             return Ok(());
         }
         if self.draining.as_ref().is_some_and(|d| d.id() == gen_id) {
             if self.draining.as_mut().unwrap().on_response(&response) {
-                self.write_response(&response).await?;
+                self.output.write_frame(&response).await?;
             }
             return self.finish_drain_if_idle().await;
         }
@@ -382,8 +437,11 @@ impl MessageRouter {
 
     /// Fails whatever the generation still had in flight and terminates it.
     async fn reap(&mut self, generation: Generation) -> Result<(), ProxyError> {
-        self.synthesize_terminals_for(&generation).await?;
-        generation.shutdown().await
+        // Shut it down even if stdout is broken: once this returns, nothing
+        // else can.
+        let reported = self.output.fail_jobs_of(&generation).await;
+        let stopped = generation.shutdown().await;
+        reported.and(stopped)
     }
 
     /// Begins replacing the current worker when a watched file changes.
@@ -391,7 +449,7 @@ impl MessageRouter {
     /// There is only ever one worker process. If the current worker is idle it is
     /// terminated at once and the replacement starts immediately. If it is busy, it
     /// is moved to the draining slot to finish its in-flight tasks; new work is
-    /// queued (see [`Self::handle_inbound`]) until it has finished and exited, at
+    /// queued (see [`Self::queue_during_drain`]) until it has finished and exited, at
     /// which point the replacement starts and the queue is replayed. Running two
     /// worker versions at once is deliberately avoided: it is low value (a restart
     /// only happens when the worker source is edited or rebuilt) and a correctness
@@ -448,24 +506,29 @@ impl MessageRouter {
             ),
         )
         .await;
-        self.synthesize_terminals_for(&drained).await?;
-        drained.shutdown().await?;
+        self.reap(drained).await?;
         self.complete_drain().await
     }
 
     /// Starts the replacement worker once a predecessor has finished draining and
-    /// replays work queued during the drain. The caller has already reaped the
-    /// drained generation. During shutdown this still runs queued work — so the
-    /// engine is not left waiting — then closes the replacement's stdin so it exits.
+    /// replays work queued during the drain, then announces the held runs. The
+    /// caller has already reaped the drained generation. During shutdown this
+    /// still runs queued work — so the engine is not left waiting — then closes
+    /// the replacement's stdin so it exits.
     async fn complete_drain(&mut self) -> Result<(), ProxyError> {
-        if self.shutting_down && self.pending.is_empty() {
+        if self.shutting_down && self.backlog.pending.is_empty() {
             return Ok(());
         }
         self.throttle_restart().await;
         self.spawn_current().await?;
-        let pending = std::mem::take(&mut self.pending);
+        let pending = std::mem::take(&mut self.backlog.pending);
         for message in pending {
             self.send_to_current(message).await?;
+        }
+        for id in self.backlog.held.mark_ready() {
+            self.output
+                .write_frame(&WorkerResponse::run_ready(id))
+                .await?;
         }
         if self.shutting_down {
             if let Some(current) = self.current.as_ref() {
@@ -527,6 +590,8 @@ impl MessageRouter {
             return Ok(());
         }
         self.shutting_down = true;
+        // Stdin is closed, so no `resumeRun` can arrive any more.
+        self.fail_held_runs().await?;
         // Stop new dispatch and let the live worker finish its in-flight jobs and
         // exit on its own: closing stdin signals EOF, and the run loop reaps it when
         // its stdout closes (see `handle_stdout_closed`). If a drain is in progress
@@ -581,49 +646,21 @@ impl MessageRouter {
                 ),
             )
             .await;
-            self.synthesize_terminals_for(&current).await?;
-            current.shutdown().await?;
+            self.reap(current).await?;
         }
         if let Some(draining) = self.draining.take() {
-            self.synthesize_terminals_for(&draining).await?;
-            draining.shutdown().await?;
+            self.reap(draining).await?;
         }
-        self.pending.clear();
+        self.backlog.pending.clear();
         Ok(())
     }
 
-    async fn synthesize_terminals_for(
-        &mut self,
-        generation: &Generation,
-    ) -> Result<(), ProxyError> {
-        let in_flight = generation.drain_in_flight();
-        for (id, kind) in in_flight {
-            self.synthesize_terminal_for_failed_send(&id, kind).await?;
-        }
-        Ok(())
-    }
-
-    async fn synthesize_terminal_for_failed_send(
-        &mut self,
-        id: &str,
-        kind: InFlightKind,
-    ) -> Result<(), ProxyError> {
-        self.write_response(&failed_send_response(id, kind)).await
-    }
-
-    async fn write_response(&mut self, response: &WorkerResponse) -> Result<(), ProxyError> {
-        let line = serde_json::to_string(response)?;
-        self.stdout.write_all(line.as_bytes()).await?;
-        self.stdout.write_all(b"\n").await?;
-        self.stdout.flush().await?;
-        Ok(())
-    }
-
+    /// Held runs don't count: shutdown failed them all when it began.
     fn should_stop(&self) -> bool {
         self.shutting_down
             && self.current.is_none()
             && self.draining.is_none()
-            && self.pending.is_empty()
+            && self.backlog.pending.is_empty()
     }
 
     async fn shutdown_remaining(&mut self) -> Result<(), ProxyError> {
@@ -634,16 +671,6 @@ impl MessageRouter {
             draining.shutdown().await?;
         }
         Ok(())
-    }
-}
-
-fn failed_send_response(id: &str, kind: InFlightKind) -> WorkerResponse {
-    match kind {
-        InFlightKind::Run => WorkerResponse::done(id, 1),
-        InFlightKind::Resolve => WorkerResponse::resolved(
-            id,
-            ResolveResult::reject("worker restarted before resolve completed"),
-        ),
     }
 }
 

@@ -42,8 +42,16 @@ watcher's post-failure output boundary.
   (`WorkerMessage::is_continuation`). A forwarder must send them to the
   delegate that owns the run and never filter or resolve them again.
   `MessageRouter::handle_inbound` routes both even while `shutting_down` is
-  true, so an in-flight parent can finish. Adding a continuation variant means
-  updating `WorkerMessage::is_continuation()` (`matches!` won't fail to
+  true, so an in-flight parent can finish. The watcher is the one forwarder that
+  also answers `ResumeRun` itself, for runs in its `HeldRuns`
+  (`crates/luchta-worker-watcher/src/held.rs`): no generation owns those yet,
+  so `handle_inbound` checks there before it looks for the owner. The engine
+  puts no time limit on a hold, so a watcher that keeps running must follow
+  `runHeld` with `runReady` once the drain ends, and shutdown fails held runs
+  with `done(1)`. When the router stops on an error it must exit without
+  answering them: the engine's crash path then retries each run once, which a
+  `done(1)` would prevent. Adding a continuation variant means updating
+  `WorkerMessage::is_continuation()` (`matches!` won't fail to
   compile), each wrapper's `dispatch_message` (`luchta-command-filter`,
   `luchta-extra-resolve-worker`, `luchta-file-exists-filter`,
   `luchta-lazy-worker`, `luchta-yarn-filter`) to call `forward_continuation`,
@@ -105,6 +113,13 @@ watcher's post-failure output boundary.
   before a post-send log line hits disk.
 - `Fixture::new` inserts `tasks_json` directly into the generated config, so
   bare task names match every package; use `pkg#task` keys to target one.
+- Workers inherit luchta's environment, but `scripts/nextest-hermetic.sh`
+  removes most variables before a test starts, so one set in front of
+  `cargo nextest run` doesn't reach them. Set it in the test, or on the
+  worker's command line as `Wrapper::ReloadedWatcher` does.
+- Don't poll the scheduling trace while luchta runs. It goes through a
+  `BufWriter` that is written out when it fills up or the run ends. Wait for
+  the fixture's `events.log` or a log the wrapper writes instead.
 - Wrap spawned `luchta watch` children in `Drained` so stdout/stderr pipes
   drain continuously and an early exit fails immediately instead of waiting for
   `STEP_TIMEOUT`.
