@@ -1,12 +1,15 @@
 # luchta-worker
 
-Contributor invariants for the worker protocol, subtask protocol v1, forwarders,
+Contributor invariants for the worker protocol, the subtask protocol, forwarders,
 and subtask tests. See root `README.md` ("Worker subtasks") for the wire
 contract and known gaps, and `../luchta-worker-watcher/README.md` §3 for the
 watcher's post-failure output boundary.
 
-## Subtask protocol v1 and forwarders
+## Subtask protocol and forwarders
 
+- `SUBTASK_PROTOCOL_VERSION` is 2. Version 2 only adds `runHeld`, `runReady`
+  and `resumeRun`; those frames carry no `version`, so the engine checks them
+  against the offer alone (`admitted/version.rs::check_hold_version`).
 - Keep `WorkerResponse::SpawnSubtasks.version` as `Option<u32>` with
   `#[serde(default, skip_serializing_if = "Option::is_none")]` (`src/lib.rs`).
   Changing it to `u32` turns a missing or `null` version into a decode crash
@@ -15,8 +18,8 @@ watcher's post-failure output boundary.
   which is what reports it as a live protocol error for the offending job.
 - `tests/fixtures/subtasks/*.json` are canonical, byte-exact round-trip fixtures
   checked by `tests/subtask_fixtures.rs` (including serde struct field order)
-  and mirrored by the TypeScript runtime in `SmartestEdu/app`. Any change to a
-  frame shape or field order is a protocol change; update the TS copy and
+  and read by the TypeScript runtime's tests in `packages/workers`. Any change
+  to a frame shape or field order is a protocol change; update `protocol.ts` and
   `crates/luchta-cli/tests/fixtures/subtask_worker.py` together.
 - `JobContext::spawn_subtasks` (`src/runtime.rs`) stamps the negotiated version
   from `WorkerRequest::subtask_version()`, not `SUBTASK_PROTOCOL_VERSION`
@@ -28,13 +31,25 @@ watcher's post-failure output boundary.
   `MessageRouter::handle_inbound` in `crates/luchta-worker-watcher/src/router.rs`).
   An offer of `0` is dropped. Add a test calling
   `luchta_test_support::subtasks::assert_middleware_forwards_subtasks` (which
-  checks grants `[(1 << 53) - 1, 7]`) for any new bundled wrapper binary.
+  checks grants `[(1 << 53) - 1, 7]` and a held run's `resumeRun`) for any new
+  bundled wrapper binary.
 - A wrapper binary's `main` must go through `run_wrapper_main`
   (`src/wrapper_main.rs`): dropping the runtime waits for tokio's blocked stdin
   read, so a failed wrapper would hang its caller (#1406). Cover a new one with
   `luchta_test_support::stdin_open::assert_fails_with_stdin_open`.
-- `MessageRouter::handle_inbound` routes `WorkerMessage::RunSubtask` even while
-  `shutting_down` is true so an in-flight parent can finish.
+- `RunSubtask` and `ResumeRun` continue a run the worker already has
+  (`WorkerMessage::is_continuation`). A forwarder must send them to the
+  delegate that owns the run and never filter or resolve them again.
+  `MessageRouter::handle_inbound` routes both even while `shutting_down` is
+  true, so an in-flight parent can finish. Adding a continuation variant means
+  updating `WorkerMessage::is_continuation()` (`matches!` won't fail to
+  compile), each wrapper's `dispatch_message` (`luchta-command-filter`,
+  `luchta-extra-resolve-worker`, `luchta-file-exists-filter`,
+  `luchta-lazy-worker`, `luchta-yarn-filter`) to call `forward_continuation`,
+  `crates/luchta-worker-watcher/src/generation.rs` (`in_flight_kind` →
+  `InFlightKind::Run`, `tracked_kind` → `None`), and
+  `packages/workers/src/runtime/runWorker.ts` (whose `switch` has a `default:`
+  branch).
 
 ## Engine admission (`crates/luchta-engine/src/worker/manager/admitted*`)
 
@@ -45,6 +60,15 @@ watcher's post-failure output boundary.
 - `Attempt::on_subtask_done` checks both grant presence and key match before
   removing from `Attempt.dispatched`, so a mismatched key cannot consume a live
   grant.
+- A held run owns no weight (`Attempt.held` means `self.admission.parent` is
+  `None`). Its `runReady` acquisition uses `Attempt.pending`, the same slot as
+  subtask acquisitions, so dropping the attempt cancels either, and skips the
+  memory-pressure gate (`admitted/held.rs`, `admitted/grant.rs::resume_run`).
+  `Attempt::on_held` must emit `run_held` before clearing
+  `self.admission.parent`: dropping the permit first can wake a queued
+  acquisition on another thread and let its grant appear ahead of `run_held` in
+  the trace. `resume_run` emits `run_resumed` only after sending `resumeRun`,
+  so a failed write drops the permit without logging a resume.
 - `check_spawn_version` checks each `spawnSubtasks` frame independently against
   `1..=offered`.
 - `admitted/tests/harness.rs::check_conservation` checks `in_use <= handed_out`

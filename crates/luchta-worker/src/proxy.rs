@@ -249,8 +249,8 @@ impl DelegateHandle {
         }
     }
 
-    /// Writes a continuation of an in-flight job (a `runSubtask` grant) to the
-    /// delegate without registering a response waiter.
+    /// Writes a continuation of an in-flight job (`runSubtask` or `resumeRun`) to
+    /// the delegate without registering a response waiter.
     ///
     /// Continuations share their parent's id, so going through
     /// [`send`](DelegateHandle::send) would fail with
@@ -258,8 +258,8 @@ impl DelegateHandle {
     /// waiter. The delegate is never spawned here: a continuation for a
     /// delegate that isn't running has no parent to continue, so it fails with
     /// [`ProxyError::DelegateClosed`]. The message is forwarded whether or not
-    /// this proxy still has a waiter for the id; the end worker ignores grants
-    /// for jobs it doesn't know.
+    /// this proxy still has a waiter for the id; the end worker ignores
+    /// continuations of jobs it doesn't know.
     pub async fn send_continuation(&self, message: &WorkerMessage) -> Result<(), ProxyError> {
         let stdin = self.running_stdin().await?;
         let line = serde_json::to_string(message)?;
@@ -360,13 +360,16 @@ impl DelegateHandle {
         self.exit_status.lock().await.as_ref().copied()
     }
 
-    /// Forwards a `runSubtask` grant with [`send_continuation`](Self::send_continuation),
+    /// Forwards a `runSubtask` or `resumeRun` with [`send_continuation`](Self::send_continuation),
     /// describing a failure the way middleware reports other delegate errors.
     pub async fn forward_continuation(&self, message: &WorkerMessage) -> Result<(), String> {
         match self.send_continuation(message).await {
             Ok(()) => Ok(()),
             Err(error) => Err(self
-                .failure_message("delegate failed to accept subtask grant", error)
+                .failure_message(
+                    &format!("delegate failed to accept {}", message.kind()),
+                    error,
+                )
                 .await),
         }
     }
@@ -1493,14 +1496,24 @@ done
             None,
         );
 
-        let error = handle
-            .send_continuation(&WorkerMessage::RunSubtask(RunSubtask::new(
-                "parent", "a", 1, 1,
-            )))
-            .await
-            .expect_err("no delegate to receive the grant");
+        let grant = WorkerMessage::RunSubtask(RunSubtask::new("parent", "a", 1, 1));
+        let resume = WorkerMessage::ResumeRun {
+            id: "parent".to_owned(),
+        };
+        for (message, kind) in [(grant, "runSubtask"), (resume, "resumeRun")] {
+            let error = handle
+                .send_continuation(&message)
+                .await
+                .expect_err("no delegate to receive the continuation");
+            assert!(matches!(error, ProxyError::DelegateClosed(_)), "{error:?}");
 
-        assert!(matches!(error, ProxyError::DelegateClosed(_)), "{error:?}");
+            let reported = handle
+                .forward_continuation(&message)
+                .await
+                .expect_err("no delegate to receive the continuation");
+            let context = format!("delegate failed to accept {kind}: command=");
+            assert!(reported.starts_with(&context), "{reported}");
+        }
     }
 
     #[tokio::test]

@@ -54,19 +54,28 @@ void test('a legacy run gets no subtask API', async () => {
   assert.equal(offered, false);
 });
 
-void test('runSubtask for an unknown run and unknown message types are not answered', async () => {
+void test('stray runSubtask, resumeRun and unknown message types are not answered', async t => {
   const worker: Worker = { run: () => Promise.resolve(0) };
+  const stderr = t.mock.method(process.stderr, 'write', () => true);
   const frames = await driveSubtaskWorker(
     worker,
     ['{"type":"run","id":"a","command":"x"}'],
     {
       extraLines: [
         '{"type":"runSubtask","id":"ghost","key":"k","weight":1,"grant":5}',
+        '{"type":"resumeRun","id":"a"}',
         '{"type":"somethingNew","id":"a"}',
       ],
     },
   );
   assert.deepEqual(frames, [{ type: 'done', id: 'a', exitCode: 0 }]);
+  const logged = stderr.mock.calls.map(call => String(call.arguments[0]));
+  assert.ok(
+    logged.includes(
+      "luchta worker: ignoring resumeRun for a: the run isn't held\n",
+    ),
+    logged.join(''),
+  );
 });
 
 void test('a legacy boolean offer gets no subtask API', async () => {

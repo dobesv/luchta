@@ -5,7 +5,8 @@ use tokio::sync::watch;
 use super::harness::{is, Rig};
 use crate::admission::AdmissionGate;
 
-fn gated_rig(max: u32) -> (Rig, watch::Sender<bool>) {
+/// A rig under memory pressure until `false` is sent.
+pub(super) fn gated_rig(max: u32) -> (Rig, watch::Sender<bool>) {
     let (held_tx, held_rx) = watch::channel(true);
     let rig = Rig::configured(max, |executor| {
         executor.with_admission_gate(AdmissionGate::from_watch(held_rx))

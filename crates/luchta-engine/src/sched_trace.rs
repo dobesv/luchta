@@ -18,6 +18,10 @@
 //! - `subtask_dispatched`: `task`, `attempt`, `key`, `weight`, `grant` (the
 //!   token sent in `runSubtask`; also for weight-0 subtasks, which need no
 //!   acquisition).
+//! - `run_held` / `run_resumed`: `task`, `attempt`. The worker held the run
+//!   and gave its weight back; the engine took the weight again and sent
+//!   `resumeRun`. The task's own acquisition and release events show the
+//!   weight itself.
 //! - `gate_wait_start` / `gate_wait_end`: `task`, `attempt`; the end event
 //!   carries `reason`: `clear` or `idle` when the gate let the subtask
 //!   through, `cancelled` when the acquisition was dropped while waiting

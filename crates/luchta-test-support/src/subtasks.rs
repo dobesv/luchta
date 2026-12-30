@@ -1,32 +1,34 @@
 //! Shared fixtures for exercising the subtask frames (`spawnSubtasks`,
-//! `runSubtask`, `subtaskDone`) through a worker or a middleware chain.
+//! `runSubtask`, `subtaskDone`, and version 2's `runHeld`, `runReady` and
+//! `resumeRun`) through a worker or a middleware chain.
 //!
 //! The delegate is a small Python worker: when its run request offers
 //! subtasks it asks for two of them, waits for a `runSubtask` grant for each,
 //! reports `subtaskDone` per grant (echoing its token) and finishes the parent
 //! once both are done.
-//! Without the offer it finishes the run immediately. Middleware tests put it
-//! behind the binary under test and drive the exchange with
-//! [`run_subtask_exchange`].
-
-use std::io::{BufRead, BufReader, Write};
-use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::mpsc;
-use std::thread;
-use std::time::{Duration, Instant};
+//! Without the offer it finishes the run immediately. A run whose command is
+//! [`HELD_COMMAND`] goes through a version 2 hold instead: the delegate sends
+//! `runHeld` and `runReady`, and finishes the run on `resumeRun`.
+//! Middleware tests put it behind the binary under test and drive the exchange
+//! with [`run_subtask_exchange`] or [`assert_middleware_forwards_subtasks`].
 
 use serde_json::{json, Value};
+
+mod running_worker;
+
+use running_worker::RunningWorker;
 
 /// Id of the parent run every exchange uses.
 pub const PARENT_ID: &str = "parent";
 
-const FRAME_TIMEOUT: Duration = Duration::from_secs(20);
-const EXIT_POLL_INTERVAL: Duration = Duration::from_millis(20);
+/// Command of a run the delegate holds until it gets `resumeRun`.
+pub const HELD_COMMAND: &str = "held";
 
 const SUBTASK_DELEGATE: &str = r#"
 import json, sys
 
 pending = {}
+held = set()
 
 def emit(frame):
     sys.stdout.write(json.dumps(frame) + "\n")
@@ -44,6 +46,11 @@ for line in sys.stdin:
         if not offered:
             emit({"type": "done", "id": msg["id"], "exitCode": 0})
             continue
+        if msg["command"] == "held" and offer >= 2:
+            held.add(msg["id"])
+            emit({"type": "runHeld", "id": msg["id"]})
+            emit({"type": "runReady", "id": msg["id"]})
+            continue
         pending[msg["id"]] = {"a", "b"}
         emit({"type": "spawnSubtasks", "id": msg["id"], "version": 1,
               "subtasks": [{"key": "a", "weight": 1}, {"key": "b", "weight": 2}]})
@@ -59,6 +66,13 @@ for line in sys.stdin:
         if not keys:
             del pending[msg["id"]]
             emit({"type": "done", "id": msg["id"], "exitCode": 0})
+    elif kind == "resumeRun":
+        if msg["id"] not in held:
+            sys.stderr.write("unexpected resume: " + line + "\n")
+            sys.stderr.flush()
+            continue
+        held.discard(msg["id"])
+        emit({"type": "done", "id": msg["id"], "exitCode": 0})
     elif kind == "resolveTask":
         emit({"type": "resolved", "id": msg["id"], "result": {"decision": "accept"}})
 "#;
@@ -94,16 +108,30 @@ done
     ]
 }
 
-/// The `run` frame for the parent job, with subtasks offered.
+/// The `run` frame for the parent job, with version 1 subtasks offered.
 pub fn parent_run_frame() -> Value {
+    run_frame("parent", 1)
+}
+
+/// The `run` frame for a run the delegate holds, offered at version 2.
+pub fn held_run_frame() -> Value {
+    run_frame(HELD_COMMAND, 2)
+}
+
+fn run_frame(command: &str, offer: u32) -> Value {
     json!({
         "type": "run",
         "id": PARENT_ID,
-        "command": "parent",
+        "command": command,
         "cwd": null,
         "env": {},
-        "subtasks": 1,
+        "subtasks": offer,
     })
+}
+
+/// The `resumeRun` frame for the parent job.
+pub fn resume_run_frame() -> Value {
+    json!({"type": "resumeRun", "id": PARENT_ID})
 }
 
 /// The `runSubtask` grant frame for one key of the parent job.
@@ -134,41 +162,47 @@ pub struct SubtaskExchange {
 ///
 /// Panics if a frame does not arrive within the timeout, so a middleware that
 /// drops a grant fails the test instead of hanging it.
-// qual:allow(complexity, error_handling) reason: "test helper: a panic is how it reports a broken exchange"
 pub fn run_subtask_exchange(program: &str, args: &[String]) -> SubtaskExchange {
-    let mut worker = WorkerGuard {
-        child: spawn_worker(program, args),
-        armed: true,
-    };
-    let mut stdin = worker.child.stdin.take().expect("worker stdin");
-    let frames_rx = read_frames(&mut worker.child);
-
-    write_frame(&mut stdin, &parent_run_frame());
-    let mut frames = Vec::new();
-    let spawn = wait_for_frame(&frames_rx, &mut frames, "spawnSubtasks");
+    let mut worker = RunningWorker::start(program, args);
+    worker.send(&parent_run_frame());
+    let spawn = worker.wait_for("spawnSubtasks");
     let mut grants = Vec::new();
     for ((key, weight), grant) in requested_subtasks(&spawn).into_iter().zip(EXCHANGE_GRANTS) {
-        write_frame(&mut stdin, &run_subtask_frame(&key, weight, grant));
+        worker.send(&run_subtask_frame(&key, weight, grant));
         grants.push((key, grant));
     }
-    wait_for_frame(&frames_rx, &mut frames, "done");
-    drop(stdin);
+    worker.wait_for("done");
+    worker.into_exchange(grants)
+}
 
-    let (success, stderr) = finish_worker(worker);
-    SubtaskExchange {
-        frames,
-        grants,
-        success,
-        stderr,
-    }
+/// Starts `program args...`, sends a run the delegate holds, answers its
+/// `runReady` with `resumeRun`, and collects frames until the run's `done`.
+fn run_held_exchange(program: &str, args: &[String]) -> SubtaskExchange {
+    let mut worker = RunningWorker::start(program, args);
+    worker.send(&held_run_frame());
+    worker.wait_for("runReady");
+    worker.send(&resume_run_frame());
+    worker.wait_for("done");
+    worker.into_exchange(Vec::new())
 }
 
 /// Asserts the exchange shows the full passthrough: one `spawnSubtasks` with
 /// protocol version 1, a `subtaskDone` echoing the grant token sent for every
 /// requested key, and a successful parent `done`, all for the parent id, with
 /// the worker exiting cleanly.
-// qual:allow(complexity, error_handling) reason: "test helper: a panic is how it reports a broken exchange"
 pub fn assert_subtask_passthrough(exchange: &SubtaskExchange) {
+    assert_frame_kinds(
+        exchange,
+        &["spawnSubtasks", "subtaskDone", "subtaskDone", "done"],
+    );
+    assert_spawn_version_and_grants(exchange);
+}
+
+/// Asserts the worker exited cleanly after writing exactly `expected` (leaving
+/// out `log` and `progress`), all for the parent id, and that `done` reports
+/// success.
+// qual:allow(complexity, error_handling) reason: "test helper: a panic is how it reports a broken exchange"
+fn assert_frame_kinds(exchange: &SubtaskExchange, expected: &[&str]) {
     assert!(
         exchange.success,
         "worker should exit successfully; frames: {:?}; stderr: {}",
@@ -181,16 +215,13 @@ pub fn assert_subtask_passthrough(exchange: &SubtaskExchange) {
         .map(|frame| frame["type"].as_str().unwrap_or_default().to_owned())
         .collect::<Vec<_>>();
     assert_eq!(
-        kinds,
-        ["spawnSubtasks", "subtaskDone", "subtaskDone", "done"],
+        kinds, expected,
         "frames: {:?}; stderr: {}",
-        exchange.frames,
-        exchange.stderr
+        exchange.frames, exchange.stderr
     );
     for frame in &exchange.frames {
         assert_eq!(frame["id"], PARENT_ID, "frame: {frame}");
     }
-    assert_spawn_version_and_grants(exchange);
     let done = exchange.frames.last().expect("done frame");
     assert_eq!(done["exitCode"], 0, "stderr: {}", exchange.stderr);
 }
@@ -214,58 +245,6 @@ fn assert_spawn_version_and_grants(exchange: &SubtaskExchange) {
     assert_eq!(echoed, exchange.grants, "frames: {:?}", exchange.frames);
 }
 
-// qual:allow(complexity, error_handling) reason: "test helper: a panic is how it reports a broken exchange"
-fn spawn_worker(program: &str, args: &[String]) -> Child {
-    Command::new(program)
-        .args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap_or_else(|error| panic!("spawn {program}: {error}"))
-}
-
-fn read_frames(child: &mut Child) -> mpsc::Receiver<Value> {
-    let stdout = child.stdout.take().expect("worker stdout");
-    let (tx, rx) = mpsc::channel();
-    thread::spawn(move || {
-        for line in BufReader::new(stdout).lines() {
-            let Ok(line) = line else { break };
-            let Ok(frame) = serde_json::from_str::<Value>(&line) else {
-                continue;
-            };
-            if tx.send(frame).is_err() {
-                break;
-            }
-        }
-    });
-    rx
-}
-
-fn write_frame(stdin: &mut ChildStdin, frame: &Value) {
-    writeln!(stdin, "{frame}").expect("write frame to worker");
-    stdin.flush().expect("flush worker stdin");
-}
-
-// qual:allow(complexity, error_handling) reason: "test helper: a panic is how it reports a broken exchange"
-fn wait_for_frame(rx: &mpsc::Receiver<Value>, frames: &mut Vec<Value>, kind: &str) -> Value {
-    let deadline = Instant::now() + FRAME_TIMEOUT;
-    loop {
-        // Checked before receiving: `recv_timeout` with no time left still
-        // returns a queued frame, so a worker that keeps writing other frames
-        // would otherwise never hit the deadline.
-        let frame = deadline
-            .checked_duration_since(Instant::now())
-            .filter(|remaining| !remaining.is_zero())
-            .and_then(|remaining| rx.recv_timeout(remaining).ok())
-            .unwrap_or_else(|| panic!("timed out waiting for {kind}; frames so far: {frames:?}"));
-        frames.push(frame.clone());
-        if frame["type"] == kind {
-            return frame;
-        }
-    }
-}
-
 fn requested_subtasks(spawn: &Value) -> Vec<(String, u64)> {
     spawn["subtasks"]
         .as_array()
@@ -280,48 +259,10 @@ fn requested_subtasks(spawn: &Value) -> Vec<(String, u64)> {
         .collect()
 }
 
-/// Owns the worker process for the length of an exchange: if a frame wait
-/// panics, dropping the guard kills and reaps the worker instead of leaking it.
-struct WorkerGuard {
-    child: Child,
-    armed: bool,
-}
-
-impl Drop for WorkerGuard {
-    fn drop(&mut self) {
-        if self.armed {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-        }
-    }
-}
-
-// qual:allow(complexity, error_handling) reason: "test helper: a panic is how it reports a broken exchange"
-fn finish_worker(mut worker: WorkerGuard) -> (bool, String) {
-    let child = &mut worker.child;
-    let deadline = Instant::now() + FRAME_TIMEOUT;
-    let status = loop {
-        if let Some(status) = child.try_wait().expect("poll worker") {
-            break status;
-        }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            break child.wait().expect("wait for killed worker");
-        }
-        thread::sleep(EXIT_POLL_INTERVAL);
-    };
-    let mut stderr = String::new();
-    if let Some(mut pipe) = child.stderr.take() {
-        let _ = std::io::Read::read_to_string(&mut pipe, &mut stderr);
-    }
-    // Reaped above, so the guard has nothing left to clean up.
-    worker.armed = false;
-    (status.success(), stderr)
-}
-
-/// Runs the full exchange through middleware `program`, started as
-/// `program <stage_args...> -- <subtask delegate>`, and asserts the grants
-/// reached the delegate and the parent finished.
+/// Runs a subtask exchange and a held-run exchange through middleware
+/// `program`, started as `program <stage_args...> -- <subtask delegate>`, and
+/// asserts the grants and `resumeRun` reached the delegate and both runs
+/// finished.
 // qual:test_helper
 pub fn assert_middleware_forwards_subtasks(program: &str, stage_args: &[&str]) {
     let args = stage_args
@@ -331,4 +272,8 @@ pub fn assert_middleware_forwards_subtasks(program: &str, stage_args: &[&str]) {
         .chain(subtask_delegate_command())
         .collect::<Vec<_>>();
     assert_subtask_passthrough(&run_subtask_exchange(program, &args));
+    assert_frame_kinds(
+        &run_held_exchange(program, &args),
+        &["runHeld", "runReady", "done"],
+    );
 }

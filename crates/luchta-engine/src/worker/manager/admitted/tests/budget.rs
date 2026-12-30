@@ -25,7 +25,7 @@ async fn queued_build_starts_when_parent_spawns_and_subtasks_fill_budget_after()
     let request = conn.expect_run().await;
     assert_eq!(
         request.subtasks,
-        Some(1),
+        Some(2),
         "engine offers subtasks on every run"
     );
 

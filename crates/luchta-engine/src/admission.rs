@@ -126,6 +126,21 @@ impl JobBudget {
     pub(crate) fn clamp(&self, weight: u32) -> u32 {
         weight.min(self.max_weight)
     }
+
+    /// Acquire the task's own `weight` again after `attempt` gave it back.
+    pub(crate) async fn acquire_parent(
+        &self,
+        attempt: u32,
+        weight: u32,
+    ) -> Result<TracedPermit, AcquireError> {
+        let info = AcqInfo {
+            task: self.task.clone(),
+            attempt,
+            key: None,
+            weight,
+        };
+        acquire_traced(&self.semaphore, &self.trace, info).await
+    }
 }
 
 /// Admission context for one worker `run` job: the parent task's weight and
@@ -135,7 +150,7 @@ pub(crate) struct RunAdmission {
     pub(crate) budget: Arc<JobBudget>,
     pub(crate) parent_weight: u32,
     /// The parent permit; dropped at the attempt's first non-empty
-    /// `spawnSubtasks`.
+    /// `spawnSubtasks`, and between `runHeld` and `resumeRun`.
     pub(crate) parent: Option<TracedPermit>,
 }
 
@@ -146,14 +161,8 @@ impl RunAdmission {
         if self.parent.is_some() {
             return Ok(());
         }
-        let budget = &self.budget;
-        let info = AcqInfo {
-            task: budget.task.clone(),
-            attempt,
-            key: None,
-            weight: self.parent_weight,
-        };
-        self.parent = Some(acquire_traced(&budget.semaphore, &budget.trace, info).await?);
+        let permit = self.budget.acquire_parent(attempt, self.parent_weight);
+        self.parent = Some(permit.await?);
         Ok(())
     }
 }

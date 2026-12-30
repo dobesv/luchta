@@ -419,7 +419,7 @@ fn build_starts_while_subtask_spawning_test_task_runs() {
     );
 
     assert!(!fx.has_event("gate#test") && !fx.has_event("lib#test"));
-    assert_eq!(fx.runs_for("app#test")[0]["subtasks"], 1);
+    assert_eq!(fx.runs_for("app#test")[0]["subtasks"], 2);
     // The worker holds both grants until the build has started, so the build
     // ran while the test task (and its subtasks) were still in flight.
     fx.assert_before("lib#build start", "app#test settled unit-1");
@@ -782,7 +782,7 @@ fn watch_with_switch(switch: Switch) -> Fixture {
 fn watch_offers_subtasks_by_default() {
     require_nextest();
     let fx = watch_with_switch(Switch::Default);
-    assert_eq!(fx.runs_for("app#test")[0]["subtasks"], 1);
+    assert_eq!(fx.runs_for("app#test")[0]["subtasks"], 2);
     assert!(fx.has_event("app#test spawned"), "{:#?}", fx.events());
 }
 
@@ -872,7 +872,7 @@ fn bad_spawn_version_through(wrapper: Wrapper, spawn_version: Value) -> String {
 }
 
 const NO_VERSION: &str = "spawnSubtasks has no subtask protocol version";
-const VERSION_TWO: &str = "spawnSubtasks uses subtask protocol version 2; offered 1..=1";
+const VERSION_THREE: &str = "spawnSubtasks uses subtask protocol version 3; offered 1..=2";
 
 #[test]
 fn spawn_without_version_through_lazy_worker_is_a_protocol_error() {
@@ -889,10 +889,10 @@ fn spawn_with_null_version_through_lazy_worker_is_a_protocol_error() {
 }
 
 #[test]
-fn spawn_with_version_two_through_lazy_worker_is_a_protocol_error() {
+fn spawn_with_version_three_through_lazy_worker_is_a_protocol_error() {
     require_nextest();
-    let output = bad_spawn_version_through(Wrapper::LazyWorker, 2.into());
-    assert!(output.contains(VERSION_TWO), "{output}");
+    let output = bad_spawn_version_through(Wrapper::LazyWorker, 3.into());
+    assert!(output.contains(VERSION_THREE), "{output}");
 }
 
 #[test]
@@ -910,10 +910,10 @@ fn spawn_with_null_version_through_watcher_is_a_protocol_error() {
 }
 
 #[test]
-fn spawn_with_version_two_through_watcher_is_a_protocol_error() {
+fn spawn_with_version_three_through_watcher_is_a_protocol_error() {
     require_nextest();
-    let output = bad_spawn_version_through(Wrapper::Watcher, 2.into());
-    assert!(output.contains(VERSION_TWO), "{output}");
+    let output = bad_spawn_version_through(Wrapper::Watcher, 3.into());
+    assert!(output.contains(VERSION_THREE), "{output}");
 }
 
 /// The engine's grants survive the lazy worker and the watcher: a full
@@ -940,4 +940,68 @@ fn grants_round_trip_through_lazy_worker_and_watcher() {
         assert!(fx.has_event("app#test settled unit-1"));
         assert!(fx.has_event("app#test settled unit-2"));
     }
+}
+
+/// A held run gives its weight 3 to the weight-2 build and gets it back only
+/// after the build finishes. It can still spawn subtasks once it has resumed.
+fn held_run_lends_its_weight_through(wrapper: Wrapper) {
+    let fx = Fixture::new(
+        OVERLAP_PACKAGES,
+        OVERLAP_TASKS,
+        serde_json::json!({
+            "gate#prep": {"wait_event": "app#test held"},
+            "app#test": {
+                "held_until": "lib#build start",
+                "subtasks": [["unit-1", 1]],
+                "spawn_version": 2,
+            },
+            "lib#build": {"wait_event": "app#test ready"},
+        }),
+        wrapper,
+    );
+
+    let output = wait_with_timeout(fx.spawn(&["test", "build"]));
+    assert!(
+        output.status.success(),
+        "{}\nevents: {:#?}",
+        describe(&output),
+        fx.events()
+    );
+    fx.assert_before("app#test held", "lib#build start");
+    fx.assert_before("lib#build done 0", "app#test resumed");
+    fx.assert_before("app#test resumed", "app#test settled unit-1");
+
+    let trace = fx.trace();
+    let held = trace_index(&trace, |e| e["ev"] == "run_held" && e["task"] == "app#test")
+        .expect("hold traced");
+    let build_granted = trace_index(&trace, |e| is_task_event(e, "acquire_granted", "lib#build"))
+        .expect("build grant traced");
+    let build_released = trace_index(&trace, |e| is_task_event(e, "released", "lib#build"))
+        .expect("build release traced");
+    let resumed = trace_index(&trace, |e| {
+        e["ev"] == "run_resumed" && e["task"] == "app#test"
+    })
+    .expect("resume traced");
+    assert!(
+        held < build_granted && build_released < resumed,
+        "{trace:#?}"
+    );
+}
+
+#[test]
+fn held_run_lends_its_weight_to_another_task() {
+    require_nextest();
+    held_run_lends_its_weight_through(Wrapper::None);
+}
+
+#[test]
+fn held_run_lends_its_weight_through_lazy_worker() {
+    require_nextest();
+    held_run_lends_its_weight_through(Wrapper::LazyWorker);
+}
+
+#[test]
+fn held_run_lends_its_weight_through_watcher() {
+    require_nextest();
+    held_run_lends_its_weight_through(Wrapper::Watcher);
 }

@@ -7,6 +7,8 @@
 //! granted, unsettled subtasks. The pending acquisition is polled alongside
 //! the job's response channel, so frames keep draining while it waits on the
 //! pressure gate, the semaphore or a backpressured writer.
+//!
+//! [`held`] covers runs a worker holds before it starts them.
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -29,9 +31,11 @@ use crate::{
 };
 
 mod grant;
+mod held;
+mod settle;
 mod version;
 
-use grant::{Grant, GrantFuture, GrantSource};
+use grant::{acquire_subtask, Grant, GrantFuture, GrantSource};
 use version::check_spawn_version;
 
 enum AttemptEvent {
@@ -43,14 +47,19 @@ enum AttemptEvent {
 /// releases every grant.
 struct Attempt<'a> {
     admission: &'a mut RunAdmission,
-    attempt: u32,
     /// Highest subtask protocol version offered on the `run` frame, if any.
     offered: Option<u32>,
     job_id: String,
     source: GrantSource,
     announced: HashSet<String>,
     queue: VecDeque<(String, u32)>,
+    /// The one acquisition in progress: the next subtask's, or the parent
+    /// weight's after `runReady`. Never both, since a held run has no
+    /// subtasks.
     pending: Option<GrantFuture>,
+    /// The run gave its weight back with `runHeld` and hasn't been sent
+    /// `resumeRun` since.
+    held: bool,
     /// Dispatched, unsettled subtasks by grant token, with their key.
     dispatched: HashMap<u64, (String, Option<TracedPermit>)>,
     running: watch::Sender<usize>,
@@ -72,13 +81,13 @@ impl<'a> Attempt<'a> {
         };
         Self {
             admission,
-            attempt,
             offered,
             job_id,
             source,
             announced: HashSet::new(),
             queue: VecDeque::new(),
             pending: None,
+            held: false,
             dispatched: HashMap::new(),
             running: watch::channel(0).0,
         }
@@ -100,7 +109,8 @@ impl<'a> Attempt<'a> {
         let Some((key, weight)) = self.queue.pop_front() else {
             return;
         };
-        self.pending = Some(self.source.acquire(self.running.subscribe(), key, weight));
+        let running = self.running.subscribe();
+        self.pending = Some(acquire_subtask(self.source.clone(), running, key, weight));
     }
 
     fn on_granted(&mut self, key: String, grant: u64, permit: Option<TracedPermit>) {
@@ -125,13 +135,13 @@ impl<'a> Attempt<'a> {
         if subtasks.is_empty() {
             return Ok(());
         }
-        let budget = &self.source.budget;
-        budget.trace.emit(
-            "subtasks_announced",
-            json!({ "task": budget.task, "attempt": self.attempt, "count": subtasks.len() }),
-        );
+        if self.held {
+            return Err("spawnSubtasks received while the run is held".to_owned());
+        }
+        self.source
+            .emit("subtasks_announced", json!({ "count": subtasks.len() }));
         for spec in subtasks {
-            let weight = budget.clamp(spec.weight);
+            let weight = self.source.budget.clamp(spec.weight);
             self.announced.insert(spec.key.clone());
             self.queue.push_back((spec.key, weight));
         }
@@ -141,49 +151,10 @@ impl<'a> Attempt<'a> {
         Ok(())
     }
 
-    /// Release the weight of the subtask dispatched under `grant`. Nothing is
-    /// released unless `grant` is a live grant of this attempt for `key`;
-    /// otherwise the reason is returned for a warning.
-    fn on_subtask_done(&mut self, key: &str, grant: u64) -> Result<(), String> {
-        match self.dispatched.get(&grant) {
-            None => {
-                return Err(format!(
-                    "grant {grant} is not an unsettled grant of this run"
-                ))
-            }
-            Some((granted_key, _)) if granted_key != key => {
-                return Err(format!(
-                    "grant {grant} was issued for subtask '{granted_key}'"
-                ))
-            }
-            Some(_) => {}
-        }
-        self.dispatched.remove(&grant);
-        self.running.send_modify(|count| *count -= 1);
-        Ok(())
-    }
-
-    fn unsettled(&self) -> usize {
-        let pending = usize::from(self.pending.is_some());
-        [self.queue.len(), self.dispatched.len(), pending]
-            .into_iter()
-            .sum()
-    }
-
     /// Stop granting: cancel the pending acquisition and drop queued keys.
     fn stop_granting(&mut self) {
         self.pending = None;
         self.queue.clear();
-    }
-
-    fn check_done(&self, done: WorkerDonePayload) -> Result<WorkerDonePayload, String> {
-        let unsettled = self.unsettled();
-        if done.exit_code == 0 && unsettled > 0 {
-            return Err(format!(
-                "done with exit code 0 while {unsettled} subtask(s) were unsettled"
-            ));
-        }
-        Ok(done)
     }
 }
 
@@ -288,6 +259,10 @@ impl WorkerManager {
                 state.on_granted(key, grant, permit);
                 None
             }
+            AttemptEvent::Grant(Grant::Resumed(permit)) => {
+                state.on_resumed(permit);
+                None
+            }
             AttemptEvent::Grant(Grant::WriteFailed) | AttemptEvent::Frame(None) => Some(Err(self
                 .crashed_error_for(worker_name, handle, &state.job_id)
                 .await)),
@@ -308,15 +283,12 @@ impl WorkerManager {
         response: WorkerResponse,
     ) -> Option<Result<WorkerDonePayload, WorkerError>> {
         let kind = response.kind();
-        match response {
+        let accepted = match response {
             WorkerResponse::SpawnSubtasks {
                 version, subtasks, ..
-            } => {
-                let detail = state.on_spawn(version, subtasks).err()?;
-                Some(Err(self
-                    .abort_violating_worker(worker_name, handle, state, detail)
-                    .await))
-            }
+            } => state.on_spawn(version, subtasks),
+            WorkerResponse::RunHeld { .. } => state.on_held(),
+            WorkerResponse::RunReady { .. } => state.on_ready(),
             WorkerResponse::SubtaskDone { key, grant, .. } => {
                 if let Err(reason) = state.on_subtask_done(&key, grant) {
                     write_diagnostic(
@@ -327,19 +299,25 @@ impl WorkerManager {
                         ),
                     );
                 }
-                None
+                return None;
             }
-            other => Some(match other.into_done() {
-                Some(done) => state
-                    .check_done(done)
-                    .map_err(|detail| protocol_error(worker_name, &state.job_id, detail)),
-                None => Err(protocol_error(
-                    worker_name,
-                    &state.job_id,
-                    format!("unexpected '{kind}' response"),
-                )),
-            }),
-        }
+            other => {
+                return Some(match other.into_done() {
+                    Some(done) => state
+                        .check_done(done)
+                        .map_err(|detail| protocol_error(worker_name, &state.job_id, detail)),
+                    None => Err(protocol_error(
+                        worker_name,
+                        &state.job_id,
+                        format!("unexpected '{kind}' response"),
+                    )),
+                })
+            }
+        };
+        let detail = accepted.err()?;
+        Some(Err(self
+            .abort_violating_worker(worker_name, handle, state, detail)
+            .await))
     }
 
     /// A live protocol violation: stop granting, evict and terminate the

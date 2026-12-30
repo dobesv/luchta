@@ -17,9 +17,9 @@ pub struct Generation {
     command: Vec<String>,
     delegate: RawDelegate,
     in_flight: HashMap<String, InFlightKind>,
-    /// Runs already failed by the router (their `runSubtask` grant could not be
-    /// written). Late responses for them are dropped so the engine never sees
-    /// a second terminal for the same id.
+    /// Runs already failed by the router (a `runSubtask` or `resumeRun` for
+    /// them could not be written). Late responses for them are dropped so the
+    /// engine never sees a second terminal for the same id.
     abandoned: HashSet<String>,
 }
 
@@ -74,9 +74,9 @@ impl Generation {
         Ok(())
     }
 
-    /// Writes a continuation of an in-flight job (a `runSubtask` grant)
-    /// without touching the in-flight set: the parent's id stays tracked
-    /// until its own terminal arrives.
+    /// Writes a continuation of an in-flight job (a `runSubtask` grant or
+    /// `resumeRun`) without touching the in-flight set: the run's id stays
+    /// tracked until its own terminal arrives.
     pub fn send_continuation(&self, msg: &WorkerMessage) -> Result<(), ProxyError> {
         self.write(msg)
     }
@@ -139,11 +139,13 @@ impl Generation {
     }
 }
 
-/// The kind of job `message` belongs to: a `runSubtask` grant belongs to its
-/// parent `run`, so a failure to deliver it fails that run.
+/// The kind of job `message` belongs to: a continuation belongs to the `run`
+/// it continues, so a failure to deliver it fails that run.
 pub fn in_flight_kind(message: &WorkerMessage) -> InFlightKind {
     match message {
-        WorkerMessage::Run(_) | WorkerMessage::RunSubtask(_) => InFlightKind::Run,
+        WorkerMessage::Run(_) | WorkerMessage::RunSubtask(_) | WorkerMessage::ResumeRun { .. } => {
+            InFlightKind::Run
+        }
         WorkerMessage::ResolveTask(_) => InFlightKind::Resolve,
     }
 }
@@ -151,7 +153,7 @@ pub fn in_flight_kind(message: &WorkerMessage) -> InFlightKind {
 /// The in-flight entry a message starts, if any. Continuations start nothing.
 fn tracked_kind(message: &WorkerMessage) -> Option<InFlightKind> {
     match message {
-        WorkerMessage::RunSubtask(_) => None,
+        WorkerMessage::RunSubtask(_) | WorkerMessage::ResumeRun { .. } => None,
         WorkerMessage::Run(_) | WorkerMessage::ResolveTask(_) => Some(in_flight_kind(message)),
     }
 }
@@ -306,7 +308,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn subtask_grant_keeps_parent_in_flight_without_new_entry() {
+    async fn continuations_keep_run_in_flight_without_new_entry() {
         let mut generation = cat_generation(30).await;
         generation.send(&run_message("a")).expect("send succeeds");
         generation
@@ -315,6 +317,8 @@ mod tests {
         generation
             .send(&WorkerMessage::RunSubtask(RunSubtask::new("a", "j", 1, 6)))
             .expect("grant written via send");
+        let resume = WorkerMessage::ResumeRun { id: "a".to_owned() };
+        generation.send(&resume).expect("resume written via send");
 
         assert_eq!(
             generation.drain_in_flight(),
@@ -326,6 +330,8 @@ mod tests {
                 "a", "k", 1, 5
             )))
         );
+        assert!(generation.on_response(&WorkerResponse::run_held("a")));
+        assert!(generation.on_response(&WorkerResponse::run_ready("a")));
         assert!(generation.owns_run("a"));
 
         generation.shutdown().await.expect("shutdown succeeds");
