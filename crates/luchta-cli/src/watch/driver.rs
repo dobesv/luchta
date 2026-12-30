@@ -16,6 +16,8 @@
 //! to decide whether to wait or proceed — Notify is purely an optimization
 //! to wake the loop faster, never required for correctness.
 
+mod startup;
+
 use std::collections::{BTreeSet, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -73,6 +75,13 @@ impl RecoveryRetry {
         self.consecutive_failures = 0;
         self.retry_at = None;
     }
+}
+
+fn warn_recovery_retry(delay: Duration) {
+    watch_warning(&format!(
+        "workspace watch recovery will retry in {} ms",
+        delay.as_millis()
+    ));
 }
 
 /// State carried from one watch iteration to the next.
@@ -486,15 +495,7 @@ where
     let wake = Arc::new(Notify::new());
     let active_cycle = Arc::new(ActiveCycle::new());
     let workspace_root = session.repo_root();
-    let package_nodes = session.current_package_nodes();
-    let package_graph = session.current_package_graph();
-    let mut initial_lockfile_state = LockfileWatchState::new(workspace_root.as_ref());
-    initial_lockfile_state.rebuild_baseline(
-        &package_nodes,
-        package_graph.as_ref(),
-        workspace_root.as_ref(),
-    );
-    let lockfile_state = Arc::new(Mutex::new(initial_lockfile_state));
+    let lockfile_state = Arc::new(Mutex::new(LockfileWatchState::new(workspace_root.as_ref())));
     let drain_task = spawn_change_drain_task(
         changes_rx,
         Arc::clone(&pending),
@@ -583,6 +584,10 @@ where
     F: Future<Output = std::result::Result<(), std::io::Error>> + Send,
     G: Future<Output = std::result::Result<(), std::io::Error>> + Send,
 {
+    if should_stop(startup::refresh_stale_graph(context, signals).await?) {
+        return Ok(WatchControl::Stop);
+    }
+    startup::build_lockfile_baseline(&context);
     let cache_dir = resolve_cache_dir(context.session.repo_root().as_ref());
     let Some(lock) =
         wait_for_watch_operation(context, signals, build_lock::acquire(&cache_dir)).await?
@@ -704,10 +709,7 @@ where
                     context.pending.mark_rescan();
                 }
                 let delay = state.recovery_retry.record_failure();
-                watch_warning(&format!(
-                    "workspace watch recovery will retry in {} ms",
-                    delay.as_millis()
-                ));
+                warn_recovery_retry(delay);
                 return Ok(WatchControl::Continue);
             }
             RecoveryOutcome::Fatal(message) => {
@@ -730,9 +732,6 @@ where
     let graph_before = state.graph_baseline.take();
 
     if rescan_pending {
-        watch_warning(
-            "the filesystem backend reported dropped events; rescanning by running the full selection",
-        );
         let cycle_selection = context.selection.as_task_selection();
         let cache_dir = resolve_cache_dir(context.session.repo_root().as_ref());
         let Some(lock) =
@@ -986,6 +985,9 @@ fn apply_watch_batch(
         pending.mark_structural();
     }
     if batch.rescan {
+        watch_warning(
+            "the filesystem backend reported dropped events; rescanning by running the full selection",
+        );
         pending.mark_rescan();
     }
     let paths_pending = pending.add(batch.changed_paths);

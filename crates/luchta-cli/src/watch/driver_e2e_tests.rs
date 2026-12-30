@@ -805,3 +805,175 @@ async fn member_manifest_in_place_edit_removes_workspace_dependency() {
     );
     harness.shutdown().await;
 }
+
+/// Nothing reports an edit made after the session loaded the workspace and
+/// before the watcher started. Run against the old graph, `app` would be
+/// uncached, and its inputs unregistered, until the next structural change.
+#[tokio::test]
+async fn manifest_edit_before_the_watcher_starts_is_picked_up() {
+    let harness = E2eHarness::start_editing_after_load(
+        write_unwired_dependency_workspace,
+        |workspace_root| {
+            std::fs::write(
+                workspace_root.join("packages/app/package.json"),
+                r#"{"name": "app", "version": "1.0.0", "dependencies": {"api": "1.0.0"}, "scripts": {"build": "echo build"}}"#,
+            )
+            .expect("edit app manifest");
+        },
+        None,
+    )
+    .await;
+    harness.wait_for_completed_cycles(1).await;
+    assert_eq!(harness.app_dependency_names(), vec!["api".to_string()]);
+    assert_eq!(harness.rebuild_generation(), 1);
+    assert_eq!(read_marker_count_for(&harness.workspace_root, "app"), 1);
+
+    let app_src = harness.workspace_root.join("packages/app/src/lib.rs");
+    std::fs::write(&app_src, "app-again\n").expect("rewrite app src");
+    harness
+        .send_batch(std::collections::HashSet::from([app_src]), false)
+        .await;
+    wait_for_app_rerun(&harness).await;
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn unchanged_workspace_is_not_rebuilt_at_start() {
+    let harness = start_unwired_dependency_watch().await;
+    assert_eq!(harness.rebuild_generation(), 0);
+    harness.shutdown().await;
+}
+
+/// A rebuild can't fix a lockfile that doesn't parse, so the first cycle runs
+/// with the graph as loaded.
+#[tokio::test]
+async fn broken_lockfile_at_start_does_not_delay_the_first_cycle() {
+    let harness = E2eHarness::start_editing_after_load(
+        write_unwired_dependency_workspace,
+        |workspace_root| {
+            std::fs::write(workspace_root.join("yarn.lock"), "not: [valid\n")
+                .expect("write broken lockfile");
+        },
+        None,
+    )
+    .await;
+    harness.wait_for_completed_cycles(1).await;
+    assert_eq!(harness.rebuild_generation(), 0);
+    assert_eq!(read_marker_count_for(&harness.workspace_root, "app"), 1);
+    harness.shutdown().await;
+}
+
+async fn edit_app_source_and_wait_for_rerun(harness: &E2eHarness) {
+    let app_src = harness.workspace_root.join("packages/app/src/lib.rs");
+    std::fs::write(&app_src, "app-again\n").expect("rewrite app src");
+    harness
+        .send_batch(std::collections::HashSet::from([app_src]), false)
+        .await;
+    wait_for_app_rerun(harness).await;
+}
+
+/// `app` isn't cached against the old manifest, and the edit rewires no
+/// package, so nothing but its source selects it again.
+#[tokio::test]
+async fn source_edit_reruns_a_task_whose_dependencies_changed_while_it_ran() {
+    let harness = E2eHarness::start_with_workspace(write_manifest_editing_task_workspace).await;
+    harness.wait_for_completed_cycles(1).await;
+    harness
+        .send_structural_change_for_path(harness.workspace_root.join("package.json"))
+        .await;
+    harness.wait_for_rebuild_after(0).await;
+    assert!(
+        harness
+            .stays_for(Duration::from_millis(300), || {
+                read_marker_count_for(&harness.workspace_root, "app") == 1
+            })
+            .await,
+        "the manifest edit alone shouldn't select app"
+    );
+
+    edit_app_source_and_wait_for_rerun(&harness).await;
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn source_edit_reruns_a_task_whose_dependencies_were_never_known() {
+    let harness = E2eHarness::start_editing_after_load(
+        write_manifest_editing_task_workspace,
+        |workspace_root| {
+            std::fs::write(workspace_root.join("yarn.lock"), "not: [valid\n")
+                .expect("write broken lockfile");
+        },
+        None,
+    )
+    .await;
+    harness.wait_for_completed_cycles(1).await;
+
+    edit_app_source_and_wait_for_rerun(&harness).await;
+    harness.shutdown().await;
+}
+
+/// The first cycle waits until the workspace loads again, and doesn't need
+/// the watcher to report the fix.
+#[tokio::test]
+async fn broken_manifest_at_start_is_retried_until_it_is_fixed() {
+    let harness = E2eHarness::start_editing_after_load(
+        write_unwired_dependency_workspace,
+        |workspace_root| {
+            let manifest = workspace_root.join("packages/app/package.json");
+            std::fs::copy(&manifest, workspace_root.join("app-manifest")).expect("save manifest");
+            std::fs::write(manifest, "{").expect("break app manifest");
+        },
+        None,
+    )
+    .await;
+    assert!(
+        harness
+            .stays_for(Duration::from_millis(300), || harness.completed_cycles()
+                == 0)
+            .await,
+        "nothing should run while the workspace can't be loaded"
+    );
+
+    std::fs::rename(
+        harness.workspace_root.join("app-manifest"),
+        harness.workspace_root.join("packages/app/package.json"),
+    )
+    .expect("restore app manifest");
+    harness.wait_for_completed_cycles(1).await;
+    assert_eq!(read_marker_count_for(&harness.workspace_root, "app"), 1);
+    harness.shutdown().await;
+}
+
+/// The rebuilt graph is already current when updating the watched directories
+/// fails, so this can't be left to the next look at the graph.
+#[tokio::test]
+async fn failed_watch_root_update_at_start_is_retried() {
+    let harness = E2eHarness::start_editing_after_load(
+        write_unwired_dependency_workspace,
+        |workspace_root| {
+            std::fs::write(
+                workspace_root.join("packages/app/package.json"),
+                r#"{"name": "app", "version": "1.0.0", "dependencies": {"api": "1.0.0"}, "scripts": {"build": "echo build"}}"#,
+            )
+            .expect("edit app manifest");
+            // The watcher refuses to work with a pattern it can't parse.
+            std::fs::write(workspace_root.join("packages/app/.gitignore"), "a{b\n")
+                .expect("write broken .gitignore");
+        },
+        None,
+    )
+    .await;
+    harness.wait_for_rebuild_after(1).await;
+    assert_eq!(harness.app_dependency_names(), vec!["api".to_string()]);
+    assert_eq!(
+        harness.completed_cycles(),
+        0,
+        "nothing should run while directories are unwatched"
+    );
+
+    std::fs::remove_file(harness.workspace_root.join("packages/app/.gitignore"))
+        .expect("remove broken .gitignore");
+    harness.wait_for_completed_cycles(1).await;
+    assert_eq!(read_marker_count_for(&harness.workspace_root, "app"), 1);
+    harness.shutdown().await;
+}

@@ -14,12 +14,10 @@ use super::*;
 /// `resolve_dependency_outputs` always re-derives a connector's hash from the
 /// tasks behind it, so a stale record here cannot cause a stale skip.
 ///
-/// Written inline rather than on the blocking pool: a connector declares no
-/// inputs or outputs to resolve, so the work is a dependency walk and one small
-/// file. Downstream tasks read the in-memory hashes, never this record, so the
-/// write order against `done_tx` does not matter.
-pub(super) fn record_connector_state(task_id: &TaskId, ctx: &DispatchContext<'_>) {
-    let Some(record) = build_connector_record(task_id, &ctx.decision_ctx) else {
+/// Blocks on file I/O: collecting the connector's dependencies reads the
+/// lockfile and manifests.
+pub(super) fn record_connector_state(task_id: &TaskId, ctx: &DecisionContext) {
+    let Some(record) = build_connector_record(task_id, ctx) else {
         return;
     };
     if let Err(error) = ctx.cache.write(
@@ -38,11 +36,14 @@ pub(super) fn record_connector_state(task_id: &TaskId, ctx: &DispatchContext<'_>
 }
 
 /// `None` when the connector's state is unchanged (the prior record still
-/// describes it) or when there is not enough context to describe it at all.
+/// describes it) or when there is not enough context to describe it at all,
+/// as with dependencies that can't be collected. That gets no warning: a
+/// connector has no result to cache, and the tasks that do say so themselves.
 fn build_connector_record(task_id: &TaskId, ctx: &DecisionContext) -> Option<TaskRunRecord> {
     let task_def = ctx.task_graph.task_definition(task_id)?.clone();
     let cache_nonce = ctx.resolve_task_nonce(&task_def);
-    let cache_context = cache_state_context(task_id, ctx)?;
+    let cache_context =
+        cache_state_context(task_id, ctx).filter(|context| context.pkg_dep_pairs.is_ok())?;
     let merged_env = ctx
         .task_envs
         .get(task_id)

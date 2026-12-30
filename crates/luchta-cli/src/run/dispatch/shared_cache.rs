@@ -32,7 +32,8 @@ struct StagedCacheFileValidation<'a> {
 
 pub(in crate::run) struct PreparedCacheDecision {
     pub(in crate::run) decision: Decision,
-    pub(in crate::run) cache_write: Option<CacheWriteContext>,
+    /// As in [`ReadyTask`].
+    pub(in crate::run) cache_write: Option<Box<CacheWriteContext>>,
     pub(in crate::run) shared_hit: Option<PreparedSharedCacheHit>,
     pub(in crate::run) cache_files: Option<PreparedAdvisoryCacheFiles>,
 }
@@ -52,15 +53,13 @@ fn prepare_cache_decision_context(
     task_id: &TaskId,
     ctx: &DecisionContext,
     no_cache: bool,
+    cache_context: &CacheStateContext,
     cache_ctx: &mut CacheWriteContext,
 ) -> (
     Option<PreparedSharedCacheHit>,
     Option<PreparedAdvisoryCacheFiles>,
 ) {
     let task_def = cache_ctx.task_def.clone();
-    let Some(cache_context) = cache_read_state_context(task_id, ctx, cache_ctx) else {
-        return (None, None);
-    };
     let cache_nonce = cache_ctx.cache_nonce.clone();
     let merged_env = match ctx.task_envs.get(task_id) {
         Some(env) => env,
@@ -70,7 +69,7 @@ fn prepare_cache_decision_context(
         task_def: &task_def,
         merged_env,
         nonce: cache_nonce.as_deref(),
-        cache_context: &cache_context,
+        cache_context,
     });
     let local_record = ctx.cache.read(&task_id.to_string());
     let decision = decide(local_record.as_ref(), &current);
@@ -107,19 +106,6 @@ fn prepare_cache_decision_context(
     (shared_hit, cache_files)
 }
 
-fn cache_read_state_context(
-    task_id: &TaskId,
-    ctx: &DecisionContext,
-    cache_ctx: &mut CacheWriteContext,
-) -> Option<CacheStateContext> {
-    let Some(cache_context) = cache_state_context(task_id, ctx) else {
-        cache_ctx.decision = cache_run_decision();
-        return None;
-    };
-    cache_ctx.dep_outputs = cache_context.dep_outputs.clone();
-    Some(cache_context)
-}
-
 fn cache_decision_from_result(decision: &DecisionResult) -> CacheDecisionContext {
     CacheDecisionContext {
         action: decision.action,
@@ -148,26 +134,41 @@ fn maybe_prepare_shared_cache_hit(
     )
 }
 
+/// Computes the task's cache key and, when `looks_up`, the cached result for it.
+///
+/// With unknown dependencies there is no key to look up. The task still gets a
+/// write context: the records of failed and uncached runs are never cache hits,
+/// and `luchta logs` and `luchta await` need them.
 pub(super) fn prepare_cache_decision(
     task_id: &TaskId,
     ctx: &DecisionContext,
+    looks_up: bool,
 ) -> PreparedCacheDecision {
     let Some(task_def) = ctx.task_graph.task_definition(task_id) else {
         return PreparedCacheDecision::run_without_context();
     };
-    let nonce = ctx.resolve_task_nonce(task_def);
-    let mut cache_ctx = match build_cache_write_context(task_id, ctx) {
-        CacheInputState::Ready(cache_ctx) => *cache_ctx,
-        CacheInputState::Disabled => return PreparedCacheDecision::run_without_context(),
+    // Collected once: the local lookup, the shared lookup and the comparison
+    // after the run all go by the same dependencies.
+    let Some(cache_context) = cache_state_context(task_id, ctx) else {
+        return PreparedCacheDecision::run_without_context();
     };
-    cache_ctx.cache_nonce = nonce;
+    let mut cache_ctx = cache_write_context(task_id, ctx, task_def.clone(), &cache_context);
+    let pairs = &cache_context.pkg_dep_pairs;
+    warn_unknown_dependencies(&cache_ctx, pairs, looks_up);
+    if pairs.is_err() {
+        // For `luchta logs` and `luchta why`.
+        cache_ctx.decision.run_reason = RunReason::PkgDepsUnknown;
+    }
 
-    let (shared_hit, cache_files) =
-        prepare_cache_decision_context(task_id, ctx, false, &mut cache_ctx);
+    let (shared_hit, cache_files) = if looks_up && pairs.is_ok() {
+        prepare_cache_decision_context(task_id, ctx, false, &cache_context, &mut cache_ctx)
+    } else {
+        (None, None)
+    };
     let decision = cache_ctx.decision.action;
     PreparedCacheDecision {
         decision,
-        cache_write: matches!(decision, Decision::Run).then_some(cache_ctx),
+        cache_write: matches!(decision, Decision::Run).then(|| Box::new(cache_ctx)),
         shared_hit,
         cache_files,
     }

@@ -467,3 +467,189 @@ fn ctrl_c_cancels_build_lock_wait_cleanly() {
         "lock-holding build should succeed"
     );
 }
+
+const LOCKFILE: &str = r#"__metadata:
+  version: 8
+  cacheKey: 10
+
+"left-pad@npm:^1.0.0":
+  version: 1.0.0
+  resolution: "left-pad@npm:1.0.0"
+"#;
+const BROKEN_LOCKFILE: &str = "__metadata:\n  version: [";
+
+/// A workspace whose `app` resolves `left-pad` through the lockfile, with
+/// `app#other` already run against it.
+fn workspace_with_other_built() -> TempDir {
+    let temp = setup_workspace();
+    write_file(&temp, "yarn.lock", LOCKFILE);
+    write_file(
+        &temp,
+        "packages/app/package.json",
+        r#"{"name":"app","dependencies":{"left-pad":"^1.0.0"}}"#,
+    );
+    assert_success(&run_luchta(&temp, "run", &["other", "-p", "app"]));
+    temp
+}
+
+fn write_file(temp: &TempDir, path: &str, contents: &str) {
+    temp.child(path).write_str(contents).unwrap();
+}
+
+/// Makes `app#other` out of date and starts waiting for it.
+fn await_outdated_other(temp: &TempDir, edited: &str, contents: &str) -> (ChildGuard, PathBuf) {
+    write_file(temp, edited, contents);
+    let stdout_path = temp.path().join("other-await.stdout");
+    let awaiting = spawn_await(temp, &["other", "-p", "app"], &stdout_path, &[]);
+    wait_for_message(&stdout_path, "Waiting for tasks to become current ...");
+    (awaiting, stdout_path)
+}
+
+fn assert_still_waiting(awaiting: &mut ChildGuard) {
+    thread::sleep(POLL_CYCLE_PLUS_MARGIN);
+    let status = awaiting.child_mut().try_wait().expect("poll await");
+    assert!(status.is_none(), "await should keep waiting: {status:?}");
+}
+
+/// Nothing runs while it waits, so only rereading `yarn.lock` can end it.
+#[test]
+fn a_lockfile_edit_while_waiting_is_seen() {
+    let temp = workspace_with_other_built();
+    let upgraded = LOCKFILE.replace(": 1.0.0", ": 1.1.0");
+    let (mut awaiting, _) = await_outdated_other(&temp, "yarn.lock", &upgraded);
+    assert_still_waiting(&mut awaiting);
+
+    write_file(&temp, "yarn.lock", LOCKFILE);
+    wait_for_success(awaiting);
+}
+
+#[test]
+fn a_half_written_lockfile_while_waiting_does_not_abort_the_wait() {
+    let temp = workspace_with_other_built();
+    let upgraded = LOCKFILE.replace(": 1.0.0", ": 1.1.0");
+    let (mut awaiting, _) = await_outdated_other(&temp, "yarn.lock", &upgraded);
+
+    write_file(&temp, "yarn.lock", BROKEN_LOCKFILE);
+    assert_still_waiting(&mut awaiting);
+
+    write_file(&temp, "yarn.lock", LOCKFILE);
+    wait_for_success(awaiting);
+}
+
+#[test]
+fn a_manifest_edit_while_waiting_reloads_the_workspace() {
+    let temp = workspace_with_other_built();
+    let (mut awaiting, stdout_path) = await_outdated_other(&temp, "packages/app/other.in", "two\n");
+
+    write_file(
+        &temp,
+        "packages/app/package.json",
+        r#"{"name":"app","dependencies":{"left-pad":"^1.0.0","new-pkg":"^1.0.0"}}"#,
+    );
+    wait_for_message(&stdout_path, "The workspace changed while waiting");
+    assert_still_waiting(&mut awaiting);
+
+    assert_success(&run_luchta(&temp, "run", &["other", "-p", "app"]));
+    wait_for_success(awaiting);
+    let stdout = fs::read_to_string(&stdout_path).expect("read await stdout");
+    assert_eq!(stdout.matches("The workspace changed").count(), 1);
+}
+
+#[test]
+fn a_lockfile_that_stays_broken_ends_the_wait_with_advice() {
+    assert_gives_up_after("yarn.lock", BROKEN_LOCKFILE);
+}
+
+#[test]
+fn a_manifest_that_stays_broken_ends_the_wait_with_advice() {
+    assert_gives_up_after("packages/app/package.json", "{");
+}
+
+fn assert_gives_up_after(broken: &str, contents: &str) {
+    let temp = workspace_with_other_built();
+    write_file(&temp, "packages/app/other.in", "two\n");
+    let stdout_path = temp.path().join("other-await.stdout");
+    let stderr_path = temp.path().join("other-await.stderr");
+    let mut awaiting = ChildGuard::new(
+        Command::new(binary_path())
+            .args(["await", "other", "-p", "app", "--workspace-root"])
+            .arg(temp.path())
+            .env("NO_COLOR", "1")
+            .stdout(fs::File::create(&stdout_path).unwrap())
+            .stderr(fs::File::create(&stderr_path).unwrap())
+            .spawn()
+            .expect("spawn luchta await"),
+    );
+    wait_for_message(&stdout_path, "Waiting for tasks to become current ...");
+    write_file(&temp, broken, contents);
+
+    wait_for(
+        Duration::from_secs(40),
+        || awaiting.child_mut().try_wait().unwrap().is_some(),
+        "await to give up",
+    );
+    assert!(!awaiting.wait().success());
+    let stderr = fs::read_to_string(&stderr_path).unwrap();
+    assert!(stderr.contains("run `luchta await` again"), "{stderr}");
+}
+
+/// The configuration script runs on every load, so it can break the lockfile
+/// at the one moment that matters: while `await` reloads.
+#[test]
+fn a_lockfile_broken_during_a_reload_does_not_abort_the_wait() {
+    let temp = workspace_with_other_built();
+    let config = temp.path().join("luchta-config.sh");
+    let script = fs::read_to_string(&config).unwrap();
+    let root = temp.path().display();
+    let breaking = format!("#!/bin/sh\nmv '{root}/next.lock' '{root}/yarn.lock' 2>/dev/null\n");
+    fs::write(&config, script.replacen("#!/bin/sh\n", &breaking, 1)).unwrap();
+    assert!(fs::read_to_string(&config).unwrap().contains("next.lock"));
+    let (mut awaiting, stdout_path) = await_outdated_other(&temp, "packages/app/other.in", "two\n");
+
+    write_file(&temp, "next.lock", BROKEN_LOCKFILE);
+    write_file(
+        &temp,
+        "packages/app/package.json",
+        r#"{"name":"app","dependencies":{"left-pad":"^1.0.0","new-pkg":"^1.0.0"}}"#,
+    );
+    wait_for_message(&stdout_path, "The workspace changed while waiting");
+    assert_eq!(
+        fs::read_to_string(temp.path().join("yarn.lock")).unwrap(),
+        BROKEN_LOCKFILE
+    );
+    assert_still_waiting(&mut awaiting);
+
+    write_file(&temp, "yarn.lock", LOCKFILE);
+    assert_success(&run_luchta(&temp, "run", &["other", "-p", "app"]));
+    wait_for_success(awaiting);
+}
+
+/// An unnamed root whose globs match nothing gives an empty graph, which
+/// can't go out of date. `run` does nothing there until a package appears, so
+/// that's when the wait can end.
+#[test]
+fn an_uncached_root_task_is_awaited_from_before_the_first_package_exists() {
+    let temp = TempDir::new().expect("create temp workspace");
+    write_file(
+        &temp,
+        "package.json",
+        r#"{"private":true,"workspaces":["packages/*"]}"#,
+    );
+    let worker = common::shell_worker(&temp);
+    common::write_task_config_with_shell_worker(
+        &temp,
+        worker.path(),
+        r##""#rootbuild":{"worker":"shell","command":"true"}"##,
+    );
+    common::init_git(&temp);
+    let stdout_path = temp.path().join("root-await.stdout");
+    let mut awaiting = spawn_await(&temp, &["rootbuild", "-T"], &stdout_path, &[]);
+    wait_for_message(&stdout_path, "Waiting for tasks to become current ...");
+    assert_still_waiting(&mut awaiting);
+
+    common::write_basic_package(&temp, "build");
+    assert_success(&run_luchta(&temp, "run", &["rootbuild", "-T"]));
+    wait_for_success(awaiting);
+    let stdout = fs::read_to_string(&stdout_path).expect("read await stdout");
+    assert!(!stdout.contains("reloaded"), "{stdout}");
+}

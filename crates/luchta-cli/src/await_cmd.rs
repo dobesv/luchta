@@ -1,5 +1,7 @@
 //! Passive task-readiness polling.
 
+mod inspection;
+
 use std::{
     cell::Cell,
     collections::{BTreeMap, HashMap, HashSet},
@@ -16,14 +18,16 @@ use miette::{Context, IntoDiagnostic, Result};
 
 use crate::{
     build_lock,
-    cache_ctx::{load_lockfile_state, LockfileState},
     dep_outputs::resolve_dependency_outputs,
     live_cache_state::{build_live_task_state, LiveCacheContext},
+    lockfile_state::{LockfileState, RevalidatedLockfile},
     run::{
         analyze_tasks, collect_requested_subgraph, prepare_workspace, CollectSubgraphRequest,
         PreparedWorkspace, TaskAnalysis, TaskSelection,
     },
 };
+
+use inspection::{give_up_on_lasting_problem, inspect, Inspection};
 
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -38,7 +42,7 @@ struct AwaitContext {
     package_graph: Arc<PackageGraph>,
     cache: Cache,
     task_envs: HashMap<TaskId, BTreeMap<String, luchta_types::EnvSpec>>,
-    lockfile_state: LockfileState,
+    lockfile: RevalidatedLockfile,
     ordered_tasks: Vec<TaskId>,
 }
 
@@ -46,6 +50,14 @@ struct AwaitContext {
 /// current. This command never dispatches work and never consults the shared
 /// cache.
 pub(crate) async fn execute_await(workspace_root: &Path, options: &AwaitOptions<'_>) -> Result<()> {
+    let context = load_await_context(workspace_root, options).await?;
+    poll_until_ready_or_cancel(workspace_root, options, context).await
+}
+
+async fn load_await_context(
+    workspace_root: &Path,
+    options: &AwaitOptions<'_>,
+) -> Result<AwaitContext> {
     let prepared = prepare_workspace(workspace_root, ResolveMode::Run, None).await?;
     prepared.worker_manager.shutdown().await;
 
@@ -70,29 +82,28 @@ pub(crate) async fn execute_await(workspace_root: &Path, options: &AwaitOptions<
     let cache =
         Cache::open(&cache_dir).map_err(|error| miette::miette!("cache open failed: {error}"))?;
     let package_graph = Arc::new(prepared.package_graph.clone());
-    let context = AwaitContext {
+    let lockfile = RevalidatedLockfile::new(workspace_root);
+    Ok(AwaitContext {
         prepared,
         package_graph,
         cache,
         task_envs,
-        lockfile_state: load_lockfile_state(workspace_root),
+        lockfile,
         ordered_tasks,
-    };
-
-    poll_until_ready_or_cancel(workspace_root, &cache_dir, &context).await
+    })
 }
 
 async fn poll_until_ready_or_cancel(
     workspace_root: &Path,
-    cache_dir: &Path,
-    context: &AwaitContext,
+    options: &AwaitOptions<'_>,
+    context: AwaitContext,
 ) -> Result<()> {
     #[cfg(unix)]
     let mut cancellation =
         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
             .into_diagnostic()
             .wrap_err("failed to install Ctrl-C handler")?;
-    let polling = poll_until_ready(workspace_root, cache_dir, context);
+    let polling = poll_until_ready(workspace_root, options, context);
     tokio::pin!(polling);
 
     #[cfg(unix)]
@@ -153,22 +164,41 @@ fn fail_for_invalid_tasks(
 
 async fn poll_until_ready(
     workspace_root: &Path,
-    cache_dir: &Path,
-    context: &AwaitContext,
+    options: &AwaitOptions<'_>,
+    mut context: AwaitContext,
 ) -> Result<()> {
+    let cache_dir = resolve_cache_dir(workspace_root);
     let mut announced_wait = false;
+    let mut failed_polls = 0;
 
     loop {
-        let Some(build_lock) = build_lock::acquire_quiet(cache_dir).await? else {
+        let Some(build_lock) = build_lock::acquire_quiet(&cache_dir).await? else {
             return Ok(());
         };
-        let ready = selected_subgraph_is_ready(workspace_root, context)?;
+        let inspection = inspect(workspace_root, &context);
         drop(build_lock);
 
-        if ready {
-            println!("All awaited tasks are current.");
-            return Ok(());
-        }
+        let problem = match inspection {
+            Inspection::Ready => {
+                println!("All awaited tasks are current.");
+                return Ok(());
+            }
+            Inspection::NotReady => None,
+            // Nothing suggests that a problem there from the start is about to
+            // go away. Later ones may be an edit that's half done.
+            Inspection::Failed(error) if !announced_wait => return Err(error),
+            Inspection::Failed(error) => Some(error),
+            Inspection::OutOfDate => match load_await_context(workspace_root, options).await {
+                Ok(reloaded) => {
+                    println!("The workspace changed while waiting; reloaded it.");
+                    context = reloaded;
+                    Some(miette::miette!("the workspace keeps changing"))
+                }
+                Err(error) => Some(error),
+            },
+        };
+        failed_polls = give_up_on_lasting_problem(problem, failed_polls)?;
+
         if !announced_wait {
             println!("Waiting for tasks to become current ...");
             announced_wait = true;
@@ -177,14 +207,18 @@ async fn poll_until_ready(
     }
 }
 
-fn selected_subgraph_is_ready(workspace_root: &Path, context: &AwaitContext) -> Result<bool> {
+fn selected_subgraph_is_ready(
+    workspace_root: &Path,
+    context: &AwaitContext,
+    lockfile_state: &LockfileState,
+) -> Result<bool> {
     let listing_cache = Arc::new(ListingCache::default());
     let live_context = LiveCacheContext {
         prepared: &context.prepared,
         package_graph: &context.package_graph,
         cache: &context.cache,
         task_envs: &context.task_envs,
-        lockfile_state: &context.lockfile_state,
+        lockfile_state,
         workspace_root,
         listing_cache,
     };

@@ -32,10 +32,9 @@ use owo_colors::{OwoColorize, Stream};
 use serde::Deserialize;
 
 use crate::build_lock;
-use crate::cache_ctx::{
-    build_current_state, load_lockfile_state, LockfileState, PackageDirResolver,
-};
+use crate::cache_ctx::{build_current_state, PackageDirResolver};
 use crate::cli::OutputMode;
+use crate::lockfile_state::RevalidatedLockfile;
 use crate::memory_pressure::MemoryMonitor;
 use crate::progress::{ProgressOutput, ProgressReporter};
 use crate::since::SinceAffected;
@@ -52,7 +51,7 @@ use dispatch::{
     CommandMap, DecisionTaskResult,
 };
 use input_stability::{
-    check_input_stability, resolve_cache_inputs, resolve_cache_outputs,
+    check_input_stability, expand_cache_inputs, resolve_cache_inputs, resolve_cache_outputs,
     resolve_pre_execution_inputs, CacheInputResult, PreExecutionSnapshotRequest,
 };
 use pause::dispatch_loop;
@@ -517,7 +516,7 @@ struct DecisionContext {
     task_graph: Arc<TaskGraph>,
     cache: Arc<Cache>,
     output_hashes: Arc<Mutex<HashMap<TaskId, [u8; 32]>>>,
-    lockfile: Arc<LockfileState>,
+    lockfile: Arc<RevalidatedLockfile>,
     /// Shared cache for cross-worktree cache hits. `None` if shared cache disabled.
     shared_cache: Option<Arc<SharedCache>>,
     /// Run-scoped directory listing cache shared across all task resolvers.
@@ -600,6 +599,10 @@ struct CacheWriteContext {
     task_def: TaskDefinition,
     inputs_from_worker: bool,
     package_path: PathBuf,
+    /// Collects the dependency pairs again after the run, from the same
+    /// package and by the same rules as the ones in `pkg_dep_hash`.
+    package: PackageNode,
+    lockfile: Arc<RevalidatedLockfile>,
     dep_outputs: BTreeMap<String, [u8; 32]>,
     task_spec_hash: [u8; 32],
     env_hash: [u8; 32],
@@ -650,10 +653,15 @@ impl CacheWriteContext {
     }
 }
 
+/// What the task's external dependencies resolve to, or why that couldn't be
+/// worked out. The task then runs without a lookup.
+type DependencyPairs = Result<Vec<(String, String)>, miette::Report>;
+
 struct CacheStateContext {
     cache_package: CachePackageContextOwned,
+    package: PackageNode,
     dep_outputs: BTreeMap<String, [u8; 32]>,
-    pkg_dep_pairs: Vec<(String, String)>,
+    pkg_dep_pairs: DependencyPairs,
     resolver: PackageDirResolver,
 }
 
@@ -697,11 +705,6 @@ impl OutputHashRecordContext {
         }
         self
     }
-}
-
-enum CacheInputState {
-    Ready(Box<CacheWriteContext>),
-    Disabled,
 }
 
 /// Interval between progress updates.
@@ -2906,7 +2909,6 @@ pub(crate) fn run_cycle<'a>(
         let (walker, receiver) = Walker::new(&run.task_graph);
         let any_failed = Arc::new(AtomicBool::new(false));
         let interrupted = Arc::new(AtomicBool::new(false));
-        let lockfile_state = load_lockfile_state(&run.workspace_root);
 
         let ctx = build_dispatch_context(BuildDispatchContext {
             run,
@@ -2915,7 +2917,6 @@ pub(crate) fn run_cycle<'a>(
             reporter: &reporter,
             any_failed: &any_failed,
             interrupted: &interrupted,
-            lockfile_state: &lockfile_state,
             continue_on_failure,
             no_cache,
         });
@@ -2997,7 +2998,6 @@ struct BuildDispatchContext<'a> {
     reporter: &'a Arc<ProgressReporter>,
     any_failed: &'a Arc<AtomicBool>,
     interrupted: &'a Arc<AtomicBool>,
-    lockfile_state: &'a LockfileState,
     continue_on_failure: bool,
     no_cache: bool,
 }
@@ -3012,7 +3012,6 @@ fn build_dispatch_context<'a>(inputs: BuildDispatchContext<'a>) -> DispatchConte
         reporter,
         any_failed,
         interrupted,
-        lockfile_state,
         continue_on_failure,
         no_cache,
     } = inputs;
@@ -3042,7 +3041,7 @@ fn build_dispatch_context<'a>(inputs: BuildDispatchContext<'a>) -> DispatchConte
             task_graph: Arc::new(run.task_graph.clone()),
             cache: Arc::clone(&resources.cache),
             output_hashes: Arc::clone(&resources.output_hashes),
-            lockfile: Arc::new(lockfile_state.clone()),
+            lockfile: Arc::new(RevalidatedLockfile::new(&run.workspace_root)),
             shared_cache: resources.shared_cache.clone(),
             listing_cache: Arc::clone(&resources.listing_cache),
             workers: Arc::new(run.workers.clone()),

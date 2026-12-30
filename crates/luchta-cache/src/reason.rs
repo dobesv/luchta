@@ -25,6 +25,8 @@ pub enum RunReason {
     },
     CacheHit,
     SharedCacheHit,
+    /// Records are stored by variant position, so new variants go last.
+    PkgDepsUnknown,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -52,6 +54,7 @@ impl RunReason {
                 }
             }
             Self::PkgDepMismatch => "package dependencies changed".to_string(),
+            Self::PkgDepsUnknown => "package dependencies couldn't be resolved".to_string(),
             Self::EnvMismatch => "env changed".to_string(),
             Self::InputChanged { change_count, .. } => {
                 if *change_count > 0 {
@@ -139,6 +142,7 @@ mod tests {
             },
             RunReason::CacheHit,
             RunReason::SharedCacheHit,
+            RunReason::PkgDepsUnknown,
         ];
 
         for reason in reasons {

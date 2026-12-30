@@ -9,9 +9,14 @@
 use super::*;
 
 mod connector;
+mod dependency_pairs;
 mod shared_cache;
 
 use connector::record_connector_state;
+use dependency_pairs::{
+    cache_pkg_dep_pairs, dependency_hash, dependency_package, storable_after_run,
+    warn_unknown_dependencies,
+};
 use shared_cache::{
     finalize_advisory_cache_files, finalize_shared_cache_hit, prepare_cache_decision,
     PreparedCacheDecision,
@@ -39,6 +44,7 @@ use luchta_workspace::PackageGraph;
 use std::sync::OnceLock;
 
 use super::output::hydrate_local_cache;
+use super::pause::DecisionPermits;
 use crate::watch::registry::{
     register_task_watch_state, register_task_watch_state_from_packages,
     register_task_watch_state_with_inputs,
@@ -158,24 +164,24 @@ pub(super) fn dispatch_ready_task(task: ReadyTask, ctx: &DispatchContext<'_>) {
 }
 
 /// Begins handling a ready task. Fast-path terminal states (outside selection,
-/// fast-stop, invalid, ordering connector) are finalized immediately and return
-/// `None`. Otherwise the cache-skip decision is computed:
-/// - local and shared decisions are offloaded to a bounded blocking pool and
-///   delivered later via `decision_result_tx` (returns `None`);
-/// - a non-cache-enabled decision is returned as `Some(..)` so the caller can
-///   feed it straight into the sequential completion path.
+/// fast-stop, invalid) are finalized here and aren't dispatched further. An
+/// ordering connector is finished once the blocking pool has recorded its
+/// state. Everything else goes through the bounded blocking
+/// pool, which computes the cache decision and the task's cache key, and arrives
+/// later via `decision_result_tx`. Tasks without a lookup go the same way: their
+/// key takes the same reads of the lockfile and manifests.
 pub(super) fn dispatch_ready_task_async(
     task_node: TaskNode,
     done_tx: CompletionSignal,
     ctx: &DispatchContext<'_>,
-    decision_semaphore: Arc<tokio::sync::Semaphore>,
+    permits: &DecisionPermits,
     decision_result_tx: tokio::sync::mpsc::Sender<DecisionTaskResult>,
-) -> Option<DecisionTaskResult> {
+) {
     let task_id = task_node.id.clone();
 
     if !ctx.tasks_to_run.contains(&task_id) {
         mark_task_outside_selection(ctx.reporter, &task_id, done_tx);
-        return None;
+        return;
     }
 
     // In default mode, once a failure has occurred no further work is dispatched
@@ -184,46 +190,38 @@ pub(super) fn dispatch_ready_task_async(
     // suppressed (uncounted) rather than reported as an additional failure.
     if should_skip_for_fast_stop(ctx) {
         skip_task_after_prior_failure(ctx.reporter, &task_id, done_tx);
-        return None;
+        return;
     }
 
     if let Some(message) = ctx.invalid.get(&task_id) {
         fail_invalid_task(&task_id, message, done_tx, ctx);
-        return None;
+        return;
     }
 
     let Some(request) = ctx.commands.get(&task_id).cloned() else {
-        mark_ordering_connector(&task_id, done_tx, ctx);
-        return None;
+        mark_ordering_connector(task_id, done_tx, ctx, Arc::clone(&permits.local_reads));
+        return;
     };
 
     let cache_enabled = ctx
         .task_graph
         .task_definition(&task_id)
         .is_some_and(TaskDefinition::cache_enabled);
-    let skip_enabled = cache_enabled && !ctx.no_cache;
+    let looks_up = cache_enabled && !ctx.no_cache;
+    let decision_semaphore = Arc::clone(if looks_up {
+        &permits.lookups
+    } else {
+        &permits.local_reads
+    });
 
-    // Tasks with caching disabled need no filesystem decision. Cache-enabled
-    // decisions, including shared-cache fetch/staging, are side-effect-free
-    // with respect to package outputs and run on the bounded blocking pool.
-    if !skip_enabled {
-        return Some(DecisionTaskResult {
-            task_id,
-            request,
-            done_tx,
-            cache_enabled,
-            outcome: DecisionOutcome::Direct,
-        });
-    }
-
-    // Parallelizable local-cache decision: offload the blocking FS work to a
-    // bounded blocking pool and deliver the result via the channel.
+    // Decisions, including shared-cache fetch/staging, are side-effect-free
+    // with respect to package outputs.
     let decision_ctx = ctx.decision_ctx.clone();
     tokio::spawn(async move {
         let task_id_for_decision = task_id.clone();
         let decision_ctx_for_decision = decision_ctx.clone();
         let decision_result = super::pause::run_decision_task(decision_semaphore, move || {
-            prepare_cache_decision(&task_id_for_decision, &decision_ctx_for_decision)
+            prepare_cache_decision(&task_id_for_decision, &decision_ctx_for_decision, looks_up)
         })
         .await;
 
@@ -233,14 +231,10 @@ pub(super) fn dispatch_ready_task_async(
                 request,
                 done_tx,
                 cache_enabled,
-                outcome: DecisionOutcome::Parallelizable {
-                    decision_result: Box::new(decision_result),
-                },
+                decision_result: Box::new(decision_result),
             })
             .await;
     });
-
-    None
 }
 
 fn mark_task_outside_selection(
@@ -279,11 +273,30 @@ fn fail_invalid_task(
     let _ = done_tx.send(false);
 }
 
-fn mark_ordering_connector(task_id: &TaskId, done_tx: CompletionSignal, ctx: &DispatchContext<'_>) {
-    record_connector_state(task_id, ctx);
-    // No worker/no command ordering node — uncounted connector, not runnable work.
-    ctx.reporter.task_finished_uncounted(task_id);
-    let _ = done_tx.send(true);
+fn mark_ordering_connector(
+    task_id: TaskId,
+    done_tx: CompletionSignal,
+    ctx: &DispatchContext<'_>,
+    decision_semaphore: Arc<tokio::sync::Semaphore>,
+) {
+    let reporter = Arc::clone(ctx.reporter);
+    let decision_ctx = ctx.decision_ctx.clone();
+    tokio::spawn(async move {
+        let connector = task_id.clone();
+        let recorded = super::pause::run_decision_task(decision_semaphore, move || {
+            record_connector_state(&connector, &decision_ctx)
+        });
+        // The record only serves `luchta why`, so failing to write it doesn't
+        // hold up the tasks behind the connector.
+        if let Err(error) = recorded.await {
+            reporter.output().stderr_line(&format!(
+                "warning: failed to record state for ordering task '{task_id}': {error}"
+            ));
+        }
+        // No worker/no command ordering node — uncounted connector, not runnable work.
+        reporter.task_finished_uncounted(&task_id);
+        let _ = done_tx.send(true);
+    });
 }
 
 fn should_skip_for_fast_stop(ctx: &DispatchContext<'_>) -> bool {
@@ -331,19 +344,12 @@ fn handle_cache_skip(
     }
 }
 
-pub(super) enum DecisionOutcome {
-    Parallelizable {
-        decision_result: Box<Result<PreparedCacheDecision, miette::Report>>,
-    },
-    Direct,
-}
-
 pub(super) struct DecisionTaskResult {
     pub(super) task_id: TaskId,
     pub(super) request: ExecutionRequest,
     pub(super) done_tx: CompletionSignal,
     pub(super) cache_enabled: bool,
-    pub(super) outcome: DecisionOutcome,
+    pub(super) decision_result: Box<Result<PreparedCacheDecision, miette::Report>>,
 }
 
 pub(super) fn dispatch_decision_result(
@@ -355,13 +361,10 @@ pub(super) fn dispatch_decision_result(
         request,
         done_tx,
         cache_enabled,
-        outcome,
+        decision_result,
     } = result;
 
-    let prepared = match outcome {
-        DecisionOutcome::Parallelizable { decision_result } => (*decision_result)?,
-        DecisionOutcome::Direct => PreparedCacheDecision::run_without_context(),
-    };
+    let prepared = (*decision_result)?;
 
     match prepared.decision {
         Decision::Skip => {
@@ -393,23 +396,14 @@ pub(super) fn dispatch_decision_result(
 
 fn build_task_run_context(
     task_id: &TaskId,
-    prepared_cache_write: Option<CacheWriteContext>,
+    cache_write: Option<Box<CacheWriteContext>>,
     ctx: &DispatchContext<'_>,
 ) -> TaskRunContext {
     let output_hash_record =
         build_output_hash_record_context(task_id, ctx.task_graph, ctx.packages, ctx.workspace_root);
-    let cache_write = prepared_cache_write.or_else(|| {
-        match build_cache_write_context(task_id, &ctx.decision_ctx) {
-            CacheInputState::Ready(mut cache_ctx) => {
-                cache_ctx.capture_pre_execution_snapshot();
-                Some(*cache_ctx)
-            }
-            CacheInputState::Disabled => None,
-        }
-    });
     let cache_write = cache_write.map(|mut cache_ctx| {
         cache_ctx.capture_pre_execution_snapshot();
-        cache_ctx
+        *cache_ctx
     });
 
     TaskRunContext {
@@ -605,17 +599,18 @@ fn cache_run_decision() -> CacheDecisionContext {
         run_reason: RunReason::NoPriorRecord,
     }
 }
-fn build_cache_write_context(task_id: &TaskId, ctx: &DecisionContext) -> CacheInputState {
-    let Some(task_def) = ctx.task_graph.task_definition(task_id).cloned() else {
-        return CacheInputState::Disabled;
-    };
 
+/// The write context for the state in `cache_context`, which is also what the
+/// lookup uses: the record is stored under exactly the key that missed.
+// qual:allow(dry, boilerplate) reason: "the lookup still needs cache_context, while this outlives the run"
+fn cache_write_context(
+    task_id: &TaskId,
+    ctx: &DecisionContext,
+    task_def: TaskDefinition,
+    cache_context: &CacheStateContext,
+) -> CacheWriteContext {
     // Resolve nonce using the same helper as the read path.
     let nonce = ctx.resolve_task_nonce(&task_def);
-    let Some(cache_context) = cache_state_context(task_id, ctx) else {
-        return CacheInputState::Disabled;
-    };
-
     let merged_env = match ctx.task_envs.get(task_id) {
         Some(env) => env,
         None => empty_task_env(),
@@ -624,18 +619,20 @@ fn build_cache_write_context(task_id: &TaskId, ctx: &DecisionContext) -> CacheIn
         task_def: &task_def,
         merged_env,
         nonce: nonce.as_deref(),
-        cache_context: &cache_context,
+        cache_context,
     });
     let task_spec_hash = current.task_spec_hash;
     let env_hash = current.env_hash;
     let pkg_dep_hash = current.pkg_dep_hash;
 
-    CacheInputState::Ready(Box::new(CacheWriteContext {
+    CacheWriteContext {
         task_id: task_id.clone(),
         inputs_from_worker: ctx.task_graph.inputs_from_worker(task_id),
         task_def,
         package_path: cache_context.cache_package.package_path.clone(),
-        dep_outputs: cache_context.dep_outputs,
+        package: cache_context.package.clone(),
+        lockfile: Arc::clone(&ctx.lockfile),
+        dep_outputs: cache_context.dep_outputs.clone(),
         task_spec_hash,
         env_hash,
         pkg_dep_hash,
@@ -648,13 +645,14 @@ fn build_cache_write_context(task_id: &TaskId, ctx: &DecisionContext) -> CacheIn
         task_watch_registry: Arc::clone(&ctx.task_watch_registry),
         pre_snapshot: None,
         output: ctx.reporter.output(),
-    }))
+    }
 }
 
 fn cache_state_context(task_id: &TaskId, ctx: &DecisionContext) -> Option<CacheStateContext> {
     let cache_package = cache_package_context_for(&ctx.packages, &ctx.workspace_root, task_id)?;
     let dep_outputs = dependency_output_hashes(task_id, &ctx.task_graph, &ctx.output_hashes);
-    let pkg_dep_pairs = cache_pkg_dep_pairs(task_id, ctx, &cache_package)?;
+    let package = dependency_package(&cache_package);
+    let pkg_dep_pairs = cache_pkg_dep_pairs(task_id, ctx, &package);
     let resolver = PackageDirResolver::new(
         cache_package.package_path.clone(),
         ctx.workspace_root.clone(),
@@ -668,55 +666,26 @@ fn cache_state_context(task_id: &TaskId, ctx: &DecisionContext) -> Option<CacheS
             package_path: cache_package.package_path.clone(),
             package_name: cache_package.package_name.clone(),
         },
+        package,
         dep_outputs,
         pkg_dep_pairs,
         resolver,
     })
 }
 
-fn cache_pkg_dep_pairs(
-    task_id: &TaskId,
-    ctx: &DecisionContext,
-    cache_package: &CachePackageContext<'_>,
-) -> Option<Vec<(String, String)>> {
-    let task_def = ctx.task_graph.task_definition(task_id)?;
-    let synthetic_package;
-    let package = if let Some(package) = cache_package.package {
-        package
-    } else {
-        synthetic_package = PackageNode::new(
-            cache_package.package_name.clone(),
-            cache_package.package_path.clone(),
-        );
-        &synthetic_package
-    };
-
-    match gather_pkg_dep_pairs_filtered(
-        package,
-        ctx.package_graph.as_ref(),
-        &ctx.workspace_root,
-        ctx.lockfile.as_ref(),
-        &task_def.dependencies,
-    ) {
-        Ok(pkg_dep_pairs) => Some(pkg_dep_pairs),
-        Err(error) => {
-            ctx.reporter.output().stderr_line(&format!(
-                "warning: skipping cache write for task '{task_id}': failed to gather package dependencies: {error}"
-            ));
-            None
-        }
-    }
-}
-
 fn build_cache_current_state(input: CacheCurrentStateInput<'_>) -> CurrentState<'_> {
-    build_current_state(
-        input.task_def,
-        input.merged_env,
-        input.cache_context.dep_outputs.clone(),
-        &input.cache_context.pkg_dep_pairs,
-        &input.cache_context.resolver,
-        input.nonce,
-    )
+    let pairs = &input.cache_context.pkg_dep_pairs;
+    CurrentState {
+        pkg_dep_hash: dependency_hash(pairs),
+        ..build_current_state(
+            input.task_def,
+            input.merged_env,
+            input.cache_context.dep_outputs.clone(),
+            pairs.as_deref().unwrap_or_default(),
+            &input.cache_context.resolver,
+            input.nonce,
+        )
+    }
 }
 
 /// Result of building a run record for cache write.
@@ -1192,7 +1161,9 @@ pub(super) struct ReadyTask {
     request: ExecutionRequest,
     done_tx: CompletionSignal,
     cache_enabled: bool,
-    cache_write: Option<CacheWriteContext>,
+    /// `None` when the graph knows no package for the task, so there is
+    /// nothing to record it under.
+    cache_write: Option<Box<CacheWriteContext>>,
 }
 
 /// Spawns the async runner that executes the task and reports completion back
@@ -1413,8 +1384,8 @@ struct CachePersistInputs<'a> {
     output: &'a ProgressOutput,
 }
 
-/// Records the run record (cached tasks) or just the resolved output hash
-/// (uncached tasks) so downstream dependency coupling stays correct.
+/// Writes the run record. When there is none to write, records just the hash of
+/// a successful run's outputs, so downstream dependency coupling stays correct.
 /// Returns an expansion error message if one occurred (for caller to handle).
 ///
 /// Shared-cache store happens AFTER local cache write. The store runs
@@ -1440,6 +1411,18 @@ async fn persist_cache_state(inputs: CachePersistInputs<'_>) -> Option<String> {
         repo_root,
         output,
     } = inputs;
+
+    let cache_write = match cache_write {
+        // A failed run is never a cache hit, so its record needs no check.
+        Some(cache_ctx) if succeeded => {
+            let (output_patterns, _) = effective_output_patterns(&cache_ctx.task_def, outcome);
+            match storable_after_run(cache_ctx, output_patterns).await {
+                Ok(storable) => storable,
+                Err(expansion_error) => return Some(expansion_error),
+            }
+        }
+        cache_write => cache_write,
+    };
 
     if let Some(cache_ctx) = cache_write {
         return persist_cache_write(CacheWriteInputs {
@@ -1536,7 +1519,8 @@ fn record_successful_output_hash(
 fn cache_write_error(result: WriteRecordResult) -> Option<String> {
     match result {
         WriteRecordResult::Ok => None,
-        WriteRecordResult::StabilityMismatch(_) => None, // Non-fatal - cache skipped
+        // Non-fatal - cache skipped
+        WriteRecordResult::StabilityMismatch(_) => None,
         WriteRecordResult::ExpansionError(msg) => Some(msg),
     }
 }
@@ -1890,7 +1874,7 @@ mod tests {
                     task_graph: Arc::new(task_graph.clone()),
                     cache: Arc::clone(cache),
                     output_hashes: Arc::clone(output_hashes),
-                    lockfile: Arc::new(LockfileState::Absent),
+                    lockfile: Arc::new(RevalidatedLockfile::new(temp_dir.path())),
                     shared_cache: None,
                     listing_cache: Arc::new(ListingCache::default()),
                     workers: Arc::new(HashMap::new()),
@@ -1984,6 +1968,8 @@ mod tests {
             task_def: TaskDefinition::default(),
             inputs_from_worker: false,
             package_path: package.path.to_path_buf(),
+            package,
+            lockfile: Arc::new(RevalidatedLockfile::new(&root)),
             dep_outputs: BTreeMap::new(),
             task_spec_hash: [1; 32],
             env_hash: [2; 32],
@@ -2013,7 +1999,7 @@ mod tests {
         // guarantee for tasks that actually run).
         let task_id = TaskId::new("pkg", "build");
         let mut cache_ctx = sample_cache_write_context(task_id);
-        // Simulate the state right after build_cache_write_context: not captured.
+        // Simulate the state right after cache_write_context: not captured.
         cache_ctx.pre_snapshot = None;
         cache_ctx.task_def.inputs = vec!["src.txt".to_string()];
         init_git_repo(&cache_ctx.repo_root);
@@ -2520,7 +2506,7 @@ mod tests {
             fixture.task_node(),
             done_tx,
             &fixture.ctx,
-            Arc::new(tokio::sync::Semaphore::new(1)),
+            &DecisionPermits::new(1),
             tokio::sync::mpsc::channel(1).0,
         );
 
@@ -2535,6 +2521,43 @@ mod tests {
             "invalid task after prior failure must not be counted as failed"
         );
         assert_skip_progress_without_failure_marker(fixture.ctx.reporter.as_ref());
+    }
+
+    /// Lookups hold their permits while they wait for the shared cache.
+    #[tokio::test]
+    async fn tasks_without_a_lookup_do_not_wait_for_lookup_permits() {
+        let mut fixture = FastStopInvalidTaskFixture::new();
+        fixture.ctx.invalid = Box::leak(Box::default());
+        fixture.ctx.continue_on_failure = true;
+        let mut permits = DecisionPermits::new(1);
+        permits.lookups = Arc::new(tokio::sync::Semaphore::new(0));
+        let (decision_tx, mut decisions) = tokio::sync::mpsc::channel(1);
+        let limit = std::time::Duration::from_secs(10);
+
+        // Without a command it's an ordering connector.
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        dispatch_ready_task_async(
+            fixture.task_node(),
+            done_tx,
+            &fixture.ctx,
+            &permits,
+            decision_tx.clone(),
+        );
+        let connector = tokio::time::timeout(limit, done_rx).await;
+        assert_eq!(connector.expect("connector should finish"), Ok(true));
+
+        let task_id = fixture.task_id.clone();
+        let request = decision_result_execution_request(&task_id);
+        fixture.ctx.commands = Box::leak(Box::new(HashMap::from([(task_id, request)])));
+        dispatch_ready_task_async(
+            fixture.task_node(),
+            tokio::sync::oneshot::channel().0,
+            &fixture.ctx,
+            &permits,
+            decision_tx,
+        );
+        let uncached = tokio::time::timeout(limit, decisions.recv()).await;
+        assert!(uncached.expect("uncached task should be decided").is_some());
     }
 
     fn decision_result_execution_request(task_id: &TaskId) -> ExecutionRequest {
@@ -2568,14 +2591,12 @@ mod tests {
             request: decision_result_execution_request(&task_id),
             done_tx,
             cache_enabled: true,
-            outcome: DecisionOutcome::Parallelizable {
-                decision_result: Box::new(Ok(PreparedCacheDecision {
-                    decision: Decision::Skip,
-                    cache_write: None,
-                    shared_hit: None,
-                    cache_files: None,
-                })),
-            },
+            decision_result: Box::new(Ok(PreparedCacheDecision {
+                decision: Decision::Skip,
+                cache_write: None,
+                shared_hit: None,
+                cache_files: None,
+            })),
         };
 
         let ready = dispatch_decision_result(result, &fixture.ctx).expect("decision result ok");
@@ -2604,7 +2625,7 @@ mod tests {
             request: decision_result_execution_request(&task_id),
             done_tx,
             cache_enabled: true,
-            outcome: DecisionOutcome::Direct,
+            decision_result: Box::new(Ok(PreparedCacheDecision::run_without_context())),
         };
 
         let ready = dispatch_decision_result(result, &fixture.ctx).expect("decision result ok");
@@ -2625,7 +2646,7 @@ mod tests {
         );
     }
 
-    // A cache-disabled task yields a `Direct` outcome. It must be treated as
+    // A cache-disabled task has no lookup. It must be treated as
     // Run: no completion is signalled here; the task is returned for
     // pressure-gated dispatch.
     #[test]
@@ -2639,7 +2660,7 @@ mod tests {
             request: decision_result_execution_request(&task_id),
             done_tx,
             cache_enabled: false,
-            outcome: DecisionOutcome::Direct,
+            decision_result: Box::new(Ok(PreparedCacheDecision::run_without_context())),
         };
 
         let ready = dispatch_decision_result(result, &fixture.ctx).expect("decision result ok");

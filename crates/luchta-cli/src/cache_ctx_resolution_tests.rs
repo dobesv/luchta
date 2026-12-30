@@ -1,6 +1,8 @@
 //! Cache keying under root `resolutions` (#1199): which lockfile entry a
 //! replaced dependency hashes, and which workspace's rules apply to it.
 
+use std::fs;
+
 use super::*;
 use luchta_types::PackageName;
 use luchta_workspace::PackageNode;
