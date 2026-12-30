@@ -8,6 +8,8 @@
 //! - Pruning behavior (task pruned, delegate never spawned, independent tasks still run)
 //! - Native dependsOn injection (worker.dependsOn creates edges through engine)
 
+mod common;
+
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
@@ -476,4 +478,36 @@ done
     );
 
     temp.close().expect("cleanup temp dir");
+}
+
+//------------------------------------------------------------------------------
+// Delegate that can't be started
+//------------------------------------------------------------------------------
+
+/// The filter must exit when its delegate fails to spawn, although the engine
+/// keeps its stdin open; otherwise `check` waits for a reply forever (#1406).
+#[test]
+fn check_fails_fast_when_a_filtered_worker_cannot_start() {
+    let temp = assert_fs::TempDir::new().expect("create temp dir");
+    common::setup_workspace(&temp);
+    let filter = yarn_filter_bin();
+    write_config(
+        &temp,
+        &format!(
+            r#"{{"concurrency":{{"maxWeight":4}},"tasks":{{"build":{{"worker":"x"}}}},"workers":{{"x":{{"command":"{} -- /nonexistent/worker"}}}}}}"#,
+            filter.display()
+        ),
+    );
+
+    assert_cmd::Command::cargo_bin("luchta")
+        .expect("find binary")
+        .env("NO_COLOR", "1")
+        .arg("check")
+        .arg("--workspace-root")
+        .arg(temp.path())
+        .timeout(Duration::from_secs(60))
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("/nonexistent/worker"))
+        .stderr(predicate::str::contains("No such file or directory"));
 }

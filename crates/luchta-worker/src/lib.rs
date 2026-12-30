@@ -7,6 +7,7 @@ mod runtime;
 pub mod sarif;
 pub mod tokenize;
 mod version;
+mod wrapper_main;
 
 use std::{collections::HashMap, path::Path};
 
@@ -25,6 +26,7 @@ pub use runtime::{
     SubtaskGrants, Worker, WorkerError,
 };
 pub use version::version_requested;
+pub use wrapper_main::run_wrapper_main;
 
 /// Built-in passthrough environment variables that are always inherited from
 /// the ambient environment into task execution, even under strict env isolation.

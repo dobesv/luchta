@@ -1,3 +1,4 @@
+pub mod stdin_open;
 pub mod subtasks;
 
 /// Assert the current test runs under `cargo nextest`, panicking with guidance

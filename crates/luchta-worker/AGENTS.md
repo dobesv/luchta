@@ -29,6 +29,10 @@ watcher's post-failure output boundary.
   An offer of `0` is dropped. Add a test calling
   `luchta_test_support::subtasks::assert_middleware_forwards_subtasks` (which
   checks grants `[(1 << 53) - 1, 7]`) for any new bundled wrapper binary.
+- A wrapper binary's `main` must go through `run_wrapper_main`
+  (`src/wrapper_main.rs`): dropping the runtime waits for tokio's blocked stdin
+  read, so a failed wrapper would hang its caller (#1406). Cover a new one with
+  `luchta_test_support::stdin_open::assert_fails_with_stdin_open`.
 - `MessageRouter::handle_inbound` routes `WorkerMessage::RunSubtask` even while
   `shutting_down` is true so an in-flight parent can finish.
 
