@@ -83,7 +83,8 @@ export interface Workspace {
   dir: string;
   /** Run any command from the workspace root, in the workspace's environment. */
   exec(file: string, args: string[]): Promise<CommandResult>;
-  luchta(args: string[]): Promise<CommandResult>;
+  /** `env` is added to the workspace's environment for this run. */
+  luchta(args: string[], env?: Record<string, string>): Promise<CommandResult>;
   cleanup(): Promise<void>;
 }
 
@@ -98,6 +99,7 @@ export const createWorkspaceFromFiles = async (options: {
     rm(root, { recursive: true, force: true });
   const dir = join(root, 'workspace');
   const home = join(root, 'home');
+  const temp = join(root, 'tmp');
   // Built from scratch so that no LUCHTA_* setting (shared cache, subtask
   // switch) of the developer's can change the result.
   const env = {
@@ -106,10 +108,13 @@ export const createWorkspaceFromFiles = async (options: {
       process.env.PATH ?? '',
     ].join(delimiter),
     HOME: home,
+    // Without it, tasks would use /tmp, which may not be writable.
+    TMPDIR: temp,
   };
 
   try {
     await mkdir(home);
+    await mkdir(temp);
     await writeFiles(dir, options.files);
     await git(dir, env, 'init', '--quiet');
     await git(dir, env, 'config', 'user.email', 'test@example.com');
@@ -124,7 +129,8 @@ export const createWorkspaceFromFiles = async (options: {
   return {
     dir,
     exec: (file, args) => exec(file, args, dir, env),
-    luchta: async args => exec(luchtaBin(), args, dir, env),
+    luchta: async (args, extraEnv) =>
+      exec(luchtaBin(), args, dir, { ...env, ...extraEnv }),
     cleanup,
   };
 };

@@ -10,10 +10,18 @@ import {
 } from './luchtaWorkspace.ts';
 
 interface PrintedConfig {
-  workers: Record<string, { command: string }>;
+  workers: Record<string, { command: string; dependsOn?: string[] }>;
   tasks: Record<
     string,
-    { worker?: string; dependsOn?: string[]; weight?: number }
+    {
+      worker?: string;
+      dependsOn?: string[];
+      inputs?: string[];
+      dependencies?: string[];
+      outputs?: string[];
+      weight?: number;
+      env?: Record<string, { input?: boolean }>;
+    }
   >;
 }
 
@@ -57,6 +65,7 @@ const exampleWorkspace = async (t: TestContext): Promise<Workspace> => {
           'build:types': 'tsc',
           build: 'echo build',
           test: 'echo test',
+          'test:node': 'node --test',
           lint: 'echo lint',
         },
         dependencies: { graphql: '^16.0.0' },
@@ -97,6 +106,7 @@ test('the example prints a config with the expected shape', async t => {
     'bash',
     'graphql-codegen',
     'my-worker',
+    'nodeTest',
     'tsc',
     'yarn',
   ]);
@@ -118,6 +128,23 @@ test('the example prints a config with the expected shape', async t => {
     'luchta-lazy-worker',
     `node --expose-gc '--max-old-space-size=4096' ${pnpOptions} '${root}/tools/graphql-codegen/main.mts'`,
   ]);
+  assert.deepEqual(workers.nodeTest?.command.split(' -- '), [
+    'luchta-yarn-filter',
+    'luchta-lazy-worker',
+    "luchta-worker-watcher --watch '.pnp.*' --watch 'tools/test-runner.mjs'",
+    `node --expose-gc ${pnpOptions} '${root}/tools/test-runner.mjs'`,
+  ]);
+  assert.deepEqual(workers.nodeTest?.dependsOn, ['#yarn-install']);
+  assert.equal(tasks['test:node']?.worker, 'nodeTest');
+  assert.ok(tasks['test:node']?.inputs?.includes('#tools/test-runner.mjs'));
+  assert.deepEqual(tasks['test:node']?.dependencies, [
+    '**/*',
+    '#@dobesv/luchta-workers',
+  ]);
+  assert.deepEqual(tasks['test:node']?.outputs, ['coverage/node-test/**']);
+  assert.equal(tasks['test:node']?.env?.COVERAGE?.input, true);
+  assert.equal(tasks.test?.worker, 'yarn');
+  assert.equal(tasks['a#test']?.worker, 'yarn');
   assert.equal(tasks['build:types']?.worker, 'tsc');
   assert.equal(tasks['a#test']?.weight, 4);
   assert.deepEqual(

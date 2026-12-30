@@ -229,6 +229,23 @@ npm run smoke -- <tarball>      # Install that tarball in a temporary project an
   import an installed package. Reusable config code goes in
   `examples/luchta-config.mts` for people to copy, and that file imports only
   Node built-ins.
+- **Test runner state lives in the worker instance:** nothing under
+  `packages/workers/src/testRunner` keeps mutable module-level state. Tests
+  create several workers in one process, and a resident worker must not carry
+  one task's state into the next.
+- **Test children start only through `runChild`:** it gives the child exactly
+  the environment passed in, so a test can't depend on a variable that is absent
+  from its task's environment unless `childEnv: 'worker'` adds the worker's, and it
+  kills the child on shutdown.
+- **The script reader never guesses:** a command it can't follow exactly stays
+  uncovered, so the task fails and names it. A guess can turn into a pass with no
+  tests run. Before changing how scripts, arguments or globs are read, compare
+  with real `sh`, npm and `node --test`: some of their answers are surprising
+  (`node --test a.js missing.js` passes), and the worker matches them on purpose.
+- **Check the reporter and file discovery on Node 22.14:** after changing either,
+  also run the tests on Node 22.14, the oldest release the node:test runner
+  accepts. CI runs only the `.tool-versions` release, and a difference between
+  Node 22 and 24 in the reporter's event fields has silently lost results.
 
 ## Conventions
 - **No `target/`:** Never commit `target/` directories.
