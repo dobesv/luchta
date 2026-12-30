@@ -50,7 +50,9 @@ export const targetFromResolve = (req: ResolveTask): Target => {
     cwd: req.cwd ?? process.cwd(),
     packageName: req.package,
     task: task ?? req.name,
-    taskArgs: splitArgs(req.command ?? req.name),
+    // luchta sends `command: ""` for a task with no explicit command, and treats
+    // a blank command the same as none: the task's name is what runs.
+    taskArgs: splitArgs(req.command?.trim() || req.name),
     env: {},
   };
 };

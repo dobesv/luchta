@@ -21,7 +21,8 @@ void test('redirectGlobals routes stray process.stdout writes to the err sink', 
     s => out.push(s),
     s => err.push(s),
   );
-  const original = process.stdout.write.bind(process.stdout);
+  const originalOut = process.stdout.write.bind(process.stdout);
+  const originalErr = process.stderr.write.bind(process.stderr);
   try {
     guard.redirectGlobals();
     process.stdout.write('stray\n');
@@ -31,7 +32,8 @@ void test('redirectGlobals routes stray process.stdout writes to the err sink', 
     assert.ok(err.join('').includes('stray'));
     assert.ok(err.join('').includes('via console'));
   } finally {
-    process.stdout.write = original;
+    process.stdout.write = originalOut;
+    process.stderr.write = originalErr;
   }
 });
 

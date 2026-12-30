@@ -61,3 +61,18 @@ void test('targetFromResolve yields an empty env', () => {
   const t = targetFromResolve({ id: 'p#lint', name: 'lint', package: 'p' });
   assert.deepEqual(t.env, {});
 });
+
+void test('targetFromResolve falls back to the task name when the command is blank', () => {
+  // luchta sends `command: ""` for a task with no explicit command.
+  for (const command of ['', '   ']) {
+    const t = targetFromResolve({ id: 'p#lint', name: 'lint', command, package: 'p' });
+    assert.deepEqual(t.taskArgs, ['lint']);
+  }
+  const explicit = targetFromResolve({
+    id: 'p#lint',
+    name: 'lint',
+    command: 'eslint --fix',
+    package: 'p',
+  });
+  assert.deepEqual(explicit.taskArgs, ['eslint', '--fix']);
+});
