@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 
 use luchta_worker::{ProxyError, SharedWriter, StdinFailure, WorkerMessage, WorkerResponse};
 use tokio::io::{stderr, AsyncWrite, AsyncWriteExt};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::generation::{in_flight_kind, Generation, InFlightKind};
 use crate::held::{can_hold, Backlog, Resumed};
@@ -24,14 +24,21 @@ pub enum RouterEvent {
     /// ignored.
     DrainTimeout(u64),
     ShutdownAll,
-    /// The shutdown grace period ([`SHUTDOWN_GRACE`]) elapsed. Output the
-    /// delegate wrote before this may still be queued behind it, so the router
-    /// keeps taking events for [`SHUTDOWN_OUTPUT_DRAIN`] before it sends
-    /// [`RouterEvent::ShutdownForce`].
+    /// The shutdown grace period ([`SHUTDOWN_GRACE`]) elapsed. A worker with
+    /// nothing in flight is terminated at once. Otherwise output the delegate
+    /// wrote before this may still be queued behind it, so the router asks the
+    /// live generation's stdout reader to stop receiving within
+    /// [`SHUTDOWN_OUTPUT_DRAIN`] and keeps taking events until the reader's
+    /// last one: [`RouterEvent::ShutdownForce`], or
+    /// [`RouterEvent::StdoutClosed`] or [`RouterEvent::StdinFailed`] if the
+    /// generation ended before the drain did.
     ShutdownTimeout,
-    /// The post-grace drain window ended; force-terminate any worker that has
-    /// not exited on its own and fail what it still had in flight.
-    ShutdownForce,
+    /// The post-grace drain window ended and this generation's stdout reader
+    /// has forwarded everything it received; force-terminate the worker and
+    /// fail what it still had in flight. Carries the generation's id so the
+    /// event of a generation that has already ended can't cut its
+    /// replacement short.
+    ShutdownForce(u64),
 }
 
 /// Restart throttle: after `RESTART_BURST` restarts within `RESTART_WINDOW`, each
@@ -57,12 +64,14 @@ const DRAIN_TIMEOUT: Duration = Duration::from_secs(600);
 /// watcher before the watcher reports its jobs.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(3);
 
-/// How long the router keeps taking events after [`SHUTDOWN_GRACE`] expired
-/// while work is still in flight. The grace timer's event shares the router's
-/// queue with the stdout readers but not their order: when the queue is full,
-/// a `done` the delegate wrote inside the grace can sit behind the timeout in
-/// a parked reader. Taking events a little longer lets that `done` through
-/// before the router fails the job itself, and still bounds shutdown.
+/// How long the live generation's stdout reader keeps receiving after
+/// [`SHUTDOWN_GRACE`] expired while work is still in flight. The grace timer's
+/// event shares the router's queue with the reader but not its order: when the
+/// queue is full, a `done` the delegate wrote inside the grace can sit behind
+/// the timeout in a parked reader. So the reader, not a timer, sends
+/// [`RouterEvent::ShutdownForce`], after the last line it forwards. This
+/// bounds only receiving from the delegate; forwarding the lines already
+/// received takes as long as the router needs to accept them.
 const SHUTDOWN_OUTPUT_DRAIN: Duration = Duration::from_secs(1);
 
 /// Which live generation slot owns a job.
@@ -70,6 +79,17 @@ const SHUTDOWN_OUTPUT_DRAIN: Duration = Duration::from_secs(1);
 enum Slot {
     Current,
     Draining,
+}
+
+/// Connects the router with its generations' stdout readers.
+struct ReaderLink {
+    /// The router's own event queue, for readers and timers to send to.
+    events_tx: mpsc::Sender<RouterEvent>,
+    /// When stdout readers must stop receiving so the shutdown can be forced.
+    /// `None` until the shutdown grace expires with work in flight. Every
+    /// generation's reader watches this one value, so a replacement started
+    /// after it was set is held to the same deadline.
+    force_deadline: watch::Sender<Option<tokio::time::Instant>>,
 }
 
 pub struct MessageRouter {
@@ -86,7 +106,7 @@ pub struct MessageRouter {
     command: Vec<String>,
     output: ResponseWriter,
     stderr_writer: SharedWriter,
-    events_tx: mpsc::Sender<RouterEvent>,
+    reader_link: ReaderLink,
     shutting_down: bool,
     /// Timestamps of recent restarts, pruned to `RESTART_WINDOW`, for throttling.
     restarts: VecDeque<Instant>,
@@ -111,7 +131,11 @@ impl MessageRouter {
         stdout: Box<dyn AsyncWrite + Unpin + Send>,
         stderr_writer: SharedWriter,
     ) -> Result<Self, ProxyError> {
-        let current = start_generation(0, &command, &stderr_writer, &events_tx)?;
+        let reader_link = ReaderLink {
+            events_tx,
+            force_deadline: watch::Sender::new(None),
+        };
+        let current = start_generation(0, &command, &stderr_writer, &reader_link)?;
         Ok(Self {
             current: Some(current),
             draining: None,
@@ -120,7 +144,7 @@ impl MessageRouter {
             command,
             output: ResponseWriter::new(stdout),
             stderr_writer,
-            events_tx,
+            reader_link,
             shutting_down: false,
             restarts: VecDeque::new(),
             debug: std::env::var_os("LUCHTA_WORKER_WATCHER_DEBUG").is_some(),
@@ -163,7 +187,7 @@ impl MessageRouter {
             RouterEvent::DrainTimeout(gen_id) => self.handle_drain_timeout(gen_id).await,
             RouterEvent::ShutdownAll => self.handle_shutdown_all().await,
             RouterEvent::ShutdownTimeout => self.handle_shutdown_timeout().await,
-            RouterEvent::ShutdownForce => self.force_shutdown().await,
+            RouterEvent::ShutdownForce(gen_id) => self.handle_shutdown_force(gen_id).await,
         }
     }
 
@@ -543,7 +567,7 @@ impl MessageRouter {
             self.next_gen_id,
             &self.command,
             &self.stderr_writer,
-            &self.events_tx,
+            &self.reader_link,
         )?;
         self.log_lifecycle(format!("started worker generation {}", self.next_gen_id))
             .await;
@@ -609,7 +633,7 @@ impl MessageRouter {
     }
 
     fn schedule_event(&self, delay: Duration, event: RouterEvent) {
-        let events_tx = self.events_tx.clone();
+        let events_tx = self.reader_link.events_tx.clone();
         tokio::spawn(async move {
             tokio::time::sleep(delay).await;
             let _ = events_tx.send(event).await;
@@ -618,14 +642,28 @@ impl MessageRouter {
 
     /// With nothing in flight there is no output left to wait for, so a
     /// worker that ignores stdin EOF is terminated at once. Otherwise the
-    /// router keeps handling events, forwarding any terminal still queued
-    /// behind this one, until `ShutdownForce` arrives.
+    /// router asks the stdout reader to finish and keeps handling events,
+    /// forwarding any terminal still queued behind this one, until the
+    /// reader's `ShutdownForce` arrives. A reader that has already ended
+    /// ignores the request; its terminal event is queued and ends the
+    /// generation instead.
     async fn handle_shutdown_timeout(&mut self) -> Result<(), ProxyError> {
         if self.in_flight_len() == 0 {
             return self.force_shutdown().await;
         }
-        self.schedule_event(SHUTDOWN_OUTPUT_DRAIN, RouterEvent::ShutdownForce);
+        let deadline = tokio::time::Instant::now() + SHUTDOWN_OUTPUT_DRAIN;
+        self.reader_link.force_deadline.send_replace(Some(deadline));
         Ok(())
+    }
+
+    async fn handle_shutdown_force(&mut self, gen_id: u64) -> Result<(), ProxyError> {
+        let mut live = self.current.iter().chain(self.draining.iter());
+        if !live.any(|generation| generation.id() == gen_id) {
+            // That generation already ended. If it has a replacement, the
+            // replacement's own reader forces it at the same deadline.
+            return Ok(());
+        }
+        self.force_shutdown().await
     }
 
     fn in_flight_len(&self) -> usize {
@@ -684,16 +722,19 @@ fn start_generation(
     id: u64,
     command: &[String],
     stderr_writer: &SharedWriter,
-    events_tx: &mpsc::Sender<RouterEvent>,
+    link: &ReaderLink,
 ) -> Result<Generation, ProxyError> {
     let (mut generation, stdout_rx) =
         Generation::new(id, command.to_vec(), std::sync::Arc::clone(stderr_writer))?;
-    let stdin_failure = generation.take_stdin_failure();
+    let signals = StopSignals {
+        force_deadline: link.force_deadline.subscribe(),
+        stdin_failure: generation.take_stdin_failure(),
+    };
     spawn_stdout_reader(
         id,
         stdout_rx,
-        stdin_failure,
-        events_tx.clone(),
+        signals,
+        link.events_tx.clone(),
         std::sync::Arc::clone(stderr_writer),
     );
     Ok(generation)
@@ -707,39 +748,107 @@ fn start_generation(
 /// router can't turn a `done` the reader already holds into a lost line.
 const STDIN_FAILURE_STDOUT_GRACE: Duration = Duration::from_millis(500);
 
+/// Why a stdout reader has to stop before the delegate closes its stdout.
+enum StopCause {
+    /// The router is shutting down and its grace period ran out.
+    Shutdown,
+    /// Writing to the delegate's stdin failed with this error.
+    StdinFailed(String),
+}
+
+/// Tells a stdout reader to stop receiving at `deadline`.
+struct StopRequest {
+    deadline: tokio::time::Instant,
+    cause: StopCause,
+}
+
+/// How receiving ended after a [`StopRequest`].
+enum StdoutEnd {
+    /// The delegate closed its stdout before the deadline.
+    Closed,
+    /// The deadline passed and later output is discarded.
+    Expired,
+}
+
+impl StopCause {
+    /// The reader's last event, given how receiving ended.
+    fn into_event(self, gen_id: u64, end: StdoutEnd) -> RouterEvent {
+        match (self, end) {
+            (Self::StdinFailed(error), _) => RouterEvent::StdinFailed(gen_id, error),
+            (Self::Shutdown, StdoutEnd::Closed) => RouterEvent::StdoutClosed(gen_id),
+            (Self::Shutdown, StdoutEnd::Expired) => RouterEvent::ShutdownForce(gen_id),
+        }
+    }
+
+    /// Why receiving stopped, for the log. A replacement can start after the
+    /// shutdown drain is over, so that text gives no time since the grace.
+    fn describe(&self) -> String {
+        match self {
+            Self::Shutdown => {
+                format!("because the {SHUTDOWN_OUTPUT_DRAIN:?} shutdown output drain is over")
+            }
+            Self::StdinFailed(_) => {
+                format!("{STDIN_FAILURE_STDOUT_GRACE:?} after a stdin write failure")
+            }
+        }
+    }
+}
+
+/// What can make a stdout reader stop early.
+struct StopSignals {
+    /// See [`ReaderLink::force_deadline`].
+    force_deadline: watch::Receiver<Option<tokio::time::Instant>>,
+    stdin_failure: Option<oneshot::Receiver<StdinFailure>>,
+}
+
+/// Resolves once the reader has to stop. A pending shutdown wins over a stdin
+/// failure: the failure's own deadline could otherwise fall after the
+/// shutdown's and hold the forced shutdown back.
+async fn next_stop_request(signals: &mut StopSignals) -> StopRequest {
+    tokio::select! {
+        biased;
+        deadline = wait_for_force_deadline(&mut signals.force_deadline) => StopRequest {
+            deadline,
+            cause: StopCause::Shutdown,
+        },
+        failure = wait_for_stdin_failure(&mut signals.stdin_failure) => StopRequest {
+            deadline: failure.at + STDIN_FAILURE_STDOUT_GRACE,
+            cause: StopCause::StdinFailed(failure.error),
+        },
+    }
+}
+
 /// Forwards one generation's stdout lines to the router as events, then
 /// reports how the generation ended.
 ///
-/// A stdin write failure is reported from this task, not a separate one, so
-/// it can't overtake responses the delegate wrote before the failure. After
-/// the failure the reader keeps receiving until [`STDIN_FAILURE_STDOUT_GRACE`]
-/// has passed (see [`forward_stdout`]), then closes the stdout receiver and
-/// forwards only the lines already buffered in it before sending
-/// `StdinFailed`. Closing the receiver means the delegate's own stdout task
-/// can't stay parked on a full channel while the router shuts the generation
-/// down.
-pub fn spawn_stdout_reader(
+/// A stdin write failure and the forced shutdown are reported from this task,
+/// not a separate one, so they can't overtake responses the delegate wrote
+/// before them. After either [`StopRequest`] the reader keeps receiving until
+/// the request's deadline (see [`forward_stdout`]), then closes the stdout
+/// receiver and forwards only the lines already buffered in it before sending
+/// `StdinFailed` or `ShutdownForce`. Closing the receiver means the
+/// delegate's own stdout task can't stay parked on a full channel while the
+/// router shuts the generation down.
+fn spawn_stdout_reader(
     gen_id: u64,
     mut rx: mpsc::Receiver<String>,
-    mut stdin_failure: Option<oneshot::Receiver<StdinFailure>>,
+    mut signals: StopSignals,
     events_tx: mpsc::Sender<RouterEvent>,
     stderr_writer: SharedWriter,
 ) {
     tokio::spawn(async move {
         let ending = loop {
-            // Check the failure first: a delegate that never stops writing
-            // keeps `rx` ready, and polling it first would starve the
-            // failure. Ordering is kept by `forward_stdout`, which forwards
-            // what the delegate already wrote before reporting the failure.
+            // Check the stop signals first: a delegate that never stops
+            // writing keeps `rx` ready, and polling it first would starve
+            // them. Ordering is kept by `forward_stdout`, which forwards what
+            // the delegate already wrote before the reader reports its end.
             tokio::select! {
                 biased;
-                failure = wait_for_stdin_failure(&mut stdin_failure) => {
-                    let Some(failure) = failure else { continue };
-                    let deadline = failure.at + STDIN_FAILURE_STDOUT_GRACE;
-                    if !forward_stdout(gen_id, deadline, &mut rx, &events_tx, &stderr_writer).await {
+                request = next_stop_request(&mut signals) => {
+                    let Some(end) = forward_stdout(gen_id, &request, &mut rx, &events_tx, &stderr_writer).await else {
                         return;
-                    }
-                    break RouterEvent::StdinFailed(gen_id, failure.error);
+                    };
+                    break request.cause.into_event(gen_id, end);
                 }
                 line = rx.recv() => match line {
                     Some(line) => {
@@ -755,20 +864,38 @@ pub fn spawn_stdout_reader(
     });
 }
 
-/// Resolves with the stdin writer's error, or `None` once the writer stopped
-/// cleanly (after which this waits forever).
-async fn wait_for_stdin_failure(
-    failure: &mut Option<oneshot::Receiver<StdinFailure>>,
-) -> Option<StdinFailure> {
-    let Some(receiver) = failure.as_mut() else {
-        return std::future::pending().await;
-    };
-    let result = receiver.await.ok();
-    *failure = None;
-    result
+/// Resolves with the forced shutdown's deadline once the router has set one.
+/// Waits forever if the router goes away without setting it.
+async fn wait_for_force_deadline(
+    force_deadline: &mut watch::Receiver<Option<tokio::time::Instant>>,
+) -> tokio::time::Instant {
+    let deadline = force_deadline
+        .wait_for(Option::is_some)
+        .await
+        .ok()
+        .and_then(|deadline| *deadline);
+    match deadline {
+        Some(deadline) => deadline,
+        None => std::future::pending().await,
+    }
 }
 
-/// One receive from a generation's stdout while the post-failure deadline runs.
+/// Resolves with the stdin writer's error. Waits forever once the writer
+/// stopped cleanly.
+async fn wait_for_stdin_failure(
+    failure: &mut Option<oneshot::Receiver<StdinFailure>>,
+) -> StdinFailure {
+    if let Some(receiver) = failure.as_mut() {
+        let result = receiver.await;
+        *failure = None;
+        if let Ok(failure) = result {
+            return failure;
+        }
+    }
+    std::future::pending().await
+}
+
+/// One receive from a generation's stdout while a stop request's deadline runs.
 enum GraceReceive {
     Line(String),
     Closed,
@@ -792,33 +919,33 @@ async fn receive_stdout_before(
     }
 }
 
-/// Forwards stdout after a stdin write failed. Receiving stops at
-/// `deadline`, [`STDIN_FAILURE_STDOUT_GRACE`] after the writer hit the
-/// failure (not after this reader noticed it, which can be later when it was
+/// Forwards stdout after a stop request. Receiving stops at the request's
+/// deadline, which counts from the stdin failure or the end of the shutdown
+/// grace (not from when this reader noticed it, which can be later when it was
 /// busy forwarding); forwarding a line that was already received has no
-/// deadline. When receiving stops early, the
-/// lines already buffered in the channel are forwarded too (see
-/// [`forward_buffered_stdout`]). Returns false once the router has stopped
-/// listening.
+/// deadline. When receiving stops early, the lines already buffered in the
+/// channel are forwarded too (see [`forward_buffered_stdout`]). Returns `None`
+/// once the router has stopped listening.
 async fn forward_stdout(
     gen_id: u64,
-    deadline: tokio::time::Instant,
+    request: &StopRequest,
     rx: &mut mpsc::Receiver<String>,
     events_tx: &mpsc::Sender<RouterEvent>,
     stderr_writer: &SharedWriter,
-) -> bool {
+) -> Option<StdoutEnd> {
     loop {
-        let line = match receive_stdout_before(rx, deadline).await {
+        let line = match receive_stdout_before(rx, request.deadline).await {
             GraceReceive::Line(line) => line,
-            GraceReceive::Closed => return true,
-            GraceReceive::Expired => {
-                return forward_buffered_stdout(gen_id, rx, events_tx, stderr_writer).await
-            }
+            GraceReceive::Closed => return Some(StdoutEnd::Closed),
+            GraceReceive::Expired => break,
         };
         if !forward_stdout_line(gen_id, &line, events_tx, stderr_writer).await {
-            return false;
+            return None;
         }
     }
+    forward_buffered_stdout(gen_id, &request.cause, rx, events_tx, stderr_writer)
+        .await
+        .then_some(StdoutEnd::Expired)
 }
 
 /// Closes the stdout receiver, forwards the lines already buffered in it and
@@ -826,6 +953,7 @@ async fn forward_stdout(
 /// false once the router has stopped listening.
 async fn forward_buffered_stdout(
     gen_id: u64,
+    cause: &StopCause,
     rx: &mut mpsc::Receiver<String>,
     events_tx: &mpsc::Sender<RouterEvent>,
     stderr_writer: &SharedWriter,
@@ -841,7 +969,8 @@ async fn forward_buffered_stdout(
     log_router_error(
         stderr_writer,
         format!(
-            "router stopped reading generation {gen_id} stdout {STDIN_FAILURE_STDOUT_GRACE:?} after a stdin write failure; forwarded {forwarded} buffered lines, later output is discarded"
+            "router stopped reading generation {gen_id} stdout {}; forwarded {forwarded} buffered lines, later output is discarded",
+            cause.describe()
         ),
     )
     .await;
@@ -1888,6 +2017,7 @@ exec yes "$2""#,
         Response(WorkerResponse),
         StdinFailed,
         StdoutClosed,
+        ShutdownForce(u64),
         Other,
     }
 
@@ -1896,6 +2026,7 @@ exec yes "$2""#,
             RouterEvent::Response(_, response) => Seen::Response(response.clone()),
             RouterEvent::StdinFailed(..) => Seen::StdinFailed,
             RouterEvent::StdoutClosed(_) => Seen::StdoutClosed,
+            RouterEvent::ShutdownForce(gen_id) => Seen::ShutdownForce(*gen_id),
             _ => Seen::Other,
         }
     }
@@ -2019,12 +2150,182 @@ exec sleep 30"#,
         assert_eq!(done_codes_for(&all, "p"), [0], "{all:?}");
     }
 
+    /// Handles queued events until the grace timer's `ShutdownTimeout` has
+    /// been handled, leaving everything behind it queued.
+    async fn handle_through_shutdown_timeout(
+        router: &mut MessageRouter,
+        events_rx: &mut mpsc::Receiver<RouterEvent>,
+    ) {
+        loop {
+            let event = events_rx.recv().await.expect("event channel open");
+            let timed_out = matches!(event, RouterEvent::ShutdownTimeout);
+            router.handle_event(event).await.expect("handle event");
+            if timed_out {
+                return;
+            }
+        }
+    }
+
+    /// The router handles `ShutdownTimeout` while `done(p, 0)` is still
+    /// several lines back in the stdout reader, then takes no events for
+    /// longer than [`SHUTDOWN_OUTPUT_DRAIN`]. The forced shutdown must still
+    /// come after that `done`, so `p` ends with the delegate's exit code only.
+    #[tokio::test]
+    async fn done_held_back_past_output_drain_keeps_its_exit_code() {
+        let ScriptedParent {
+            _dir,
+            mut router,
+            output,
+            events_tx,
+            mut events_rx,
+            ..
+        } = start_scripted_parent(
+            r#"printf '%s\n' "$2" "$2" "$2" "$2" "$2" "$3"
+touch "$1"
+exec sleep 30"#,
+            1,
+            1,
+        )
+        .await;
+        router
+            .handle_event(RouterEvent::ShutdownAll)
+            .await
+            .expect("handle shutdown");
+        // Real time until here: the delegate had to start.
+        tokio::time::pause();
+        tokio::time::sleep(SHUTDOWN_GRACE + Duration::from_millis(100)).await;
+        handle_through_shutdown_timeout(&mut router, &mut events_rx).await;
+        assert!(
+            router.current.as_ref().unwrap().owns_run("p"),
+            "done(p) is still queued when the timeout is handled"
+        );
+        tokio::time::sleep(SHUTDOWN_OUTPUT_DRAIN + Duration::from_millis(500)).await;
+        // Terminating the delegate waits on a real process.
+        tokio::time::resume();
+        let router_task = tokio::spawn(async move { router.run(events_rx).await });
+        let all = drain_remaining(events_tx, router_task, output).await;
+        assert_eq!(done_codes_for(&all, "p"), [0], "{all:?}");
+    }
+
+    /// A delegate that takes one line, never answers and ignores stdin EOF.
+    fn silent_delegate_command() -> Vec<String> {
+        ["sh", "-c", "IFS= read -r _line\nexec sleep 30"]
+            .map(str::to_owned)
+            .to_vec()
+    }
+
+    /// Leaves generation 0 draining with `old` in flight and `new` queued for
+    /// its replacement, then expires the shutdown grace. The events are
+    /// handled directly, not through the queue. Returns the force deadline.
+    async fn shut_down_while_draining(router: &mut MessageRouter) -> tokio::time::Instant {
+        for event in [
+            RouterEvent::Inbound(run_message("old", "build")),
+            RouterEvent::FileChanged,
+            RouterEvent::Inbound(run_message("new", "build")),
+            RouterEvent::ShutdownAll,
+            RouterEvent::ShutdownTimeout,
+        ] {
+            router.handle_event(event).await.expect("handle event");
+        }
+        let draining = router.draining.as_ref().expect("generation 0 drains");
+        assert_eq!(draining.id(), 0);
+        assert!(draining.owns_run("old"));
+        let deadline = *router.reader_link.force_deadline.borrow();
+        deadline.expect("deadline set")
+    }
+
+    /// The forced shutdown reaches a generation that is still draining: its
+    /// job fails, it is terminated and the router has nothing left to run.
+    #[tokio::test]
+    async fn shutdown_force_ends_a_draining_generation() {
+        let (writer, reader) = duplex(16 * 1024);
+        let mut output = stream_lines(reader);
+        let (events_tx, _events_rx) = mpsc::channel(128);
+        let mut router = MessageRouter::new(silent_delegate_command(), events_tx, Box::new(writer))
+            .await
+            .expect("create router");
+        shut_down_while_draining(&mut router).await;
+        router
+            .handle_event(RouterEvent::ShutdownForce(0))
+            .await
+            .expect("handle force");
+        assert!(router.draining.is_none(), "generation 0 was terminated");
+        assert!(router.should_stop(), "the router's loop ends");
+        drop(router);
+        let mut all = Vec::new();
+        while let Some(response) = output.recv().await {
+            all.push(response);
+        }
+        assert_eq!(done_codes_for(&all, "old"), [1], "{all:?}");
+    }
+
+    /// The draining generation finishes after the grace expired, so its
+    /// replacement starts with the queued work while the forced shutdown's
+    /// deadline is already running. The old generation's late `ShutdownForce`
+    /// must not end the replacement, and the replacement, which never
+    /// answers, must still be ended at that deadline.
+    #[tokio::test]
+    async fn replacement_started_after_the_grace_keeps_the_force_deadline() {
+        let (writer, reader) = duplex(16 * 1024);
+        let mut output = stream_lines(reader);
+        let (events_tx, events_rx) = mpsc::channel(128);
+        let mut router = MessageRouter::new(
+            silent_delegate_command(),
+            events_tx.clone(),
+            Box::new(writer),
+        )
+        .await
+        .expect("create router");
+        let deadline = shut_down_while_draining(&mut router).await;
+        // `old` finishes and the replacement starts.
+        for event in [
+            RouterEvent::Response(0, WorkerResponse::done("old", 0)),
+            RouterEvent::ShutdownForce(0),
+        ] {
+            router.handle_event(event).await.expect("handle event");
+        }
+        let current = router.current.as_ref().expect("replacement still runs");
+        assert_eq!(current.id(), 1);
+        assert!(current.owns_run("new"));
+        assert_eq!(
+            *router.reader_link.force_deadline.borrow(),
+            Some(deadline),
+            "starting the replacement leaves the deadline alone"
+        );
+        // On a loaded machine the replacement may start after the deadline.
+        let latest = deadline.max(tokio::time::Instant::now()) + Duration::from_secs(1);
+
+        let router_task = tokio::spawn(async move { router.run(events_rx).await });
+        assert_eq!(
+            next_response(&mut output).await,
+            WorkerResponse::done("old", 0)
+        );
+        assert_eq!(
+            next_response(&mut output).await,
+            WorkerResponse::done("new", 1)
+        );
+        let forced_at = tokio::time::Instant::now();
+        assert!(
+            forced_at >= deadline,
+            "forced {:?} early",
+            deadline - forced_at
+        );
+        assert!(
+            forced_at < latest,
+            "forced {:?} after the deadline",
+            forced_at - deadline
+        );
+        let rest = drain_remaining(events_tx, router_task, output).await;
+        assert!(rest.is_empty(), "{rest:?}");
+    }
+
     /// A stdout reader for generation 7 whose router event channel holds one
     /// event and starts out full, so the router is stalled until the test
     /// takes events. The reader logs to `log`.
     struct StalledReader {
         lines: mpsc::Sender<String>,
         failure: Option<oneshot::Sender<StdinFailure>>,
+        force_deadline: watch::Sender<Option<tokio::time::Instant>>,
         events: mpsc::Receiver<RouterEvent>,
         log: DuplexStream,
     }
@@ -2034,6 +2335,11 @@ exec sleep 30"#,
     fn stalled_stdout_reader() -> StalledReader {
         let (lines, lines_rx) = mpsc::channel(64);
         let (failure, failure_rx) = oneshot::channel();
+        let (force_deadline, deadline_rx) = watch::channel(None);
+        let signals = StopSignals {
+            force_deadline: deadline_rx,
+            stdin_failure: Some(failure_rx),
+        };
         let (events_tx, events) = mpsc::channel(1);
         events_tx
             .try_send(RouterEvent::FileChanged)
@@ -2041,10 +2347,11 @@ exec sleep 30"#,
         let (log_writer, log) = duplex(64 * 1024);
         let log_writer: SharedWriter =
             std::sync::Arc::new(tokio::sync::Mutex::new(Box::new(log_writer)));
-        spawn_stdout_reader(7, lines_rx, Some(failure_rx), events_tx, log_writer);
+        spawn_stdout_reader(7, lines_rx, signals, events_tx, log_writer);
         StalledReader {
             lines,
             failure: Some(failure),
+            force_deadline,
             events,
             log,
         }
@@ -2059,6 +2366,14 @@ exec sleep 30"#,
         assert!(sent.is_ok(), "reader is waiting for the failure");
     }
 
+    /// Asks the reader to finish as the router does when the shutdown grace
+    /// expires, and returns the deadline it was given.
+    fn request_force(reader: &StalledReader) -> tokio::time::Instant {
+        let deadline = tokio::time::Instant::now() + SHUTDOWN_OUTPUT_DRAIN;
+        reader.force_deadline.send_replace(Some(deadline));
+        deadline
+    }
+
     /// Takes events until the reader's terminal event, skipping the
     /// placeholder that filled the channel, then checks nothing follows.
     async fn events_through_terminal(events: &mut mpsc::Receiver<RouterEvent>) -> Vec<Seen> {
@@ -2069,7 +2384,7 @@ exec sleep 30"#,
             if kind == Seen::Other {
                 continue;
             }
-            let terminal = matches!(kind, Seen::StdinFailed | Seen::StdoutClosed);
+            let terminal = !matches!(kind, Seen::Response(_));
             order.push(kind);
             if terminal {
                 break;
@@ -2223,11 +2538,10 @@ exec sleep 30"#,
         assert!(!logged.contains("stopped reading"), "{logged}");
     }
 
-    /// A delegate that never stops writing can't hold off `StdinFailed`:
-    /// once the stalled router takes events again, the reader delivers at
-    /// most the line it holds plus the channel's buffered lines, then fails.
-    #[tokio::test(start_paused = true)]
-    async fn stdout_reader_reports_failure_while_delegate_floods() {
+    /// Floods the reader's stdout, triggers `stop`, stalls the router past
+    /// the deadline and checks that the reader then delivers at most the line
+    /// it holds plus the channel's buffered lines. Returns its last event.
+    async fn terminal_after_flood(stop: impl FnOnce(&mut StalledReader)) -> Seen {
         let mut reader = stalled_stdout_reader();
         let flood = reader.lines.clone();
         let log = line_json(&WorkerResponse::log("p", LogStream::Stdout, "flood"));
@@ -2238,22 +2552,127 @@ exec sleep 30"#,
             }
             sent
         });
-        fail_stdin(&mut reader.failure);
+        stop(&mut reader);
         tokio::time::sleep(Duration::from_secs(2)).await;
 
-        let order = tokio::time::timeout(
+        let mut order = tokio::time::timeout(
             Duration::from_secs(1),
             events_through_terminal(&mut reader.events),
         )
         .await
-        .expect("StdinFailed in bounded time once the router reads again");
-        assert_eq!(order.last(), Some(&Seen::StdinFailed));
-        let responses = order.len() - 1;
+        .expect("a terminal event in bounded time once the router reads again");
+        let terminal = order.pop().expect("terminal event");
+        let responses = order.len();
         let bound = 1 + reader.lines.max_capacity();
         assert!(responses <= bound, "{responses} responses, bound {bound}");
         let sent = producer.await.expect("producer joins");
         assert!(sent <= bound, "{sent} lines accepted, bound {bound}");
         let logged = reader_log(reader.log).await;
         assert!(logged.contains("later output is discarded"), "{logged}");
+        terminal
+    }
+
+    /// A delegate that never stops writing can't hold off `StdinFailed`.
+    #[tokio::test(start_paused = true)]
+    async fn stdout_reader_reports_failure_while_delegate_floods() {
+        let terminal = terminal_after_flood(|reader| fail_stdin(&mut reader.failure)).await;
+        assert_eq!(terminal, Seen::StdinFailed);
+    }
+
+    /// A delegate that never stops writing can't hold off the forced shutdown.
+    #[tokio::test(start_paused = true)]
+    async fn stdout_reader_forces_shutdown_while_delegate_floods() {
+        let terminal = terminal_after_flood(|reader| {
+            request_force(reader);
+        })
+        .await;
+        assert_eq!(terminal, Seen::ShutdownForce(7));
+    }
+
+    /// The router takes no events for longer than the output drain after it
+    /// asked for the forced shutdown. Everything the reader holds still
+    /// arrives, in order, before `ShutdownForce`.
+    #[tokio::test(start_paused = true)]
+    async fn stdout_reader_forwards_held_lines_before_forcing_shutdown() {
+        let mut reader = stalled_stdout_reader();
+        let mut responses: Vec<_> = (0..10)
+            .map(|index| WorkerResponse::log("p", LogStream::Stdout, format!("line {index}")))
+            .collect();
+        responses.push(WorkerResponse::done("p", 0));
+        for response in &responses {
+            reader
+                .lines
+                .try_send(line_json(response))
+                .expect("queue line");
+        }
+        request_force(&reader);
+        tokio::time::sleep(SHUTDOWN_OUTPUT_DRAIN * 2).await;
+
+        let mut expected: Vec<_> = responses.into_iter().map(Seen::Response).collect();
+        expected.push(Seen::ShutdownForce(7));
+        assert_eq!(events_through_terminal(&mut reader.events).await, expected);
+        let logged = reader_log(reader.log).await;
+        assert!(
+            logged.contains(
+                "stdout because the 1s shutdown output drain is over; forwarded 10 buffered lines"
+            ),
+            "{logged}"
+        );
+    }
+
+    /// A silent delegate is forced when the drain ends, neither before nor
+    /// later.
+    #[tokio::test(start_paused = true)]
+    async fn stdout_reader_forces_silent_delegate_at_the_deadline() {
+        let mut reader = stalled_stdout_reader();
+        let deadline = request_force(&reader);
+        assert_eq!(
+            events_through_terminal(&mut reader.events).await,
+            [Seen::ShutdownForce(7)]
+        );
+        let now = tokio::time::Instant::now();
+        assert!(now >= deadline, "forced {:?} early", deadline - now);
+        assert!(
+            now - deadline < Duration::from_millis(100),
+            "forced {:?} late",
+            now - deadline
+        );
+    }
+
+    /// The reader subscribes before a deadline is set, but by the time it
+    /// first runs the deadline has already passed, as a replacement started
+    /// late in a shutdown finds it. It reports the forced shutdown at once,
+    /// and a stdin failure at the same time doesn't buy it another 500 ms.
+    #[tokio::test(start_paused = true)]
+    async fn stdout_reader_forces_at_once_when_the_deadline_has_passed() {
+        let mut reader = stalled_stdout_reader();
+        let deadline = tokio::time::Instant::now();
+        reader.force_deadline.send_replace(Some(deadline));
+        fail_stdin(&mut reader.failure);
+        assert_eq!(
+            events_through_terminal(&mut reader.events).await,
+            [Seen::ShutdownForce(7)]
+        );
+        assert!(deadline.elapsed() < Duration::from_millis(100));
+    }
+
+    /// The delegate exits during the output drain: its generation ends as a
+    /// closed stdout, before the deadline, and nothing is reported discarded.
+    #[tokio::test(start_paused = true)]
+    async fn stdout_reader_reports_close_during_shutdown_drain() {
+        let mut reader = stalled_stdout_reader();
+        let deadline = request_force(&reader);
+        // The reader sees the request and waits for output.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let done = WorkerResponse::done("p", 0);
+        reader.lines.try_send(line_json(&done)).expect("queue done");
+        drop(reader.lines);
+        assert_eq!(
+            events_through_terminal(&mut reader.events).await,
+            [Seen::Response(done), Seen::StdoutClosed]
+        );
+        assert!(tokio::time::Instant::now() < deadline);
+        let logged = reader_log(reader.log).await;
+        assert!(!logged.contains("discarded"), "{logged}");
     }
 }

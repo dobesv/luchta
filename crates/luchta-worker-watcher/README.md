@@ -48,11 +48,21 @@ delegate version at a time:
 On shutdown the watcher closes the current delegate's stdin and waits up to
 3 s for it to exit. A delegate that is still running then with nothing in
 flight is terminated at once. If jobs are still in flight, the watcher keeps
-forwarding the delegate's output for 1 s more, so a `done` queued behind the
-timeout still gets through; jobs that haven't finished by then (about 4 s
-after shutdown began) get `done(1)` and the delegate is terminated. Runs that
-gave their weight back get `done(1)` as soon as shutdown begins, since the
-engine can't tell the watcher to start them any more.
+receiving the delegate's output for 1 s more, then stops reading and forwards
+the lines it has already received (at most 64 are buffered). Only after those
+do the jobs that haven't finished get `done(1)` and the delegate is
+terminated. That's normally about 4 s after shutdown began. A delegate that
+keeps writing can't extend the 1 s, and a replacement started during shutdown
+for held requests gets no extra time: the same deadline applies to it.
+Runs that gave their weight back get `done(1)` as soon as shutdown begins,
+since the engine can't tell the watcher to start them any more.
+
+Forwarding the received lines has no time limit of its own. If whatever reads
+the watcher's output is slow, it can run past those 4 s, and the watcher still
+won't replace a `done` among them with a `done(1)`. The engine does have a
+limit: it gives a worker 5 s to exit, then sends the watcher `SIGTERM`.
+Lines not forwarded by then are lost, and a delegate that ignores stdin EOF
+can be left running.
 
 ## Limitations / Contracts
 
@@ -88,9 +98,11 @@ its own `done`:
   failure doesn't fail its run on the spot: the run ends with the generation,
   so a `done` the delegate wrote first still wins. The same holds during
   shutdown, when the watcher has closed the delegate's stdin itself: the run
-  ends with the delegate's own `done`, or with `done(1)` about 4 s after
-  shutdown began (the 3 s grace plus the 1 s output drain). Any other error
-  writing either frame (it can't be serialized, or the stdin channel's lock is
+  ends with the delegate's own `done`, or with `done(1)` once the 3 s grace
+  and the 1 s output drain are over and the output already received has been
+  forwarded. That's about 4 s after shutdown began, or later if forwarding is
+  slow, up to the engine's 5 s limit (see [How it works](#how-it-works)). Any
+  other error writing either frame (it can't be serialized, or the stdin channel's lock is
   poisoned) fails the run with `done(1)` right away, since nothing else would
   end it.
 
