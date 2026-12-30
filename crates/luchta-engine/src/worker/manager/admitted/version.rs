@@ -1,8 +1,7 @@
 //! Subtask protocol version negotiation between the `run` offer and the
 //! frames a worker answers with.
 
-/// First version with `runHeld`, `runReady` and `resumeRun`.
-const HELD_RUNS_VERSION: u32 = 2;
+use luchta_worker::HELD_RUNS_VERSION;
 
 /// Check that the `run` frame offered a version with held runs. The hold
 /// frames carry no version of their own, so the offer alone decides.

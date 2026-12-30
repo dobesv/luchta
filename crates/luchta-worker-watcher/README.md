@@ -27,12 +27,16 @@ delegate version at a time:
    down and a new generation starts at once.
 3. **Draining**: Otherwise the current delegate drains: it finishes its
    in-flight jobs, and `runSubtask` grants and `resumeRun` for those jobs
-   still go to it. New `run` and `resolve` requests are held in the watcher
-   meanwhile. Further file changes during a drain are folded into the restart
-   already under way.
+   still go to it. New `run` and `resolveTask` requests wait in the watcher
+   meanwhile, and a waiting `run` gives its weight back to the engine if it
+   can (see [section 4](#4-runs-give-their-weight-back-while-they-wait-for-a-reload)).
+   Further file changes during a drain are folded into the restart already
+   under way.
 4. **Replacement**: When the draining delegate has no jobs left (or exits),
-   it is shut down, the new generation starts and the held requests are sent
-   to it in order.
+   it is shut down and the new generation starts. Waiting requests that gave
+   no weight back are sent to it first, in the order they arrived. Each
+   run that gave its weight back follows once the engine has weight for it
+   again, even if it arrived before them.
 5. **Drain timeout**: A drain that hasn't finished after 10 minutes is cut
    short: the old delegate is terminated, every job still in flight on it is
    failed with `done(1)` (or a rejected `resolved`), and the replacement
@@ -46,7 +50,9 @@ On shutdown the watcher closes the current delegate's stdin and waits up to
 flight is terminated at once. If jobs are still in flight, the watcher keeps
 forwarding the delegate's output for 1 s more, so a `done` queued behind the
 timeout still gets through; jobs that haven't finished by then (about 4 s
-after shutdown began) get `done(1)` and the delegate is terminated.
+after shutdown began) get `done(1)` and the delegate is terminated. Runs that
+gave their weight back get `done(1)` as soon as shutdown begins, since the
+engine can't tell the watcher to start them any more.
 
 ## Limitations / Contracts
 
@@ -91,33 +97,46 @@ its own `done`:
 When a delegate is shut down while nobody reads its stdout, its stdout reader
 gets 1 s to finish and is then aborted; that abort is logged to stderr too.
 
-### 4. A reload can stall a subtask parent until the drain timeout
+### 4. Runs give their weight back while they wait for a reload
 
-When a watched file changes, the old delegate drains: it finishes its
-in-flight jobs while new `run` requests wait in the watcher until it exits.
-`runSubtask` grants and `resumeRun` for a draining job still go to the old delegate. The
-engine doesn't know the watcher is holding a `run`, so that task already holds
-its weight.
+The engine gives a task its weight before it sends the `run`. If the watcher
+kept a waiting run's weight during a drain, a draining job that uses subtasks
+could be stuck: it gave its own weight back when it announced them, and each
+remaining unit has to get weight again. With the rest taken by waiting runs,
+the job couldn't finish, and the waiting runs couldn't start until it did.
 
-A parent that announced subtasks has given its own weight back, and each of
-its remaining units has to acquire weight again. If the held tasks leave too
-little free, the parent waits for weight the held tasks won't release until
-the drain ends, and the drain won't end until the parent finishes. After the
-10-minute drain timeout the watcher terminates the old delegate and fails the
-parent with `done(1)`, and the engine doesn't retry it. The held tasks then
-start on the new delegate.
+So when a `run` that offers subtask protocol version 2 or later arrives during
+a drain:
 
-The drain timeout fails every job still in flight on the old delegate, not
-only the parent. Spare `maxWeight` makes the stall less likely but doesn't
-prevent it: nothing reserves it for the parent, so queued tasks can take it
-first.
+1. The watcher answers `runHeld` and the engine takes the run's weight back.
+2. Once the replacement has started and has been sent the requests that gave
+   nothing back (listed below), the watcher sends `runReady` for each held run,
+   in the order the held runs arrived. The engine queues for their weight along
+   with everything else.
+3. On `resumeRun` the watcher sends the stored `run` to the current delegate.
+   If another drain has begun in the meantime, it answers `runHeld` again and
+   repeats from step 2 after that drain.
 
-Possible fixes include keeping the parent's own weight until its last unit
-is granted (the engine drops it at `spawnSubtasks` today), sending held runs
-to the draining delegate instead of holding them, or a new frame that lets
-the watcher tell the engine a `run` is held so its weight can be returned
-until it is forwarded. Until one lands, avoid reloading a worker while a long
-subtask job runs on it.
+A held run fails with `done(1)` if the watcher shuts down before the run
+starts. If the replacement can't be started (the delegate's binary is missing
+during a rebuild, for example), the watcher exits with an error and leaves its
+waiting runs unanswered. The engine treats that as a worker crash and retries
+them once with a new watcher.
+
+These still wait without giving anything back:
+
+- A `run` that offers version 1. That happens with a luchta release from
+  before version 2, or with a wrapper from before then between luchta and the
+  watcher, since wrappers lower the offer to what they understand. The stall
+  is still possible there: after the 10-minute drain timeout the watcher
+  terminates the old delegate, every job still in flight on it fails with
+  `done(1)` (or a rejected `resolved`) without a retry, and the waiting runs start on the new delegate.
+  Update luchta and its wrappers together, or avoid reloading a worker while a
+  long subtask job runs on it.
+- A `run` without an offer. Behind an old wrapper that drops the field this
+  is harmless, since no job on this worker can use subtasks then. The same
+  goes for `--no-worker-subtasks`.
+- `resolveTask`, which has no weight.
 
 ---
 Part of the Luchta project (#170).

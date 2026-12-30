@@ -1184,8 +1184,9 @@ holding its own weight: it can announce subtasks, finish, or be held again.
   down the crash path: the retry acquires the full weight before `run` is sent
   again and isn't held until the worker says so.
 
-None of the bundled workers or wrappers send `runHeld` yet. They do relay the
-three frames for a worker behind them.
+`luchta-worker-watcher` holds runs that arrive while it waits for its old
+delegate to finish before a reload. No other bundled worker or wrapper holds
+runs itself, but the wrappers relay the three frames for a worker behind them.
 
 ##### Completion contract
 
@@ -1238,7 +1239,8 @@ check off.
 The bundled wrapper workers (`luchta-worker-watcher`, `luchta-lazy-worker`,
 `luchta-yarn-filter`, `luchta-command-filter`, `luchta-file-exists-filter`,
 `luchta-extra-resolve-worker`) forward these frames unchanged, `version` and
-`grant` included. In the Rust SDK, `JobContext::subtasks_offered()`,
+`grant` included. The one exception is `resumeRun` for a run the watcher holds
+itself: it starts that run. In the Rust SDK, `JobContext::subtasks_offered()`,
 `spawn_subtasks(..)` (sends the version negotiated from the offer: the lower of
 the offer and `SUBTASK_PROTOCOL_VERSION`), `next_subtask_grant()` and
 `subtask_done(&grant)` (echoes the grant) implement the worker side; the SDK
@@ -1302,19 +1304,15 @@ own retry, while those processes may still be running, so they can overlap.
 Workers that settle every grant before `done` and exit on stdin close or
 `SIGTERM` keep the overlap short.
 
-A `luchta-worker-watcher` reload can stall a job that uses subtasks. While the
-old delegate drains, the watcher holds new `run` requests until the drain
-ends, but the engine has already charged those tasks their weight. A parent
-on the draining delegate gave its own weight back at `spawnSubtasks`, so its
-remaining units queue behind the held tasks; if they leave too little weight
-free, the parent can't get its next grant, the drain can't finish and the held
-tasks can't start. After 10 minutes the watcher force-terminates the old
-delegate and fails every job still running on it, the parent included, with
-`done(1)`; they aren't retried. Avoid editing a watched worker's files while a
-long subtask job runs on it. Spare `maxWeight` makes the stall less likely
-but doesn't prevent it, since nothing reserves that weight for the parent.
-See
-[the watcher's README](crates/luchta-worker-watcher/README.md#4-a-reload-can-stall-a-subtask-parent-until-the-drain-timeout).
+A `luchta-worker-watcher` reload can still stall a job that uses subtasks if
+the `run` requests it receives offer only version 1, because luchta or a
+wrapper in front of the watcher predates version 2. Runs that arrive while the
+old delegate drains then keep their weight, and may leave too little for the
+draining job's remaining units. After 10 minutes the watcher force-terminates
+the old delegate and fails every job still running on it with `done(1)` (or a
+rejected `resolved`); they aren't retried. With version 2 those runs give their weight back while they
+wait. See
+[the watcher's README](crates/luchta-worker-watcher/README.md#4-runs-give-their-weight-back-while-they-wait-for-a-reload).
 
 ##### Scheduling trace
 
