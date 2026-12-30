@@ -142,8 +142,7 @@ impl PackageGraph {
     /// Only the name counts for `file:` and `link:`: `"lib": "link:../x"`
     /// binds to a workspace called `lib` whatever is at that path, and a path
     /// to a workspace declared under another name binds to nothing.
-    /// A package that declares itself gets its own directory
-    /// back.
+    /// A package that declares itself gets its own directory back.
     ///
     /// The result is a [`PackageNode::path`], or the workspace root when a
     /// path specifier names a root without a `name`, which has no node.
@@ -186,7 +185,6 @@ impl PackageGraph {
     /// Also fails when the package's `name` had already changed between
     /// discovery and graph construction. Discovery goes by no other field of a
     /// package, so an earlier edit to one is simply part of the graph.
-    // qual:api
     pub fn check_manifest(
         &self,
         package_path: &Path,
@@ -232,7 +230,6 @@ impl PackageGraph {
     /// Also fails when `name` or `workspaces` had already changed between
     /// discovery and graph construction, unless discovery found no packages.
     /// Always passes for a graph built without a workspace root.
-    // qual:api
     pub fn check_root_manifest(&self, source: &dyn ManifestSource) -> Result<(), WorkspaceError> {
         let (Some(root), Some(recorded)) = (self.targets.root(), &self.snapshot.root) else {
             return Ok(());
@@ -244,8 +241,8 @@ impl PackageGraph {
     /// Checks that `lockfile`, `None` only when the project has none (see
     /// [`CurrentLockfile`]), still supports what the graph took from the
     /// lockfile about root `resolutions`: which Yarn's rules apply, and which
-    /// `npm:` replacements install a workspace. These affect every package. What the lockfile
-    /// decided about one package's own declarations is up to
+    /// `npm:` replacements install a workspace. These affect every package.
+    /// What the lockfile decided about one package's own declarations is up to
     /// [`PackageGraph::check_manifest`].
     ///
     /// Other lockfile changes pass. That includes ones that would move the
@@ -255,7 +252,6 @@ impl PackageGraph {
     ///
     /// Fails with [`WorkspaceError::ChangedSinceGraph`] on a difference.
     /// Always passes for a graph built without a workspace root.
-    // qual:api
     pub fn check_lockfile(
         &self,
         lockfile: Option<CurrentLockfile<'_>>,

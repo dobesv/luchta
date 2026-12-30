@@ -218,7 +218,7 @@ pub(super) async fn dispatch_loop(
     monitor: &mut MemoryMonitor,
     pressure_state: &Arc<PressureState>,
 ) -> Result<()> {
-    let decision_semaphore = Arc::new(Semaphore::new(decision_parallelism()));
+    let decision_permits = DecisionPermits::new(decision_parallelism());
     let (decision_result_tx, mut decision_result_rx) =
         mpsc::channel::<DecisionTaskResult>(decision_parallelism().saturating_mul(4).max(1));
     // A SINGLE shutdown future for the whole loop. Both the outer select arm
@@ -242,29 +242,14 @@ pub(super) async fn dispatch_loop(
                     break Ok(());
                 };
 
-                // Shared-cache / non-cache-enabled decisions are computed
-                // synchronously and returned here (kept serialized); local-cache
-                // decisions are offloaded and arrive via `decision_result_rx`.
-                if let Some(result) = dispatch_ready_task_async(
+                // Decisions are offloaded and arrive via `decision_result_rx`.
+                dispatch_ready_task_async(
                     task_node,
                     done_tx,
                     ctx,
-                    Arc::clone(&decision_semaphore),
+                    &decision_permits,
                     decision_result_tx.clone(),
-                ) {
-                    if let std::ops::ControlFlow::Break(shutdown) = handle_decision_result(
-                        result,
-                        ctx,
-                        monitor,
-                        pressure_state,
-                        &mut progress_interval,
-                        &mut signal,
-                    )
-                    .await?
-                    {
-                        return report_interrupted(ctx, Some(shutdown));
-                    }
-                }
+                );
             }
             result = decision_result_rx.recv() => {
                 let Some(result) = result else {
@@ -337,6 +322,25 @@ fn decision_parallelism() -> usize {
             .unwrap_or(1)
             .max(1)
     })
+}
+
+/// Limits how many tasks prepare their cache decision at once.
+///
+/// A lookup keeps its permit while it fetches from the shared cache, so tasks
+/// that only read local files have permits of their own and don't wait for a
+/// slow remote.
+pub(super) struct DecisionPermits {
+    pub(super) lookups: Arc<Semaphore>,
+    pub(super) local_reads: Arc<Semaphore>,
+}
+
+impl DecisionPermits {
+    pub(super) fn new(parallelism: usize) -> Self {
+        Self {
+            lookups: Arc::new(Semaphore::new(parallelism)),
+            local_reads: Arc::new(Semaphore::new(parallelism)),
+        }
+    }
 }
 
 pub(super) async fn run_decision_task<T, F>(semaphore: Arc<Semaphore>, blocking: F) -> Result<T>

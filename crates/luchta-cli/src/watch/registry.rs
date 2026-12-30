@@ -30,6 +30,38 @@ pub(crate) struct TaskWatchState {
     pub inputs: HashMap<PathBuf, InputFingerprint>,
 }
 
+impl TaskWatchState {
+    pub(crate) fn new(
+        package: PackageName,
+        package_dir: PathBuf,
+        input_patterns: &[String],
+        output_patterns: &[String],
+        input_entries: &[FileEntry],
+    ) -> Result<Self> {
+        let inputs = input_entries
+            .iter()
+            .filter(|entry| !entry.absent)
+            .map(|entry| {
+                (
+                    package_dir.join(&entry.path),
+                    InputFingerprint {
+                        mtime_ns: entry.mtime_ns,
+                        size: entry.size,
+                        hash: entry.hash,
+                    },
+                )
+            })
+            .collect();
+        Ok(Self {
+            package,
+            package_dir,
+            input_globset: build_globset(input_patterns)?,
+            output_globset: build_globset(output_patterns)?,
+            inputs,
+        })
+    }
+}
+
 pub(crate) type TaskWatchRegistry = Arc<Mutex<HashMap<TaskId, TaskWatchState>>>;
 
 pub(crate) fn empty_task_watch_registry() -> TaskWatchRegistry {
@@ -106,37 +138,26 @@ pub(crate) fn register_task_watch_state_with_inputs(
     record: &TaskRunRecord,
     input_entries: &[FileEntry],
 ) -> Result<()> {
-    let input_globset = build_globset(&record.input_patterns)?;
-    let output_globset = build_globset(&record.output_patterns)?;
-    let inputs = input_entries
-        .iter()
-        .filter(|entry| !entry.absent)
-        .map(|entry| {
-            (
-                package_dir.join(&entry.path),
-                InputFingerprint {
-                    mtime_ns: entry.mtime_ns,
-                    size: entry.size,
-                    hash: entry.hash,
-                },
-            )
-        })
-        .collect();
+    let state = TaskWatchState::new(
+        package,
+        package_dir,
+        &record.input_patterns,
+        &record.output_patterns,
+        input_entries,
+    )?;
+    register_task_watch(registry, task_id, state);
+    Ok(())
+}
 
+pub(crate) fn register_task_watch(
+    registry: &TaskWatchRegistry,
+    task_id: &TaskId,
+    state: TaskWatchState,
+) {
     registry
         .lock()
         .expect("task watch registry mutex poisoned")
-        .insert(
-            task_id.clone(),
-            TaskWatchState {
-                package,
-                package_dir,
-                input_globset,
-                output_globset,
-                inputs,
-            },
-        );
-    Ok(())
+        .insert(task_id.clone(), state);
 }
 
 /// Given a batch of changed ABSOLUTE paths reported by the filesystem watcher,

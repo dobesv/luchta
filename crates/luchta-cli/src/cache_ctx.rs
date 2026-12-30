@@ -1,6 +1,5 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
-    fs,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -12,7 +11,7 @@ use luchta_cache::{
     ListingCache, ResolveOptions,
 };
 use luchta_engine::{expand_input_patterns, InputExpansionError};
-use luchta_lockfiles::{parse_lockfile, EdgeOverride, Lockfile};
+use luchta_lockfiles::{EdgeOverride, Lockfile};
 use luchta_types::{EnvSpec, InputPattern, PackageName, TaskDefinition};
 use luchta_workspace::{
     explicit_npm_alias_target, npm_alias_target, FileSystemManifests, ManifestSource, PackageGraph,
@@ -21,36 +20,10 @@ use luchta_workspace::{
 use miette::{IntoDiagnostic, Result};
 use serde::Deserialize;
 
-#[derive(Clone, Debug)]
-pub(crate) enum LockfileState {
-    Absent,
-    Parsed(Arc<dyn Lockfile>),
-    Failed(String),
-}
-
-/// Attempts to load workspace lockfile once and classify outcome:
-/// missing/empty -> `Absent`, parses -> `Parsed`, parse error or non-NotFound
-/// I/O error -> `Failed` (which `gather_pkg_dep_pairs` surfaces as `Err`, so the
-/// caller disables caching for that task).
-pub(crate) fn load_lockfile_state(workspace_root: &Path) -> LockfileState {
-    match fs::read_to_string(workspace_root.join("yarn.lock")) {
-        Ok(text) => parse_lockfile_content(&text),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => LockfileState::Absent,
-        Err(error) => LockfileState::Failed(error.to_string()),
-    }
-}
-
-/// Classifies lockfile content without filesystem access, treating blank content as absent.
-pub(crate) fn parse_lockfile_content(content: &str) -> LockfileState {
-    if content.trim().is_empty() {
-        return LockfileState::Absent;
-    }
-
-    match parse_lockfile(content) {
-        Ok(lockfile) => LockfileState::Parsed(lockfile.into()),
-        Err(error) => LockfileState::Failed(error.to_string()),
-    }
-}
+use crate::graph_check::CheckedManifests;
+pub(crate) use crate::lockfile_state::{
+    load_lockfile_state, parse_lockfile_content, LockfileState,
+};
 
 pub(crate) struct PackageDirResolver {
     package_dir: PathBuf,
@@ -162,22 +135,31 @@ pub(crate) fn gather_pkg_dep_pairs(
 /// their lockfile closures, reading `package`'s own manifest from
 /// `manifests`. `--since` passes the base commit's git tree here so the base
 /// closure uses the manifest that commit had.
+///
+/// Fails when the root manifest, `package`'s manifest or the lockfile no
+/// longer matches `package_graph`.
 pub(crate) fn gather_pkg_dep_pairs_from_source(
     package: &PackageNode,
     package_graph: &PackageGraph,
     lockfile: &LockfileState,
     manifests: &dyn ManifestSource,
 ) -> Result<Vec<(String, String)>> {
-    let Some(lockfile) = parsed_lockfile(lockfile)? else {
+    let manifests = CheckedManifests::new(package_graph, lockfile, manifests)?;
+    let Some(lockfile) = manifests.lockfile() else {
         return Ok(Vec::new());
     };
-    let external_dependencies = collect_external_dependencies(
-        read_package_json_external_deps_from(manifests, &package.path)?,
-    );
+    let external_dependencies = read_external_dependencies(&manifests, &package.path)?;
     let selected_roots = dependency_roots_from_pairs(&external_dependencies, &package.path);
     pairs_for_dependency_roots(package, package_graph, lockfile, selected_roots)
 }
 
+/// The pairs of the external dependencies that `dependency_patterns`, a
+/// task's `dependencies`, select.
+///
+/// Fails when the root manifest, a manifest the patterns read or the lockfile
+/// no longer matches `package_graph`: the graph can't resolve declarations it
+/// wasn't built from. `package`'s own manifest always counts as read, even
+/// without a lockfile to look its dependencies up in.
 pub(crate) fn gather_pkg_dep_pairs_filtered(
     package: &PackageNode,
     package_graph: &PackageGraph,
@@ -185,28 +167,19 @@ pub(crate) fn gather_pkg_dep_pairs_filtered(
     lockfile: &LockfileState,
     dependency_patterns: &[String],
 ) -> Result<Vec<(String, String)>> {
-    let Some(lockfile) = parsed_lockfile(lockfile)? else {
+    let manifests = CheckedManifests::new(package_graph, lockfile, &FileSystemManifests)?;
+    let external_dependencies = read_external_dependencies(&manifests, &package.path)?;
+    let Some(lockfile) = manifests.lockfile() else {
         return Ok(Vec::new());
     };
-    let package_json = read_package_json_external_deps(&package.path)?;
-    let external_dependencies = collect_external_dependencies(package_json);
     let selected_roots = select_dependency_roots(
         package,
-        package_graph,
+        &manifests,
         repo_root,
         dependency_patterns,
         &external_dependencies,
     )?;
     pairs_for_dependency_roots(package, package_graph, lockfile, selected_roots)
-}
-
-/// The parsed lockfile, `None` when absent, or the failure as an error.
-fn parsed_lockfile(lockfile: &LockfileState) -> Result<Option<&dyn Lockfile>> {
-    match lockfile {
-        LockfileState::Absent => Ok(None),
-        LockfileState::Failed(msg) => Err(miette::miette!("{msg}")),
-        LockfileState::Parsed(lf) => Ok(Some(lf.as_ref())),
-    }
 }
 
 /// Hashed `(name, version)` pairs for the external dependencies in
@@ -326,18 +299,12 @@ fn resolution_override(
     )
 }
 
-fn read_package_json_external_deps(package_path: &Path) -> Result<PackageJsonExternalDeps> {
-    read_package_json_external_deps_from(&FileSystemManifests, package_path)
-}
-
-fn read_package_json_external_deps_from(
-    manifests: &dyn ManifestSource,
+fn read_external_dependencies(
+    manifests: &CheckedManifests<'_>,
     package_path: &Path,
-) -> Result<PackageJsonExternalDeps> {
-    let package_json = manifests
-        .read_to_string(&package_path.join("package.json"))
-        .into_diagnostic()?;
-    serde_json::from_str(&package_json).into_diagnostic()
+) -> Result<Vec<(String, String)>> {
+    let package_json = serde_json::from_str(&manifests.read(package_path)?).into_diagnostic()?;
+    Ok(collect_external_dependencies(package_json))
 }
 
 /// The manifest's dependencies, with `devDependencies` winning over
@@ -354,11 +321,12 @@ fn collect_external_dependencies(package_json: PackageJsonExternalDeps) -> Vec<(
 
 fn select_dependency_roots(
     package: &PackageNode,
-    package_graph: &PackageGraph,
+    manifests: &CheckedManifests<'_>,
     repo_root: &Path,
     dependency_patterns: &[String],
     external_dependencies: &[(String, String)],
 ) -> Result<BTreeSet<SelectedDependencyRoot>> {
+    let package_graph = manifests.package_graph();
     let source_candidates = dependency_roots_from_pairs(external_dependencies, &package.path);
     let mut selected = BTreeSet::new();
 
@@ -374,7 +342,7 @@ fn select_dependency_roots(
                     .dependencies_of(&package.name)
                     .into_diagnostic()?
                 {
-                    candidates.extend(read_external_dependency_roots(&upstream.path)?);
+                    candidates.extend(read_external_dependency_roots(manifests, &upstream.path)?);
                 }
                 insert_matching_dependency_roots(&mut selected, &candidates, &glob)?;
             }
@@ -387,18 +355,18 @@ fn select_dependency_roots(
                     .filter(|upstream_name| upstream_name != &package.name)
                 {
                     let upstream = package_graph.node(&upstream_name).into_diagnostic()?;
-                    candidates.extend(read_external_dependency_roots(&upstream.path)?);
+                    candidates.extend(read_external_dependency_roots(manifests, &upstream.path)?);
                 }
                 insert_matching_dependency_roots(&mut selected, &candidates, &glob)?;
             }
             InputPattern::Specific(package_name, glob) => {
                 let target_path =
                     specific_package_path(package_graph, repo_root, &package_name, raw_pattern)?;
-                let candidates = read_external_dependency_roots(&target_path)?;
+                let candidates = read_external_dependency_roots(manifests, &target_path)?;
                 insert_matching_dependency_roots(&mut selected, &candidates, &glob)?;
             }
             InputPattern::Root(glob) => {
-                let candidates = read_external_dependency_roots(repo_root)?;
+                let candidates = read_external_dependency_roots(manifests, repo_root)?;
                 insert_matching_dependency_roots(&mut selected, &candidates, &glob)?;
             }
         }
@@ -424,9 +392,12 @@ fn insert_matching_dependency_roots(
     Ok(())
 }
 
-fn read_external_dependency_roots(package_path: &Path) -> Result<BTreeSet<SelectedDependencyRoot>> {
+fn read_external_dependency_roots(
+    manifests: &CheckedManifests<'_>,
+    package_path: &Path,
+) -> Result<BTreeSet<SelectedDependencyRoot>> {
     Ok(dependency_roots_from_pairs(
-        &collect_external_dependencies(read_package_json_external_deps(package_path)?),
+        &read_external_dependencies(manifests, package_path)?,
         package_path,
     ))
 }
@@ -587,6 +558,8 @@ mod resolution_tests;
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
     use luchta_types::PackageName;
     use luchta_workspace::PackageNode;
@@ -673,6 +646,7 @@ left-pad@^1.0.0:
         let dir = TempDir::new().unwrap();
         let package = make_package(dir.path());
         write_package_json(dir.path(), r#"{"dependencies":{"left-pad":"^1.0.0"}}"#);
+        fs::write(dir.path().join("yarn.lock"), BERRY_CHECKSUM_FIXTURE).unwrap();
         let base = parse_lockfile_content(BERRY_CHECKSUM_FIXTURE);
         let changed = BERRY_CHECKSUM_FIXTURE.replace(checksum, "10/changed");
         let head = parse_lockfile_content(&changed);
@@ -788,7 +762,7 @@ left-pad@^1.0.0:
 
         let selected = select_dependency_roots(
             &source,
-            &graph,
+            &checked_manifests(&graph),
             source_dir.path(),
             &["^chalk".to_string()],
             &[("left-pad".to_string(), "^1.0.0".to_string())],
@@ -800,6 +774,11 @@ left-pad@^1.0.0:
         assert_eq!(root.name, "chalk");
         assert_eq!(root.version, "^5.0.0");
         assert_eq!(root.origin_package_path, upstream.path);
+    }
+
+    fn checked_manifests(graph: &PackageGraph) -> CheckedManifests<'_> {
+        CheckedManifests::new(graph, &LockfileState::Absent, &FileSystemManifests)
+            .expect("checked manifests")
     }
 
     #[test]
@@ -814,7 +793,7 @@ left-pad@^1.0.0:
 
         let selected = select_dependency_roots(
             &package,
-            &lone_graph(&package),
+            &checked_manifests(&lone_graph(&package)),
             dir.path(),
             &["**/*".to_string()],
             &external_dependencies,
@@ -863,7 +842,7 @@ left-pad@^1.0.0:
 
         let selected = select_dependency_roots(
             &source,
-            &graph,
+            &checked_manifests(&graph),
             source_dir.path(),
             &["^^*".to_string()],
             &[("left-pad".to_string(), "^1.0.0".to_string())],
@@ -1068,6 +1047,7 @@ left-pad@^1.0.0:
         fs::create_dir_all(&fork_dir).unwrap();
         write_package_json(&fork_dir, r#"{"name":"fork","version":"1.0.0"}"#);
         let fork = PackageNode::new(PackageName::from("fork"), fork_dir);
+        fs::write(root.path().join("yarn.lock"), RESOLUTIONS_LOCKFILE).unwrap();
         let graph =
             PackageGraph::build_for_workspace(vec![fork.clone()], root.path()).expect("graph");
 

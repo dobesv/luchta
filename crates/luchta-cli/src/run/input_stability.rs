@@ -17,7 +17,7 @@
 //! cache-write path ([`resolve_cache_inputs`], [`resolve_cache_outputs`]).
 
 use super::*;
-use luchta_cache::files_diff;
+use luchta_cache::{files_diff, ResolveRequest};
 
 /// Borrowed inputs for resolving a task's pre-execution snapshot.
 ///
@@ -145,32 +145,42 @@ pub(crate) fn input_origin_clause(inputs_from_worker: bool) -> &'static str {
     }
 }
 
+/// Expand a task's input patterns, failing with the message to report when one
+/// is invalid, such as a pattern that leaves the repository.
+pub(crate) fn expand_cache_inputs(
+    cache_ctx: &CacheWriteContext,
+    input_patterns: &[String],
+) -> Result<Vec<ResolveRequest>, String> {
+    expand_input_patterns(
+        input_patterns,
+        &cache_ctx.source_pkg,
+        &cache_ctx.package_graph,
+        &cache_ctx.repo_root,
+    )
+    .map_err(|error| {
+        // NOTE: the offending package is already conveyed by `task_id`
+        // (root tasks render as `#task`, never the internal `//root`
+        // sentinel) and by the wrapped `error`'s own Display, so we do not
+        // print `source_pkg` separately — that would both duplicate the
+        // package and leak the `//root` sentinel for root tasks.
+        format!(
+            "input \"{}\" for task \"{}\" ({}): {}",
+            error.pattern(),
+            cache_ctx.task_id,
+            input_origin_clause(cache_ctx.inputs_from_worker),
+            error
+        )
+    })
+}
+
 /// Resolve the (post-execution) input entries for a task's cache record.
 pub(crate) fn resolve_cache_inputs(
     cache_ctx: &CacheWriteContext,
     input_patterns: &[String],
 ) -> CacheInputResult {
-    let requests = match expand_input_patterns(
-        input_patterns,
-        &cache_ctx.source_pkg,
-        &cache_ctx.package_graph,
-        &cache_ctx.repo_root,
-    ) {
+    let requests = match expand_cache_inputs(cache_ctx, input_patterns) {
         Ok(reqs) => reqs,
-        Err(error) => {
-            // NOTE: the offending package is already conveyed by `task_id`
-            // (root tasks render as `#task`, never the internal `//root`
-            // sentinel) and by the wrapped `error`'s own Display, so we do not
-            // print `source_pkg` separately — that would both duplicate the
-            // package and leak the `//root` sentinel for root tasks.
-            return CacheInputResult::ExpansionError(format!(
-                "input \"{}\" for task \"{}\" ({}): {}",
-                error.pattern(),
-                cache_ctx.task_id,
-                input_origin_clause(cache_ctx.inputs_from_worker),
-                error
-            ));
-        }
+        Err(message) => return CacheInputResult::ExpansionError(message),
     };
 
     match resolve_inputs_with_semantics(&requests) {
@@ -235,7 +245,9 @@ mod tests {
             task_id,
             task_def: TaskDefinition::default(),
             inputs_from_worker: false,
+            package: PackageNode::new(PackageName::from("pkg"), &package_path),
             package_path,
+            lockfile: Arc::new(RevalidatedLockfile::new(&root)),
             dep_outputs: BTreeMap::new(),
             task_spec_hash: [1; 32],
             env_hash: [2; 32],

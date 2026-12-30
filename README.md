@@ -572,16 +572,24 @@ luchta await -T build
 It succeeds only after local run records and filesystem outputs show that the
 whole selected subgraph is current. It waits for an active build cycle to
 release the repository build lock before inspecting state, then releases the
-lock between polls so a watch process can build. Ctrl-C cancels either the lock
-wait or the one-second delay cleanly and exits with status 0.
+lock between polls so a watch process can build. `yarn.lock` is reread on every
+check. If an edit to the `package.json` of a package it knows, or to
+`yarn.lock`, changes how dependencies resolve while `await` waits, it reloads the
+workspace and configuration and keeps waiting. It doesn't look for new packages.
+Ctrl-C cancels either the lock wait or the one-second delay cleanly and exits
+with status 0.
 
 `await` exits non-zero instead of waiting if a selected task is invalid or its
-cache state cannot be inspected.
+cache state cannot be inspected on the first check. Later on, a `package.json` or
+`yarn.lock` may just be half-written, so `await` only gives up after ten checks in
+a row, about ten seconds, that failed or had to reload the workspace.
 
 Unlike `run`, `await` cannot make progress by itself. Unlike `watch`, it does not
 monitor files or start rebuilds. Unlike `run --dry-run`, it checks actual local
 readiness instead of printing an execution plan. There is no timeout: if no
-matching builder is running, or builds keep failing, it waits indefinitely.
+matching builder is running, or builds keep failing, it waits indefinitely. That
+includes a cached task that succeeds but changes its own package dependencies,
+because its result isn't cached. Run the build again to finish the wait.
 
 #### Progress output
 
@@ -1715,6 +1723,7 @@ Luchta build cache is **opt-in** per task via `cache: {}`. Cached task skips onl
   reports the dependency state it was last resolved against, so a chain of them
   can be walked down to the task that actually rebuilt.
 - **Transitive Lockfile Detection (#89):** Cache hashing and watch-mode invalidation both track the **full transitive closure** of external package dependencies from `yarn.lock`. Any transitive dependency's resolved-version change now busts the cache, even when the direct specifier is unchanged. Lockfile cycles are handled silently. `gather_pkg_dep_pairs` serves as the single source of truth for both cache and watch.
+- **Dependencies that change during a run:** luchta checks a task's package dependencies again after it succeeds. If they changed while it ran, or a `package.json` or `yarn.lock` edit means luchta can no longer resolve them, the result isn't cached, and a `skipping cache write` warning says why. This doesn't fail the task, but an invalid input pattern, such as one that leaves the repository, still does. If the dependencies can't be resolved before the task starts, luchta doesn't look for a cached result either, and the warning says `skipping cache lookup and write` (with `--no-cache`, only `skipping cache write`). Uncached tasks have nothing to skip and get no warning. Changes to unrelated `yarn.lock` entries don't matter, and a task with `dependencies: []` skips the second check. `luchta logs` keeps the output of failed and uncached tasks either way.
 - Default cache dir: `<workspace>/.luchta/cache`
 - Override: `LUCHTA_CACHE_DIR=/abs/path`
 - Disable: `LUCHTA_NO_CACHE=1` (or `--no-cache`)

@@ -88,9 +88,11 @@ See root `AGENTS.md` for workspace-wide validation, `walkdir` error rules, and r
 - The graph keeps what each manifest said when it was built
   (`src/package_graph/snapshot.rs`). `check_manifest`, `check_root_manifest`
   and `check_lockfile` return `WorkspaceError::ChangedSinceGraph` when what they
-  cover differs from what the graph was built from. All three are needed: the first per
-  package, the others once. Construction must take the snapshot from the same
-  read it parses, so read manifests through `ManifestReads`.
+  cover differs from what the graph was built from. All three are needed: the
+  first per package, the others once. `CheckedManifests` in
+  `crates/luchta-cli/src/graph_check.rs` runs them for the CLI. Construction
+  must take the snapshot from the same read it parses, so read manifests
+  through `ManifestReads`.
 - Discovery reads the manifests before graph construction does. Its
   `PackageNode`s carry the root `name` and `workspaces` it read
   (`PackageNode::discovered_from`; node equality ignores it). If either had

@@ -307,6 +307,35 @@ pub(super) fn write_unwired_dependency_workspace(workspace_root: &std::path::Pat
     .expect("write app package.json");
 }
 
+/// [`write_unwired_dependency_workspace`] with `build` cached and a first run
+/// of `app#build` that edits the root manifest without changing what any
+/// package depends on.
+pub(super) fn write_manifest_editing_task_workspace(workspace_root: &std::path::Path) {
+    write_unwired_dependency_workspace(workspace_root);
+    let replace_in = |file: &str, from: &str, to: &str| {
+        let path = workspace_root.join(file);
+        let contents = std::fs::read_to_string(&path).expect("read fixture");
+        assert_eq!(contents.matches(from).count(), 1, "{from} in {file}");
+        std::fs::write(&path, contents.replace(from, to)).expect("edit fixture");
+    };
+    replace_in(
+        "luchta-config.sh",
+        r#""build":{"#,
+        r#""build":{"cache":{},"#,
+    );
+    let root = workspace_root.display();
+    replace_in(
+        "fake-worker.sh",
+        "app)\n",
+        &format!("app)\n        mv '{root}/next-package.json' '{root}/package.json' 2>/dev/null\n"),
+    );
+    std::fs::write(
+        workspace_root.join("next-package.json"),
+        r#"{"name": "root", "private": true, "workspaces": ["packages/*"], "devDependencies": {"new-pkg": "^1.0.0"}}"#,
+    )
+    .expect("write next root manifest");
+}
+
 pub(super) fn write_two_package_lockfile_workspace(workspace_root: &std::path::Path) {
     std::fs::create_dir_all(workspace_root.join("packages/a")).expect("create package a dir");
     std::fs::create_dir_all(workspace_root.join("packages/b")).expect("create package b dir");
@@ -477,6 +506,16 @@ impl E2eHarness {
         writer: fn(&std::path::Path),
         max_weight_override: Option<u32>,
     ) -> Self {
+        Self::start_editing_after_load(writer, |_| {}, max_weight_override).await
+    }
+
+    /// Runs `edit` once the session has loaded the workspace but before the
+    /// watch loop starts, where the watcher can't report it.
+    pub(super) async fn start_editing_after_load(
+        writer: fn(&std::path::Path),
+        edit: fn(&std::path::Path),
+        max_weight_override: Option<u32>,
+    ) -> Self {
         let temp_dir = tempfile::tempdir().expect("create temp dir");
         let workspace_root = temp_dir.path().canonicalize().expect("canonicalize");
         writer(&workspace_root);
@@ -487,6 +526,7 @@ impl E2eHarness {
                 .expect("create watch session")
                 .expect("session should not be None"),
         );
+        edit(&workspace_root);
         let watcher_handle = WatcherHandle::noop();
         let (changes_tx, changes_rx) = mpsc::channel(32);
         let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
