@@ -358,6 +358,9 @@ pub(crate) fn worker_command(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        // Set if a wrapped worker started this luchta. The workers it starts
+        // are at the top of their own chain.
+        .env_remove(luchta_worker::WRAPPER_DEPTH_ENV)
         .process_group(0);
     // Pin the resident worker's cwd to the workspace root so diagnostic paths
     // relativize consistently regardless of luchta's invocation directory.
@@ -384,6 +387,13 @@ mod tests {
             command.as_std().get_current_dir(),
             Some(std::path::Path::new("/repo/root"))
         );
+    }
+
+    #[test]
+    fn worker_command_starts_a_new_wrapper_chain() {
+        let command = super::worker_command("echo hi", std::path::Path::new(""));
+        let removed = (luchta_worker::WRAPPER_DEPTH_ENV.as_ref(), None);
+        assert!(command.as_std().get_envs().any(|entry| entry == removed));
     }
 
     #[test]

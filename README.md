@@ -652,7 +652,7 @@ To prevent extremely large logs from flooding the terminal, `luchta run` truncat
 
 By default, `luchta run` uses an aggressive fast-stop strategy. On the first task failure:
 1. New task dispatch stops immediately.
-2. In-flight workers are terminated via SIGTERM, followed by SIGKILL after a 1-second grace period.
+2. In-flight workers are terminated via SIGTERM, followed by SIGKILL after a 2-second grace period.
 3. The process exits promptly with a non-zero code.
 
 Use the `--continue` flag to keep building independent tasks after a failure. In this mode, only the failed task's transitive dependents are skipped. The run still exits non-zero if any failures occurred.
@@ -1033,8 +1033,8 @@ and when the worker breaks the protocol or doesn't answer. `luchta watch` keeps
 its workers from one cycle to the next and stops them when it exits.
 
 Stopping a worker, or a worker exiting for any other reason, also stops every
-process left in its group: they get SIGTERM, and SIGKILL if they are still there a
-second later. That includes a server that a task started with `server &`, even if
+process left in its group: they get SIGTERM, and SIGKILL if they are still there two
+seconds later. That includes a server that a task started with `server &`, even if
 the task succeeded, unless the worker runs its tasks in groups of their own. To
 keep such a process running, start it in a new session, and don't let it hold on
 to the task's output:
@@ -1047,8 +1047,16 @@ macOS has no `setsid` command; use a service manager there, or a script that cal
 `setsid()`.
 
 The worker behind a wrapper such as `luchta-command-filter` runs in another
-process group. Luchta doesn't signal that one. The wrapper stops it when its own
-stdin closes, but a wrapper that luchta has to signal first can leave it running.
+process group, which luchta doesn't signal itself. The wrapper passes the SIGTERM
+on, kills what is left of that group after at most 0.8 seconds, and then exits.
+This works through a chain of wrappers too. A worker that ignores SIGTERM is only
+sure to be killed behind up to about seven of them, because each wrapper has to
+give up a little sooner than the one around it.
+
+When only its stdin closes, a wrapper sends SIGTERM to its worker's whole group
+but waits only for the worker itself. A background process that ignores SIGTERM
+can be left running. A wrapper that crashes or is killed can't stop anything; its
+worker only sees its stdin close.
 
 #### Worker `dependsOn` and `dependencies`
 Workers can declare their own dependencies in the configuration.
@@ -1344,9 +1352,9 @@ job's outstanding grants as soon as the job ends from its point of view:
   `--continue`, Ctrl-C on `luchta run`, or a second Ctrl-C on `luchta watch`.
   The engine [stops the worker](#stopping-workers) and waits for its process
   group before it frees the weight or retries the job. What it doesn't wait for
-  are the delegates of wrapper workers, which run in process groups of their own,
-  children a worker detaches (Jest children started in a new session, for
-  example), and a process that is still there 5 seconds after SIGKILL.
+  are children a worker detaches (Jest children started in a new session, for
+  example), a process that is still there 5 seconds after SIGKILL, and, if a
+  wrapper worker crashes, the worker behind it.
 - `done(0)` with unsettled subtasks, or while the run is held, fails the job
   without signalling the worker, and frees any grants it had. On `luchta run`
   without `--continue` the fast stop that follows signals it; with

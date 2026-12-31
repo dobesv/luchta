@@ -72,7 +72,8 @@ suite five times — flaky tests that pass once but fail intermittently surface
 here.
 
 The process-spawning end-to-end tests (`luchta-worker-watcher::e2e` and `held_runs`,
-`luchta-cli`'s `worker_integration`, `worker_subtasks_e2e` and `driver_e2e_tests`) spawn real
+`luchta-cli`'s `worker_integration`, `worker_interrupt_integration`, `worker_subtasks_e2e` and
+`driver_e2e_tests`) spawn real
 processes and wait on filesystem events against a roughly 10s deadline. Under
 full CPU-count concurrency that contention can push one past the deadline and
 fail as a bare timeout. They run in the throttled `watch-e2e` test group

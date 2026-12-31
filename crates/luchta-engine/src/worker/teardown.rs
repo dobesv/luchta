@@ -7,6 +7,7 @@
 
 use std::{io::Write, sync::atomic::Ordering, sync::Arc, time::Duration};
 
+use luchta_worker::TERMINATE_GRACE;
 use tokio::time::{timeout, Instant};
 
 use super::{
@@ -14,17 +15,13 @@ use super::{
     io_tasks::{crash_all_jobs, wait_for_exit_signal},
 };
 
-/// Time between SIGTERM and SIGKILL. Long enough for a well-behaved child
-/// (node/babel/yarn) to flush and exit cleanly, short enough to keep Ctrl-C
-/// responsive.
-const TERMINATE_GRACE: Duration = Duration::from_secs(1);
-
 /// Time a worker that broke off the connection, but still runs, gets to exit by
-/// itself once its stdin closes. A wrapper stops its delegate then and can't do
-/// so on SIGTERM. One idle delegate takes it up to 5 seconds, and 1 more to read
-/// the delegate's last output (`SHUTDOWN_TIMEOUT` and `RAW_STDOUT_DRAIN_TIMEOUT`
-/// in `luchta-worker`). A wrapper that finishes running requests first, or has
-/// several delegates, can need longer and is then cut off.
+/// itself once its stdin closes. A wrapper gives its delegate time to clean up
+/// then, but kills it within a second on SIGTERM. One idle delegate takes it up
+/// to 5 seconds, and 1 more to read the delegate's last output
+/// (`SHUTDOWN_TIMEOUT` and `RAW_STDOUT_DRAIN_TIMEOUT` in `luchta-worker`). A
+/// wrapper that finishes running requests first, or has several delegates, can
+/// need longer and then has to hurry.
 pub(crate) const CRASH_EXIT_WAIT: Duration = Duration::from_secs(7);
 
 /// Time a process gets to disappear after SIGKILL. Only one stuck in the

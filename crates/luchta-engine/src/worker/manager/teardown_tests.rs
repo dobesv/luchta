@@ -2,7 +2,7 @@
 
 use std::{sync::Arc, time::Duration};
 
-use luchta_worker::WorkerRequest;
+use luchta_worker::{WorkerRequest, TERMINATE_GRACE};
 use tokio::{
     sync::mpsc,
     time::{timeout, Instant},
@@ -23,7 +23,7 @@ while [ ! -s "$DIR/pid" ]; do sleep 0.01; done
 /// A worker that ignores SIGTERM and a closed stdin.
 const STUBBORN: &str = "trap '' TERM\necho $$ >> \"$DIR/pid\"\nwhile :; do sleep 60; done\n";
 
-/// Shorter than the second between SIGTERM and SIGKILL.
+/// Shorter than the time between SIGTERM and SIGKILL.
 const SHORT: Duration = Duration::from_millis(100);
 
 fn worker(body: &str) -> Fixture {
@@ -115,8 +115,8 @@ async fn workers_are_stopped_at_the_same_time() {
     let elapsed = start.elapsed();
 
     assert_stopped(&worker);
-    // Each one takes the full second until SIGKILL.
-    assert!(elapsed < Duration::from_millis(3500), "took {elapsed:?}");
+    // Each one takes the full `TERMINATE_GRACE` until SIGKILL.
+    assert!(elapsed < TERMINATE_GRACE * 3, "took {elapsed:?}");
 }
 
 /// What a second Ctrl-C does: drop the graceful shutdown for an immediate one.
@@ -133,7 +133,7 @@ async fn immediate_shutdown_takes_over_from_a_dropped_graceful_one() {
 
     assert_stopped(&worker);
     // The graceful one alone would let the worker have 5 seconds first.
-    assert!(elapsed < Duration::from_secs(4), "took {elapsed:?}");
+    assert!(elapsed < Duration::from_secs(5), "took {elapsed:?}");
 }
 
 /// The first worker process runs `first` and then never answers its job. The
@@ -174,8 +174,7 @@ async fn retry_waits_for_a_worker_that_only_closed_its_stdout() {
     .await;
 }
 
-/// Like a wrapper that has to stop its delegate first, and doesn't handle
-/// SIGTERM.
+/// Like a wrapper, which gives its delegate time to clean up once stdin closes.
 #[tokio::test]
 async fn worker_that_closed_its_stdout_has_time_to_clean_up() {
     let worker = worker(
@@ -276,7 +275,9 @@ async fn shutdown_gives_up_on_a_worker_that_cannot_be_killed() {
         .expect("shutdown is bounded and closes the job's channel");
 
     assert!(matches!(outcome, Err(WorkerError::Crashed { .. })));
-    assert!(start.elapsed() >= Duration::from_secs(6), "gave up early");
+    // `KILL_WAIT` on top.
+    let least = TERMINATE_GRACE + Duration::from_secs(5);
+    assert!(start.elapsed() >= least, "gave up early");
 }
 
 #[tokio::test(start_paused = true)]

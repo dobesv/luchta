@@ -36,8 +36,15 @@ watcher's post-failure output boundary.
 - A wrapper binary's `main` must go through `run_wrapper_main`
   (`src/wrapper_main.rs`): dropping the runtime waits for tokio's blocked stdin
   read, so a failed wrapper would hang its caller (#1406). Cover a new one with
-  `luchta_test_support::stdin_open::assert_fails_with_stdin_open`.
-- `spawn_delegate_child` (`src/proxy.rs`) starts each delegate in its own process group (`process_group(0)` on Unix). Killing the wrapper's process group does not reach a delegate that also ignores stdin EOF (see `crates/luchta-engine/AGENTS.md`).
+  `luchta_test_support::stdin_open::assert_fails_with_stdin_open`. On Unix it
+  also handles SIGTERM and SIGINT, so a wrapper installs no handlers of its own.
+  It forwards the signal to the delegates, keeps polling `main` so that their
+  output is still read, and exits with `128 + signal`. Once signalled, a wrapper
+  writes nothing: its stdout and stderr go to `/dev/null`, because a broken pipe
+  would end `main` or panic in `eprintln!` before the delegates are stopped.
+  Add new wrappers to `crates/luchta-cli/tests/worker_interrupt_integration.rs`.
+- `spawn_delegate_child` (`src/proxy.rs`) starts each delegate in its own process group (`process_group(0)` on Unix). A signal to the wrapper's group doesn't reach it, so spawn delegates only through this function: it registers the group with `DELEGATE_GROUPS` (`src/delegate_groups.rs`), which `run_wrapper_main` uses to stop them. It refuses to spawn once the wrapper is stopping.
+- Grace periods in `src/delegate_groups.rs`: a stopping wrapper waits 800 ms, less 100 ms for each wrapper outside it (`LUCHTA_WRAPPER_DEPTH`, reset by the engine's `worker_command`) but never under 200 ms, before it kills the delegate's group. That has to stay below the engine's 2 s `TERMINATE_GRACE`, and an inner wrapper has to finish before the outer one kills it, or its delegate is orphaned. The 200 ms floor is reached at the seventh wrapper, so a worker that ignores SIGTERM behind more than that can still be orphaned. When an outer wrapper merely shuts its delegate down (`DelegateHandle::shutdown`, at the end of a run or on a watcher reload), it sends SIGTERM alone and the inner wrapper waits up to 4.5 s. SIGCONT after it tells the inner wrapper to use the short grace. The two can be reported in either order, so `wrapper_main.rs` also counts a SIGCONT from up to 250 ms before the stop signal, and discards older ones.
 - `RunSubtask` and `ResumeRun` continue a run the worker already has
   (`WorkerMessage::is_continuation`). A forwarder must send them to the
   delegate that owns the run and never filter or resolve them again.
