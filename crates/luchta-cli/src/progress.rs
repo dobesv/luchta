@@ -45,6 +45,15 @@ pub enum TaskOutcome {
     Uncounted,
 }
 
+/// What a cycle has dealt with so far.
+#[derive(Debug, Default)]
+struct Completion {
+    finished: HashSet<TaskId>,
+    /// Tasks whose inputs changed while they ran, so that their result may be
+    /// stale. Kept apart because the task is reported as finished afterwards.
+    outdated: HashSet<TaskId>,
+}
+
 #[derive(Debug)]
 pub struct ProgressReporter {
     pub wave_of: HashMap<TaskId, usize>,
@@ -55,6 +64,7 @@ pub struct ProgressReporter {
     pub running: Mutex<HashMap<TaskId, Instant>>,
     progress_sinks: Mutex<HashMap<TaskId, ExecutionLogSink>>,
     pub failed_tasks: Mutex<HashSet<TaskId>>,
+    completion: Mutex<Completion>,
     done: AtomicUsize,
     skipped: AtomicUsize,
     failed: AtomicUsize,
@@ -95,6 +105,7 @@ impl ProgressReporter {
             running: Mutex::new(HashMap::new()),
             progress_sinks: Mutex::new(HashMap::new()),
             failed_tasks: Mutex::new(HashSet::new()),
+            completion: Mutex::default(),
             start: Instant::now(),
             done: AtomicUsize::new(0),
             skipped: AtomicUsize::new(0),
@@ -159,6 +170,26 @@ impl ProgressReporter {
 
     pub fn task_finished_uncounted(&self, id: &TaskId) {
         self.finish_task(id, TaskOutcome::Uncounted);
+    }
+
+    /// `id`'s inputs changed while it ran.
+    pub(crate) fn task_outdated(&self, id: &TaskId) {
+        self.completion().outdated.insert(id.clone());
+    }
+
+    fn completion(&self) -> std::sync::MutexGuard<'_, Completion> {
+        self.completion
+            .lock()
+            .expect("progress reporter completion mutex poisoned")
+    }
+
+    pub(crate) fn is_finished(&self, id: &TaskId) -> bool {
+        self.completion().finished.contains(id)
+    }
+
+    /// Tasks whose inputs changed while they ran.
+    pub(crate) fn outdated_tasks(&self) -> HashSet<TaskId> {
+        self.completion().outdated.clone()
     }
 
     pub fn task_failed(&self, id: &TaskId) {
@@ -339,6 +370,7 @@ impl ProgressReporter {
         running.remove(id);
         drop(running);
         self.remove_progress_sink(id);
+        self.completion().finished.insert(id.clone());
 
         let Some(&wave_index) = self.wave_of.get(id) else {
             return;

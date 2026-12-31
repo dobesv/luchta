@@ -346,6 +346,18 @@ pub(crate) enum CycleOutcome {
     Cancelled,
 }
 
+/// How a cycle ended.
+#[derive(Debug)]
+pub(crate) struct CycleReport {
+    pub(crate) outcome: CycleOutcome,
+    /// A failed task or a signal cut the cycle short.
+    pub(crate) was_interrupted: bool,
+    /// Requested tasks without a result for the current state of their inputs,
+    /// because the cycle was cancelled or an input changed during it. Empty if a
+    /// task failed.
+    pub(crate) unfinished: HashSet<TaskId>,
+}
+
 /// Parameters for a single run cycle.
 pub(crate) struct RunCycleParams<'a> {
     pub selection: &'a TaskSelection<'a>,
@@ -396,7 +408,11 @@ pub async fn run_tasks(request: RunTasksRequest<'_>) -> Result<()> {
 
     // Execute one cycle using the shared run_cycle function
     let cancel_token = CancellationToken::new();
-    let (outcome, was_interrupted) = run_cycle(
+    let CycleReport {
+        outcome,
+        was_interrupted,
+        ..
+    } = run_cycle(
         &run,
         RunCycleParams {
             selection,
@@ -627,6 +643,8 @@ struct CacheWriteContext {
     /// tasks avoid input hashing while executed tasks still get TOCTOU checks.
     pre_snapshot: Option<Vec<FileEntry>>,
     output: ProgressOutput,
+    /// Told when an input changed while the task ran.
+    reporter: Arc<ProgressReporter>,
 }
 
 impl CacheWriteContext {
@@ -1216,6 +1234,70 @@ pub(crate) fn collect_requested_subgraph(
     }
 }
 
+/// The tasks a cycle was asked for, without their dependencies. Unlike
+/// [`collect_requested_subgraph`], this doesn't report requests that match nothing.
+fn requested_task_ids(
+    task_graph: &TaskGraph,
+    selection: &TaskSelection<'_>,
+    since_affected: Option<&SinceAffected>,
+) -> Result<HashSet<TaskId>> {
+    let available_nodes: Vec<&TaskNode> = task_graph.nodes().collect();
+    let criteria = SelectionCriteria {
+        task_globs: &build_globset(selection.requested_tasks)?,
+        package_globs: &build_globset(selection.packages)?,
+        match_all_non_root_packages: selection.packages.is_empty(),
+        top_level: selection.top_level,
+        since_affected,
+    };
+    Ok(collect_matching_task_ids(&available_nodes, &criteria))
+}
+
+/// Whether `-p` and every literal task request still match something. If not,
+/// [`collect_requested_subgraph`] returns an error, whatever else is requested.
+pub(crate) fn all_requests_match(
+    task_graph: &TaskGraph,
+    selection: &TaskSelection<'_>,
+    pruned: &[PrunedTask],
+) -> Result<bool> {
+    let available_nodes: Vec<&TaskNode> = task_graph.nodes().collect();
+    let criteria = SelectionCriteria {
+        task_globs: &build_globset(selection.requested_tasks)?,
+        package_globs: &build_globset(selection.packages)?,
+        match_all_non_root_packages: selection.packages.is_empty(),
+        top_level: selection.top_level,
+        since_affected: None,
+    };
+    let matched_packages =
+        collect_matched_package_names(&available_nodes, selection.packages, criteria.package_globs);
+    let requested_ids = collect_matching_task_ids(&available_nodes, &criteria);
+    let has_only_a_note = |requested| {
+        report_unmatched_request(requested, pruned, &criteria, &available_nodes).is_ok()
+    };
+    Ok(
+        (selection.packages.is_empty() || !matched_packages.is_empty())
+            && unmatched_literal_requests(&requested_ids, selection).all(has_only_a_note),
+    )
+}
+
+/// Whether a watch cycle limited to `affected` packages has a requested task to
+/// run because of them. Root tasks run in every such cycle, so one of those only
+/// counts if it's from an affected package or depends on a task that is.
+pub(crate) fn selects_requested_task(
+    task_graph: &TaskGraph,
+    selection: &TaskSelection<'_>,
+    affected: &HashSet<PackageName>,
+) -> Result<bool> {
+    let since_affected = SinceAffected::from_packages(affected.clone());
+    let requested = requested_task_ids(task_graph, selection, Some(&since_affected))?;
+    let (root_tasks, package_tasks): (HashSet<_>, HashSet<_>) =
+        requested.into_iter().partition(TaskId::is_root);
+    let needed_at_root = expand_with_dependencies(task_graph, root_tasks);
+    Ok(!package_tasks.is_empty()
+        || needed_at_root
+            .iter()
+            .any(|id| affected.contains(&id.package)))
+}
+
 /// Adds every node whose task name matches `task_globs` and whose package scope
 /// matches selection matrix, returning matched goal ids.
 pub(crate) fn collect_matching_task_ids(
@@ -1290,20 +1372,28 @@ fn validate_literal_task_requests(
     criteria: &SelectionCriteria<'_>,
     available_nodes: &[&TaskNode],
 ) -> Result<()> {
-    for requested in selection
+    for requested in unmatched_literal_requests(requested_ids, selection) {
+        let note = report_unmatched_request(requested, pruned, criteria, available_nodes)?;
+        println!("{note}");
+    }
+    Ok(())
+}
+
+fn unmatched_literal_requests<'a>(
+    requested_ids: &'a HashSet<TaskId>,
+    selection: &'a TaskSelection<'_>,
+) -> impl Iterator<Item = &'a str> {
+    let is_matched = |requested: &str| {
+        requested_ids
+            .iter()
+            .any(|task_id| task_id.task.as_str() == requested)
+    };
+    selection
         .requested_tasks
         .iter()
         .map(String::as_str)
         .filter(|requested| is_literal_pattern(requested))
-    {
-        let matched = requested_ids
-            .iter()
-            .any(|task_id| task_id.task.as_str() == requested);
-        if !matched {
-            report_unmatched_request(requested, pruned, criteria, available_nodes)?;
-        }
-    }
-    Ok(())
+        .filter(move |requested| !is_matched(requested))
 }
 
 fn all_literal_task_requests(requested_tasks: &[String]) -> bool {
@@ -1315,8 +1405,8 @@ fn all_literal_task_requests(requested_tasks: &[String]) -> bool {
 
 /// Handles literal task request that matched no graph node. A task that survives
 /// nowhere may have been pruned away during resolution (a normal, expected
-/// outcome) — reported informationally — rather than never existing, which is
-/// an error.
+/// outcome) — for which this returns a note to print — rather than never
+/// existing, which is an error.
 ///
 /// The pruned-away check honours the active package/scope filter: a pruned task
 /// in a package excluded by `-p` (or at the wrong root scope) must not suppress
@@ -1331,23 +1421,20 @@ fn report_unmatched_request(
     pruned: &[PrunedTask],
     criteria: &SelectionCriteria<'_>,
     available_nodes: &[&TaskNode],
-) -> Result<()> {
+) -> Result<String> {
     let pruned_away = pruned.iter().any(|entry| {
         entry.task_id.task.as_str() == requested && package_matches(&entry.task_id, criteria)
     });
     if pruned_away {
         let note_label =
             "note:".if_supports_color(Stream::Stdout, |text| text.yellow().bold().to_string());
-        println!(
-            "{} task '{}' was pruned from every package during resolution; nothing to run",
-            note_label, requested
-        );
-        return Ok(());
+        return Ok(format!(
+            "{note_label} task '{requested}' was pruned from every package during resolution; nothing to run"
+        ));
     }
 
     if let Some(since_note) = filtered_by_since_note(requested, criteria, available_nodes) {
-        println!("{}", since_note);
-        return Ok(());
+        return Ok(since_note);
     }
 
     if let Some(hint) = wrong_scope_hint(requested, criteria, available_nodes) {
@@ -2046,6 +2133,112 @@ mod tests {
             since_affected: None,
             expand_dependencies,
         })
+    }
+
+    /// `app` runs `api#codegen` first without depending on `api` as a package.
+    fn codegen_task_graph() -> TaskGraph {
+        let codegen = || vec![DependsOn::Specific(TaskId::new("api", "codegen"))];
+        package_task_graph(
+            vec![
+                ("app", "packages/app", Vec::new()),
+                ("api", "packages/api", Vec::new()),
+            ],
+            vec![
+                task_entry("app#build", codegen()),
+                task_entry("api#codegen", Vec::new()),
+                task_entry("#all", codegen()),
+                task_entry("#lint", Vec::new()),
+            ],
+        )
+    }
+
+    #[test]
+    fn selects_requested_task_matches_what_a_cycle_would_run() {
+        let task_graph = codegen_task_graph();
+        let selects = |task: &str, package: Option<&str>, top_level, affected: &str| {
+            let requested_tasks = [task.to_string()];
+            let packages: Vec<_> = package.map(str::to_string).into_iter().collect();
+            let selection = TaskSelection {
+                requested_tasks: &requested_tasks,
+                packages: &packages,
+                top_level,
+                since: None,
+            };
+            selects_requested_task(&task_graph, &selection, &HashSet::from([affected.into()]))
+                .expect("valid request")
+        };
+        for (task, package, top_level, affected, expected) in [
+            ("build", None, false, "app", true),
+            // Selection goes by package, not by task dependencies.
+            ("build", None, false, "api", false),
+            ("b*", Some("a*"), false, "app", true),
+            ("*", Some("app"), false, "api", false),
+            // A root task runs in every cycle, so there they count.
+            ("all", None, true, "api", true),
+            ("all", None, true, "app", false),
+            ("lint", None, true, "api", false),
+            ("lint", None, true, luchta_types::ROOT_PACKAGE_NAME, true),
+            ("*", Some("app"), true, "api", true),
+            ("lint", None, false, luchta_types::ROOT_PACKAGE_NAME, false),
+        ] {
+            assert_eq!(
+                selects(task, package, top_level, affected),
+                expected,
+                "{task} -p {package:?} -T {top_level}, {affected} affected"
+            );
+        }
+    }
+
+    #[test]
+    fn unfinished_tasks_are_the_requested_ones_without_an_up_to_date_result() {
+        let task_graph = codegen_task_graph();
+        let [build, codegen, lint] = [
+            ("app", "build"),
+            ("api", "codegen"),
+            (luchta_types::ROOT_PACKAGE_NAME, "lint"),
+        ]
+        .map(|(package, task)| TaskId::new(package, task));
+        let requested = || HashSet::from([build.clone(), lint.clone()]);
+        let reporter = ProgressReporter::new(OutputMode::Default, HashMap::new(), 0);
+        let unfinished =
+            |was_cancelled| unfinished_tasks(&task_graph, requested(), &reporter, was_cancelled);
+
+        reporter.task_finished_uncounted(&build);
+        assert_eq!(unfinished(true), HashSet::from([lint.clone()]));
+        // Without a cancellation, a task that didn't finish was pruned.
+        assert_eq!(unfinished(false), HashSet::new());
+        reporter.task_outdated(&codegen);
+        assert_eq!(unfinished(false), HashSet::from([build.clone()]));
+        assert_eq!(unfinished(true), requested());
+    }
+
+    #[test]
+    fn all_requests_match_unless_a_literal_task_or_the_packages_are_gone() {
+        let task_graph = codegen_task_graph();
+        let pruned = [PrunedTask {
+            task_id: TaskId::new("app", "test"),
+            outcome: PruneOutcome::Pruned { reason: None },
+        }];
+        for (tasks, package, expected) in [
+            (vec!["build", "codegen"], None, true),
+            (vec!["build", "test"], None, true),
+            (vec!["build", "gone"], None, false),
+            (vec!["build"], Some("gone"), false),
+        ] {
+            let requested_tasks: Vec<_> = tasks.iter().map(ToString::to_string).collect();
+            let packages: Vec<_> = package.map(str::to_string).into_iter().collect();
+            let selection = TaskSelection {
+                requested_tasks: &requested_tasks,
+                packages: &packages,
+                top_level: false,
+                since: None,
+            };
+            assert_eq!(
+                all_requests_match(&task_graph, &selection, &pruned).expect("valid request"),
+                expected,
+                "{tasks:?} -p {package:?}"
+            );
+        }
     }
 
     #[test]
@@ -2880,7 +3073,7 @@ pub(crate) fn run_cycle<'a>(
     run: &'a RunContext,
     params: RunCycleParams<'a>,
     cancel_token: CancellationToken,
-) -> impl std::future::Future<Output = Result<(CycleOutcome, bool)>> + Send + 'a {
+) -> impl std::future::Future<Output = Result<CycleReport>> + Send + 'a {
     async move {
         let RunCycleParams {
             selection,
@@ -2910,7 +3103,11 @@ pub(crate) fn run_cycle<'a>(
         )?
         else {
             // Nothing to run: success.
-            return Ok((CycleOutcome::Success, false));
+            return Ok(CycleReport {
+                outcome: CycleOutcome::Success,
+                was_interrupted: false,
+                unfinished: HashSet::new(),
+            });
         };
         let (walker, receiver) = Walker::new(&run.task_graph);
         let any_failed = Arc::new(AtomicBool::new(false));
@@ -2972,6 +3169,7 @@ pub(crate) fn run_cycle<'a>(
             run_result,
             any_failed: &any_failed,
             reporter: &reporter,
+            requested: requested_task_ids(&run.task_graph, selection, since_affected)?,
         })
         .await;
 
@@ -3182,11 +3380,30 @@ struct FinalizeCycle<'a> {
     run_result: Result<()>,
     any_failed: &'a Arc<AtomicBool>,
     reporter: &'a Arc<ProgressReporter>,
+    requested: HashSet<TaskId>,
+}
+
+/// The tasks in `requested` that a cycle without a failure hasn't dealt with.
+fn unfinished_tasks(
+    task_graph: &TaskGraph,
+    mut requested: HashSet<TaskId>,
+    reporter: &ProgressReporter,
+    was_cancelled: bool,
+) -> HashSet<TaskId> {
+    let outdated = reporter.outdated_tasks();
+    // A task that ran on an outdated result is as stale as the one it's from.
+    let is_outdated = |id: &TaskId| {
+        !outdated.is_empty()
+            && !expand_with_dependencies(task_graph, HashSet::from([id.clone()]))
+                .is_disjoint(&outdated)
+    };
+    requested.retain(|id| (was_cancelled && !reporter.is_finished(id)) || is_outdated(id));
+    requested
 }
 
 /// Finalizes a cycle: kills workers immediately on interrupt (so the walker can
 /// drain), waits on the walker, computes the outcome, and reports it.
-async fn finalize_and_report(inputs: FinalizeCycle<'_>) -> Result<(CycleOutcome, bool)> {
+async fn finalize_and_report(inputs: FinalizeCycle<'_>) -> Result<CycleReport> {
     let FinalizeCycle {
         run,
         walker,
@@ -3196,6 +3413,7 @@ async fn finalize_and_report(inputs: FinalizeCycle<'_>) -> Result<(CycleOutcome,
         run_result,
         any_failed,
         reporter,
+        requested,
     } = inputs;
 
     let was_interrupted = interrupted.load(Ordering::SeqCst);
@@ -3230,7 +3448,16 @@ async fn finalize_and_report(inputs: FinalizeCycle<'_>) -> Result<(CycleOutcome,
         }
     }
 
-    Ok((outcome, was_interrupted))
+    let unfinished = if any_failed.load(Ordering::SeqCst) {
+        HashSet::new()
+    } else {
+        unfinished_tasks(&run.task_graph, requested, reporter, was_cancelled)
+    };
+    Ok(CycleReport {
+        outcome,
+        was_interrupted,
+        unfinished,
+    })
 }
 
 #[cfg(test)]

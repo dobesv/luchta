@@ -27,7 +27,9 @@ pub(crate) struct TaskWatchState {
     /// outputs from triggering rebuilds (notably for the undeclared-input
     /// fallback), so restoring cache outputs can never re-trigger a build (#161).
     pub output_globset: GlobSet,
-    pub inputs: HashMap<PathBuf, InputFingerprint>,
+    /// `None` for a file that doesn't exist. Only kept for inputs outside the
+    /// package: the input globs find one that appears inside it.
+    pub inputs: HashMap<PathBuf, Option<InputFingerprint>>,
 }
 
 impl TaskWatchState {
@@ -38,20 +40,23 @@ impl TaskWatchState {
         output_patterns: &[String],
         input_entries: &[FileEntry],
     ) -> Result<Self> {
-        let inputs = input_entries
-            .iter()
-            .filter(|entry| !entry.absent)
-            .map(|entry| {
-                (
-                    package_dir.join(&entry.path),
-                    InputFingerprint {
-                        mtime_ns: entry.mtime_ns,
-                        size: entry.size,
-                        hash: entry.hash,
-                    },
-                )
-            })
-            .collect();
+        let worktree_root = worktree_root(&package_dir);
+        let mut inputs = HashMap::new();
+        for entry in input_entries {
+            let fingerprint = (!entry.absent).then_some(InputFingerprint {
+                mtime_ns: entry.mtime_ns,
+                size: entry.size,
+                hash: entry.hash,
+            });
+            let recorded = worktree_root.unwrap_or(&package_dir).join(&entry.path);
+            if let Some(target) = symlink_target(&recorded) {
+                inputs.insert(target, fingerprint.clone());
+            }
+            let path = watched_input_path(&package_dir, worktree_root, &entry.path);
+            if !entry.absent || !path.starts_with(&package_dir) {
+                inputs.insert(path, fingerprint);
+            }
+        }
         Ok(Self {
             package,
             package_dir,
@@ -60,6 +65,41 @@ impl TaskWatchState {
             inputs,
         })
     }
+}
+
+/// The root of the git worktree that holds `package_dir`. A linked worktree or
+/// submodule has a `.git` file; an empty `.git` directory isn't a repository.
+fn worktree_root(package_dir: &Path) -> Option<&Path> {
+    package_dir.ancestors().find(|dir| {
+        let git = dir.join(".git");
+        git.is_file() || git.join("HEAD").is_file()
+    })
+}
+
+/// Where the watcher reports the input recorded as `entry_path`, which is
+/// relative to the git worktree.
+///
+/// Only inputs outside the package (`^package.json`, `#tsconfig.json`) need
+/// this. The input patterns find the package's own files, and so also a file
+/// that is saved again without a change, which reruns a failed task.
+fn watched_input_path(
+    package_dir: &Path,
+    worktree_root: Option<&Path>,
+    entry_path: &str,
+) -> PathBuf {
+    worktree_root
+        .map(|root| root.join(entry_path))
+        .filter(|path| !path.starts_with(package_dir))
+        .unwrap_or_else(|| package_dir.join(entry_path))
+}
+
+/// The file behind an input that is a symlink. The watcher reports an edit under
+/// that path, not under the link's.
+fn symlink_target(input: &Path) -> Option<PathBuf> {
+    let is_symlink = input
+        .symlink_metadata()
+        .is_ok_and(|metadata| metadata.is_symlink());
+    is_symlink.then(|| input.canonicalize().ok()).flatten()
 }
 
 pub(crate) type TaskWatchRegistry = Arc<Mutex<HashMap<TaskId, TaskWatchState>>>;
@@ -160,8 +200,18 @@ pub(crate) fn register_task_watch(
         .insert(task_id.clone(), state);
 }
 
+/// The packages a batch of changes dirtied.
+#[derive(Debug, Default)]
+pub(crate) struct DirtyPackages {
+    /// Dirtied by a file of their own that their input patterns match.
+    pub(crate) by_own_file: HashSet<PackageName>,
+    /// Dirtied by another input, such as one outside the package or the target
+    /// of a symlink, and possibly by their own files too.
+    pub(crate) by_outside_file: HashSet<PackageName>,
+}
+
 /// Given a batch of changed ABSOLUTE paths reported by the filesystem watcher,
-/// return the set of packages whose tasks should rebuild.
+/// return the packages whose tasks should rebuild.
 ///
 /// A path triggers a task's package only when it is a real change to one of that
 /// task's inputs (verified by size+mtime, then content hash), or when it is a
@@ -171,7 +221,7 @@ pub(crate) fn register_task_watch(
 pub(crate) fn dirty_packages_for_changes(
     registry: &TaskWatchRegistry,
     changed: &HashSet<PathBuf>,
-) -> HashSet<PackageName> {
+) -> DirtyPackages {
     // Do all filesystem I/O (stat + hash) up front, WITHOUT holding the registry
     // lock, so concurrent task registration is never blocked on disk latency.
     let probes: HashMap<&PathBuf, PathProbe> = changed
@@ -179,18 +229,29 @@ pub(crate) fn dirty_packages_for_changes(
         .map(|path| (path, probe_path(path)))
         .collect();
 
-    let mut dirty_packages = HashSet::new();
+    let mut dirty = DirtyPackages::default();
     let mut states = registry.lock().expect("task watch registry mutex poisoned");
 
     for (path, probe) in &probes {
         for state in states.values_mut() {
             if task_dirtied_by_path(state, path, probe) {
-                dirty_packages.insert(state.package.clone());
+                let packages = if is_own_input(state, path) {
+                    &mut dirty.by_own_file
+                } else {
+                    &mut dirty.by_outside_file
+                };
+                packages.insert(state.package.clone());
             }
         }
     }
 
-    dirty_packages
+    dirty
+}
+
+fn is_own_input(state: &TaskWatchState, path: &Path) -> bool {
+    let globs = &state.input_globset;
+    path.strip_prefix(&state.package_dir)
+        .is_ok_and(|relative| globs.is_empty() || globs.is_match(normalize_glob_path(relative)))
 }
 
 /// Result of stat-ing (and, if needed, hashing) a changed path once, off-lock.
@@ -231,26 +292,8 @@ fn probe_path(path: &Path) -> PathProbe {
 /// Decide whether `path` dirties this task, updating the stored fingerprint when
 /// it does. Returns true only on a genuine input change or a new matching file.
 fn task_dirtied_by_path(state: &mut TaskWatchState, path: &Path, probe: &PathProbe) -> bool {
-    if let Some(prior) = state.inputs.get(path) {
-        return match probe {
-            PathProbe::Present(current) => {
-                // The content hash is already computed in `probe_path`, so decide
-                // purely on it. This catches same-size edits even when mtime is
-                // coarse or preserved (editors, `cp -p`, low-resolution FS mtimes).
-                let changed = current.hash != prior.hash;
-                // Refresh the fingerprint either way so a touch-only event doesn't
-                // re-trigger and a real change re-dirties on the next edit.
-                state.inputs.insert(path.to_path_buf(), current.clone());
-                changed
-            }
-            // Confirmed deletion of a known input → real change.
-            PathProbe::Deleted => {
-                state.inputs.remove(path);
-                true
-            }
-            // Transient read failure: do not infer a change; leave state untouched.
-            PathProbe::Unknown => false,
-        };
+    if state.inputs.contains_key(path) {
+        return known_input_changed(state, path, probe);
     }
 
     // Not a known input: consider it only if it lives inside this task's package.
@@ -280,12 +323,37 @@ fn task_dirtied_by_path(state: &mut TaskWatchState, path: &Path, probe: &PathPro
     // Otherwise treat it as a NEW file only if it matches an input glob.
     if state.input_globset.is_match(&normalized) {
         if let PathProbe::Present(current) = probe {
-            state.inputs.insert(path.to_path_buf(), current.clone());
+            state
+                .inputs
+                .insert(path.to_path_buf(), Some(current.clone()));
         }
         return true;
     }
 
     false
+}
+
+/// Compares an input with its last known state, which it then updates.
+fn known_input_changed(state: &mut TaskWatchState, path: &Path, probe: &PathProbe) -> bool {
+    let is_outside = !path.starts_with(&state.package_dir);
+    let current = match probe {
+        PathProbe::Present(current) => Some(current.clone()),
+        PathProbe::Deleted => None,
+        // Transient read failure: do not infer a change; leave state untouched.
+        PathProbe::Unknown => return false,
+    };
+    // No glob finds a file outside the package once it's restored, so a missing
+    // one keeps its entry.
+    let prior = if current.is_some() || is_outside {
+        state.inputs.insert(path.to_path_buf(), current.clone())
+    } else {
+        state.inputs.remove(path)
+    };
+    // The content hash is already computed in `probe_path`, so decide purely on
+    // it. This catches same-size edits even when mtime is coarse or preserved
+    // (editors, `cp -p`, low-resolution FS mtimes), and ignores touch-only events.
+    let hash = |fingerprint: Option<InputFingerprint>| fingerprint.map(|found| found.hash);
+    hash(prior.flatten()) != hash(current)
 }
 
 /// Nanoseconds since the Unix epoch for a file's mtime, matching the cache's
@@ -331,6 +399,14 @@ mod tests {
         f.sync_all().ok();
     }
 
+    fn dirty_names(
+        registry: &TaskWatchRegistry,
+        changed: &HashSet<PathBuf>,
+    ) -> HashSet<PackageName> {
+        let dirty = dirty_packages_for_changes(registry, changed);
+        &dirty.by_own_file | &dirty.by_outside_file
+    }
+
     fn fingerprint_of(path: &Path) -> InputFingerprint {
         match probe_path(path) {
             PathProbe::Present(fp) => fp,
@@ -346,7 +422,7 @@ mod tests {
 
     fn state_for(
         package_dir: &Path,
-        inputs: HashMap<PathBuf, InputFingerprint>,
+        inputs: HashMap<PathBuf, Option<InputFingerprint>>,
         globs: &[&str],
     ) -> TaskWatchState {
         state_with_outputs(package_dir, inputs, globs, &[])
@@ -354,7 +430,7 @@ mod tests {
 
     fn state_with_outputs(
         package_dir: &Path,
-        inputs: HashMap<PathBuf, InputFingerprint>,
+        inputs: HashMap<PathBuf, Option<InputFingerprint>>,
         input_globs: &[&str],
         output_globs: &[&str],
     ) -> TaskWatchState {
@@ -396,10 +472,10 @@ mod tests {
         let pkg = dir.path();
         let input = pkg.join("src/lib.ts");
         write_file(&input, b"hello");
-        let inputs = HashMap::from([(input.clone(), fingerprint_of(&input))]);
+        let inputs = HashMap::from([(input.clone(), Some(fingerprint_of(&input)))]);
         let reg = registry_with(state_for(pkg, inputs, &["src/**/*.ts"]), "build");
 
-        let dirty = dirty_packages_for_changes(&reg, &HashSet::from([input]));
+        let dirty = dirty_names(&reg, &HashSet::from([input]));
         assert!(dirty.is_empty(), "unchanged input must not dirty");
     }
 
@@ -410,12 +486,12 @@ mod tests {
         let input = pkg.join("src/lib.ts");
         write_file(&input, b"hello");
         let prior = fingerprint_of(&input);
-        let inputs = HashMap::from([(input.clone(), prior.clone())]);
+        let inputs = HashMap::from([(input.clone(), Some(prior.clone()))]);
         let reg = registry_with(state_for(pkg, inputs, &["src/**/*.ts"]), "build");
 
         // Real content change -> dirty.
         write_file(&input, b"changed contents!");
-        let dirty = dirty_packages_for_changes(&reg, &HashSet::from([input.clone()]));
+        let dirty = dirty_names(&reg, &HashSet::from([input.clone()]));
         assert_eq!(dirty, HashSet::from([PackageName::from("pkg")]));
 
         // Touch-only: same size + same hash but bumped mtime -> NOT dirty.
@@ -429,14 +505,14 @@ mod tests {
             let st = states.get_mut(&TaskId::new("pkg", "build")).unwrap();
             st.inputs.insert(
                 input.clone(),
-                InputFingerprint {
+                Some(InputFingerprint {
                     mtime_ns: cur.mtime_ns - 1,
                     size: cur.size,
                     hash: cur.hash,
-                },
+                }),
             );
         }
-        let dirty = dirty_packages_for_changes(&reg, &HashSet::from([input]));
+        let dirty = dirty_names(&reg, &HashSet::from([input]));
         assert!(dirty.is_empty(), "touch-only (same hash) must not dirty");
     }
 
@@ -449,7 +525,7 @@ mod tests {
         let new_file = pkg.join("src/new.ts");
         write_file(&new_file, b"export const x = 1;");
 
-        let dirty = dirty_packages_for_changes(&reg, &HashSet::from([new_file]));
+        let dirty = dirty_names(&reg, &HashSet::from([new_file]));
         assert_eq!(dirty, HashSet::from([PackageName::from("pkg")]));
     }
 
@@ -464,7 +540,7 @@ mod tests {
         let staging = pkg.join("blob-restore-meta-abc/dist/index.js");
         write_file(&staging, b"restored");
 
-        let dirty = dirty_packages_for_changes(&reg, &HashSet::from([output, staging]));
+        let dirty = dirty_names(&reg, &HashSet::from([output, staging]));
         assert!(
             dirty.is_empty(),
             "non-input paths must not dirty (loop-break)"
@@ -518,14 +594,108 @@ mod tests {
         .expect("register");
 
         // Registered input, unchanged -> not dirty.
-        assert!(dirty_packages_for_changes(&reg, &HashSet::from([input.clone()])).is_empty());
+        assert!(dirty_names(&reg, &HashSet::from([input.clone()])).is_empty());
         // New file under the registered glob -> dirty.
         let new_file = pkg.join("src/b.ts");
         write_file(&new_file, b"b");
         assert_eq!(
-            dirty_packages_for_changes(&reg, &HashSet::from([new_file])),
+            dirty_names(&reg, &HashSet::from([new_file])),
             HashSet::from([PackageName::from("pkg")])
         );
+    }
+
+    /// The state of `packages/pkg` in the worktree `root`, with one input.
+    fn registry_with_outside_input(
+        root: &Path,
+        pattern: &str,
+        entry: FileEntry,
+    ) -> TaskWatchRegistry {
+        let package_dir = root.join("packages/pkg");
+        let patterns = [pattern.to_string()];
+        let state =
+            TaskWatchState::new("pkg".into(), package_dir, &patterns, &[], &[entry]).unwrap();
+        registry_with(state, "build")
+    }
+
+    /// Recorded inputs are relative to the git worktree, not to the package.
+    #[test]
+    fn input_from_another_package_dirties_only_when_it_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        write_file(&dir.path().join(".git/HEAD"), b"ref: refs/heads/main\n");
+        let input = dir.path().join("packages/dep/package.json");
+        write_file(&input, b"{}");
+        let fingerprint = fingerprint_of(&input);
+        let entry = FileEntry {
+            path: "packages/dep/package.json".to_string(),
+            size: fingerprint.size,
+            mtime_ns: fingerprint.mtime_ns,
+            hash: fingerprint.hash,
+            absent: false,
+        };
+        let reg = registry_with_outside_input(dir.path(), "^package.json", entry);
+        let dirty = || dirty_names(&reg, &HashSet::from([input.clone()]));
+
+        assert_eq!(dirty(), HashSet::new());
+        write_file(&input, b"{\"version\":\"1.0.1\"}");
+        assert_eq!(dirty(), HashSet::from([PackageName::from("pkg")]));
+        assert_eq!(dirty(), HashSet::new());
+    }
+
+    /// A file in the package that no input pattern names is the target of a
+    /// symlinked input.
+    #[test]
+    fn only_a_file_that_an_input_pattern_names_counts_as_the_packages_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = ["src/a.ts", "target.txt"].map(|file| dir.path().join(file));
+        let mut inputs = HashMap::new();
+        for file in &files {
+            write_file(file, b"1");
+            inputs.insert(file.clone(), Some(fingerprint_of(file)));
+            write_file(file, b"2");
+        }
+        let reg = registry_with(state_for(dir.path(), inputs, &["src/**"]), "build");
+        let dirty = |file: &PathBuf| {
+            let dirty = dirty_packages_for_changes(&reg, &HashSet::from([file.clone()]));
+            (dirty.by_own_file.len(), dirty.by_outside_file.len())
+        };
+        assert_eq!(files.each_ref().map(dirty), [(1, 0), (0, 1)]);
+
+        // Without patterns every file in the package is an input.
+        let state = state_for(dir.path(), HashMap::new(), &[]);
+        let reg = registry_with(state, "build");
+        let changed = HashSet::from([files[1].clone()]);
+        assert_eq!(
+            dirty_packages_for_changes(&reg, &changed).by_own_file.len(),
+            1
+        );
+    }
+
+    /// No glob finds a file outside the package, so its path has to be kept.
+    #[test]
+    fn missing_input_from_another_package_dirties_when_it_appears() {
+        let dir = tempfile::tempdir().unwrap();
+        // A linked worktree and a submodule have a `.git` file.
+        write_file(&dir.path().join(".git"), b"gitdir: elsewhere\n");
+        let input = dir.path().join("tsconfig.json");
+        let entry = FileEntry {
+            path: "tsconfig.json".to_string(),
+            size: 0,
+            mtime_ns: 0,
+            hash: [0; 32],
+            absent: true,
+        };
+        let reg = registry_with_outside_input(dir.path(), "#tsconfig.json", entry);
+        let dirty = || dirty_packages_for_changes(&reg, &HashSet::from([input.clone()]));
+        let is_dirty = || dirty().by_outside_file.contains(&PackageName::from("pkg"));
+
+        assert!(!is_dirty(), "still missing");
+        write_file(&input, b"{}");
+        assert!(is_dirty(), "created");
+        fs::remove_file(&input).expect("delete input");
+        assert!(is_dirty(), "deleted");
+        assert!(!is_dirty(), "still deleted");
+        write_file(&input, b"{}");
+        assert!(is_dirty(), "restored");
     }
 
     #[test]
@@ -534,18 +704,18 @@ mod tests {
         let pkg = dir.path();
         let input = pkg.join("src/lib.ts");
         write_file(&input, b"v1");
-        let inputs = HashMap::from([(input.clone(), fingerprint_of(&input))]);
+        let inputs = HashMap::from([(input.clone(), Some(fingerprint_of(&input)))]);
         let reg = registry_with(state_for(pkg, inputs, &["src/**/*.ts"]), "build");
 
         write_file(&input, b"v2 longer");
         assert_eq!(
-            dirty_packages_for_changes(&reg, &HashSet::from([input.clone()])),
+            dirty_names(&reg, &HashSet::from([input.clone()])),
             HashSet::from([PackageName::from("pkg")])
         );
         // Fingerprint was refreshed; a second distinct edit dirties again.
         write_file(&input, b"v3 even longer!");
         assert_eq!(
-            dirty_packages_for_changes(&reg, &HashSet::from([input])),
+            dirty_names(&reg, &HashSet::from([input])),
             HashSet::from([PackageName::from("pkg")])
         );
     }
@@ -556,11 +726,11 @@ mod tests {
         let pkg = dir.path();
         let input = pkg.join("src/lib.ts");
         write_file(&input, b"hello");
-        let inputs = HashMap::from([(input.clone(), fingerprint_of(&input))]);
+        let inputs = HashMap::from([(input.clone(), Some(fingerprint_of(&input)))]);
         let reg = registry_with(state_for(pkg, inputs, &["src/**/*.ts"]), "build");
 
         fs::remove_file(&input).expect("delete input");
-        let dirty = dirty_packages_for_changes(&reg, &HashSet::from([input.clone()]));
+        let dirty = dirty_names(&reg, &HashSet::from([input.clone()]));
         assert_eq!(dirty, HashSet::from([PackageName::from("pkg")]));
         // The deleted path is dropped from the registry.
         let states = reg.lock().unwrap();
@@ -585,7 +755,7 @@ mod tests {
         let src = pkg.join("src/main.ts");
         write_file(&src, b"code");
         assert_eq!(
-            dirty_packages_for_changes(&reg, &HashSet::from([src])),
+            dirty_names(&reg, &HashSet::from([src])),
             HashSet::from([PackageName::from("pkg")])
         );
 
@@ -594,7 +764,7 @@ mod tests {
         let out = pkg.join("dist/index.js");
         write_file(&out, b"restored");
         assert!(
-            dirty_packages_for_changes(&reg, &HashSet::from([out])).is_empty(),
+            dirty_names(&reg, &HashSet::from([out])).is_empty(),
             "output change must not dirty an undeclared-input task"
         );
     }
@@ -613,7 +783,7 @@ mod tests {
         write_file(&restored_output, b"restored");
 
         assert!(
-            dirty_packages_for_changes(&reg, &HashSet::from([restored_output])).is_empty(),
+            dirty_names(&reg, &HashSet::from([restored_output])).is_empty(),
             "a path matching output globs must never dirty, even if it matches input globs"
         );
     }
@@ -624,7 +794,7 @@ mod tests {
         let pkg = dir.path();
         let input = pkg.join("src/lib.ts");
         write_file(&input, b"hello");
-        let inputs = HashMap::from([(input.clone(), fingerprint_of(&input))]);
+        let inputs = HashMap::from([(input.clone(), Some(fingerprint_of(&input)))]);
         let reg = registry_with(state_for(pkg, inputs, &["src/**/*.ts"]), "build");
 
         // Directly exercise the probe/decision split: an Unknown probe (transient

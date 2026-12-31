@@ -646,6 +646,7 @@ fn cache_write_context(
         task_watch_registry: Arc::clone(&ctx.task_watch_registry),
         pre_snapshot: None,
         output: ctx.reporter.output(),
+        reporter: Arc::clone(&ctx.reporter),
     }
 }
 
@@ -773,7 +774,10 @@ fn build_successful_run_record(
     let stable_inputs =
         match check_input_stability(cache_ctx.pre_snapshot(), post_inputs, &cache_ctx.task_id) {
             Ok(inputs) => inputs,
-            Err(reason) => return BuildRecordResult::StabilityMismatch(reason),
+            Err(reason) => {
+                cache_ctx.reporter.task_outdated(&cache_ctx.task_id);
+                return BuildRecordResult::StabilityMismatch(reason);
+            }
         };
 
     let record = assemble_run_record(cache_ctx, args, patterns, stable_inputs);
@@ -1989,6 +1993,11 @@ mod tests {
             task_watch_registry: crate::watch::registry::empty_task_watch_registry(),
             pre_snapshot: Some(Vec::new()),
             output: ProgressOutput::new(false),
+            reporter: Arc::new(ProgressReporter::new(
+                OutputMode::Default,
+                HashMap::new(),
+                0,
+            )),
         }
     }
 
@@ -2130,7 +2139,10 @@ mod tests {
                 .expect("lock watch registry");
             let state = registry.get(&task_id).expect("registered task watch state");
             assert_eq!(
-                state.inputs.get(&input_path).map(|input| input.hash),
+                state
+                    .inputs
+                    .get(&input_path)
+                    .and_then(|input| Some(input.as_ref()?.hash)),
                 Some(failing_hash),
                 "failed task watch baseline must retain pre-execution fingerprint"
             );
@@ -2141,7 +2153,7 @@ mod tests {
             &std::collections::HashSet::from([input_path]),
         );
         assert!(
-            dirty.contains(&cache_ctx.source_pkg),
+            dirty.by_own_file.contains(&cache_ctx.source_pkg),
             "post-snapshot input edit must dirty failed task package"
         );
     }

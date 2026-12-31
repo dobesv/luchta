@@ -6,40 +6,50 @@
 //! (a) included in the current cycle's drained `changed` set, or
 //! (b) remains pending after drain and forces a follow-up cycle.
 //!
+//! A cycle that a change cancels hands the requested tasks it didn't finish to
+//! the next one (`InterruptedRun`), unless a task failed. After two such cycles
+//! the next one runs to its end, and changes stay pending until then.
+//!
 //! Nothing is silently dropped, even if changes arrive while a cycle builds.
 //!
 //! # Mechanism
 //!
 //! The key to this invariant is the `ActiveCycle` holder. The drain task
 //! cancels the active cycle directly (via a shared CancellationToken) when
-//! new changes arrive. The outer loop relies ONLY on `pending.is_empty()`
+//! new changes arrive, unless that cycle has to finish. The outer loop relies ONLY on `pending.is_empty()`
 //! to decide whether to wait or proceed — Notify is purely an optimization
 //! to wake the loop faster, never required for correctness.
 
+mod interrupted;
 mod startup;
 
+use std::cell::LazyCell;
 use std::collections::{BTreeSet, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use luchta_cache::resolve_cache_dir;
-use luchta_types::PackageName;
+use luchta_types::{PackageName, ROOT_PACKAGE_NAME};
 use luchta_workspace::{PackageGraph, WorkspaceDiscovery, YarnWorkspace};
-use miette::Result;
+use miette::{IntoDiagnostic, Result};
 use owo_colors::{OwoColorize, Stream};
 use tokio::sync::{mpsc, Notify};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use super::lockfile_watch::LockfileWatchState;
+use self::interrupted::InterruptedRun;
+use super::lockfile_watch::{LockfileWatchState, Recheck};
 use super::registry::dirty_packages_for_changes;
 use super::session::{admission_probe, WatchSession};
-use super::watcher::{WatchBatch, WatcherHandle};
+use super::watcher::{WatchBatch, WatcherError, WatcherHandle};
 use crate::build_lock;
 use crate::cli::OutputMode;
-use crate::run::{CycleOutcome, RunCycleParams, TaskSelection};
+use crate::run::{
+    all_requests_match, selects_requested_task, CycleOutcome, CycleReport, RunCycleParams,
+    TaskSelection,
+};
 use crate::since::SinceAffected;
 
 /// Maximum number of changed file paths to list under `--show-changed-files`
@@ -94,9 +104,10 @@ struct IterationState {
     /// the first one rewired.
     graph_baseline: Option<Arc<PackageGraph>>,
     /// Packages selected for a cycle that `begin_cycle_if_caught_up` turned
-    /// away. What selected them (a rewired edge, a `yarn.lock` diff) is used
-    /// up when computed, so the retry adds them back.
+    /// away. What selected them (a changed input, a rewired edge, a changed
+    /// dependency pair) is used up when computed, so the retry adds them back.
     requeued_affected: HashSet<PackageName>,
+    interrupted: InterruptedRun,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -421,11 +432,19 @@ impl WatchUi {
 
 /// Holder for the currently active cycle's cancellation token.
 ///
-/// The drain task uses this to cancel the in-flight cycle when new changes arrive.
+/// The drain task uses this to cancel the in-flight cycle when new changes arrive,
+/// or when the watcher fails.
 /// This ensures correctness without relying on Notify permit semantics.
 #[derive(Debug, Default)]
 struct ActiveCycle {
-    token: Mutex<Option<CancellationToken>>,
+    running: Mutex<Option<RunningCycle>>,
+}
+
+#[derive(Debug)]
+struct RunningCycle {
+    token: CancellationToken,
+    /// Changes don't cancel this one.
+    must_finish: bool,
 }
 
 impl ActiveCycle {
@@ -433,39 +452,41 @@ impl ActiveCycle {
         Self::default()
     }
 
+    fn running(&self) -> MutexGuard<'_, Option<RunningCycle>> {
+        self.running.lock().expect("active cycle mutex poisoned")
+    }
+
     /// Set the active cycle's cancellation token. Call when starting a cycle.
-    fn set(&self, token: CancellationToken) {
-        *self.token.lock().expect("active cycle mutex poisoned") = Some(token);
+    fn set(&self, token: CancellationToken, must_finish: bool) {
+        *self.running() = Some(RunningCycle { token, must_finish });
     }
 
     /// Clear the active cycle. Call when the cycle completes.
     fn clear(&self) {
-        *self.token.lock().expect("active cycle mutex poisoned") = None;
+        *self.running() = None;
     }
 
-    /// Cancel the active cycle if one exists. Called by the drain task on new changes.
-    /// Returns true if a cycle was cancelled.
-    fn cancel_if_active(&self) -> bool {
-        if let Some(token) = self
-            .token
-            .lock()
-            .expect("active cycle mutex poisoned")
-            .take()
-        {
-            token.cancel();
-            true
-        } else {
-            false
+    /// Cancel the active cycle, unless it has to finish. Called by the drain task
+    /// on new changes.
+    fn cancel_for_changes(&self) {
+        if let Some(cycle) = self.running().take_if(|cycle| !cycle.must_finish) {
+            cycle.token.cancel();
         }
+    }
+
+    /// Cancel the active cycle if one exists. Called by the drain task when the
+    /// watcher has failed. Returns true if a cycle was cancelled.
+    fn cancel_if_active(&self) -> bool {
+        self.running()
+            .take()
+            .inspect(|cycle| cycle.token.cancel())
+            .is_some()
     }
 
     /// Check if there's an active cycle.
     #[allow(dead_code)]
     fn is_active(&self) -> bool {
-        self.token
-            .lock()
-            .expect("active cycle mutex poisoned")
-            .is_some()
+        self.running().is_some()
     }
 }
 
@@ -531,11 +552,11 @@ where
     F: Future<Output = std::result::Result<(), std::io::Error>> + Send,
     G: Future<Output = std::result::Result<(), std::io::Error>> + Send,
 {
-    if should_stop(run_initial_watch_cycle(context, signals).await?) {
+    let mut state = IterationState::default();
+    if should_stop(run_initial_watch_cycle(context, &mut state, signals).await?) {
         return Ok(());
     }
 
-    let mut state = IterationState::default();
     loop {
         if should_stop(run_one_iteration(context, &mut state, signals).await?) {
             return Ok(());
@@ -550,9 +571,10 @@ fn should_stop(control: WatchControl) -> bool {
 fn begin_cycle_if_caught_up(
     active_cycle: &ActiveCycle,
     pending: &PendingChanges,
+    must_finish: bool,
 ) -> Option<CancellationToken> {
     let cancel = CancellationToken::new();
-    active_cycle.set(cancel.clone());
+    active_cycle.set(cancel.clone(), must_finish);
     if pending.has_changes() {
         active_cycle.clear();
         None
@@ -578,6 +600,7 @@ fn requeue_processed_changes(
 
 async fn run_initial_watch_cycle<F, G>(
     context: WatchIterationContext<'_>,
+    state: &mut IterationState,
     signals: &mut WatchSignals<F, G>,
 ) -> Result<WatchControl>
 where
@@ -587,31 +610,81 @@ where
     if should_stop(startup::refresh_stale_graph(context, signals).await?) {
         return Ok(WatchControl::Stop);
     }
-    startup::build_lockfile_baseline(&context);
+    let baseline = startup::build_dependency_baseline(&context);
+    let admission = run_full_cycle(context, state, signals, baseline).await?;
+    if matches!(admission, Admission::Postponed) {
+        // The initial full selection has not run yet, so retry it as a full rescan.
+        context.pending.mark_rescan();
+    }
+    Ok(admission.into_control())
+}
+
+/// Runs the whole selection, once `baseline` has recorded the dependencies that
+/// later edits are compared with.
+async fn run_full_cycle<F, G, T>(
+    context: WatchIterationContext<'_>,
+    state: &mut IterationState,
+    signals: &mut WatchSignals<F, G>,
+    baseline: impl Future<Output = std::result::Result<T, WatcherError>>,
+) -> Result<Admission>
+where
+    F: Future<Output = std::result::Result<(), std::io::Error>> + Send,
+    G: Future<Output = std::result::Result<(), std::io::Error>> + Send,
+{
+    let Some(recorded) = wait_for_watch_operation(context, signals, baseline).await? else {
+        return Ok(Admission::Stop);
+    };
+    recorded.into_diagnostic()?;
+    run_when_caught_up(context, state, signals, None).await
+}
+
+/// Waits for the build lock and runs a cycle over `selected`, or over
+/// everything if that's `None`. Postpones it when another change is already
+/// waiting; the caller then has to put back what it took from the pending set.
+async fn run_when_caught_up<F, G>(
+    context: WatchIterationContext<'_>,
+    state: &mut IterationState,
+    signals: &mut WatchSignals<F, G>,
+    selected: Option<&HashSet<PackageName>>,
+) -> Result<Admission>
+where
+    F: Future<Output = std::result::Result<(), std::io::Error>> + Send,
+    G: Future<Output = std::result::Result<(), std::io::Error>> + Send,
+{
     let cache_dir = resolve_cache_dir(context.session.repo_root().as_ref());
+    admission_probe::lock_wait(context.session);
     let Some(lock) =
         wait_for_watch_operation(context, signals, build_lock::acquire(&cache_dir)).await?
     else {
-        return Ok(WatchControl::Stop);
+        return Ok(Admission::Stop);
     };
     let Some(_build_lock) = lock? else {
-        return Ok(WatchControl::Stop);
+        return Ok(Admission::Stop);
     };
-    let initial_selection = context.selection.as_task_selection();
-    let Some(cancel) = begin_cycle_if_caught_up(context.active_cycle, context.pending) else {
-        // The initial full selection has not run yet, so retry it as a full rescan.
-        context.pending.mark_rescan();
-        return Ok(WatchControl::Continue);
+    let must_finish = state.interrupted.must_finish();
+    let Some(cancel) = begin_cycle_if_caught_up(context.active_cycle, context.pending, must_finish)
+    else {
+        admission_probe::requeue(context.session);
+        return Ok(Admission::Postponed);
     };
-    run_cycle_with_status(
-        context.session,
-        cycle_request(&initial_selection, None, context.config),
-        context.active_cycle,
-        cancel,
-        context.ui,
-        signals,
-    )
-    .await
+    // The cycle covers anything an earlier requeue held back.
+    state.requeued_affected.clear();
+    if must_finish {
+        print_status(
+            "[watch] changes keep interrupting this run; later ones wait until it has finished",
+        );
+    }
+    // Package-only view: the watch affected set comes from per-task input dirty
+    // tracking and dependency expansion, with no root-task input analysis, so
+    // every root task keeps its bypass here.
+    let since_affected = selected.cloned().map(SinceAffected::from_packages);
+    let cycle_selection = context.selection.as_task_selection();
+    let request = cycle_request(&cycle_selection, since_affected.as_ref(), context.config);
+    let Some(report) = run_cycle_with_status(context, request, cancel, signals).await? else {
+        return Ok(Admission::Stop);
+    };
+    state.interrupted.settle(report.unfinished);
+    Ok(Admission::Ran)
 }
 
 async fn wait_for_watch_operation<F, G, O, T>(
@@ -729,87 +802,119 @@ where
             .collect::<HashSet<_>>(),
         None => return Ok(WatchControl::Continue),
     };
-    let graph_before = state.graph_baseline.take();
-
-    if rescan_pending {
-        let cycle_selection = context.selection.as_task_selection();
-        let cache_dir = resolve_cache_dir(context.session.repo_root().as_ref());
-        let Some(lock) =
-            wait_for_watch_operation(context, signals, build_lock::acquire(&cache_dir)).await?
-        else {
-            return Ok(WatchControl::Stop);
-        };
-        let Some(_build_lock) = lock? else {
-            return Ok(WatchControl::Stop);
-        };
-        let Some(cancel) = begin_cycle_if_caught_up(context.active_cycle, context.pending) else {
-            requeue_processed_changes(
-                context.pending,
-                &changed,
-                structural_pending,
-                rescan_pending,
-            );
-            return Ok(WatchControl::Continue);
-        };
-        // The full selection covers anything an earlier requeue held back.
-        state.requeued_affected.clear();
-        return run_cycle_with_status(
-            context.session,
-            cycle_request(&cycle_selection, None, context.config),
-            context.active_cycle,
-            cancel,
-            context.ui,
-            signals,
-        )
-        .await;
+    let batch = DrainedBatch {
+        changed,
+        structural: structural_pending,
+        rescan: rescan_pending,
+        graph_before: state.graph_baseline.take(),
+    };
+    if batch.rescan {
+        run_everything_again(context, state, signals, &batch).await
+    } else {
+        run_affected_packages(context, state, signals, &batch).await
     }
-    let mut affected = affected_packages_for_changes(&context, &changed, graph_before.as_deref());
-    affected.extend(std::mem::take(&mut state.requeued_affected));
-    if affected.is_empty() {
+}
+
+/// The changes that one iteration of the watch loop deals with.
+struct DrainedBatch {
+    changed: HashSet<PathBuf>,
+    structural: bool,
+    rescan: bool,
+    graph_before: Option<Arc<PackageGraph>>,
+}
+
+fn requeue_if_postponed(
+    admission: Admission,
+    pending: &PendingChanges,
+    batch: &DrainedBatch,
+) -> WatchControl {
+    if matches!(admission, Admission::Postponed) {
+        requeue_processed_changes(pending, &batch.changed, batch.structural, batch.rescan);
+    }
+    admission.into_control()
+}
+
+async fn run_everything_again<F, G>(
+    context: WatchIterationContext<'_>,
+    state: &mut IterationState,
+    signals: &mut WatchSignals<F, G>,
+    batch: &DrainedBatch,
+) -> Result<WatchControl>
+where
+    F: Future<Output = std::result::Result<(), std::io::Error>> + Send,
+    G: Future<Output = std::result::Result<(), std::io::Error>> + Send,
+{
+    let baseline = move_dependency_baseline(&context, Recheck::Resolution);
+    let admission = run_full_cycle(context, state, signals, baseline).await?;
+    Ok(requeue_if_postponed(admission, context.pending, batch))
+}
+
+async fn run_affected_packages<F, G>(
+    context: WatchIterationContext<'_>,
+    state: &mut IterationState,
+    signals: &mut WatchSignals<F, G>,
+    batch: &DrainedBatch,
+) -> Result<WatchControl>
+where
+    F: Future<Output = std::result::Result<(), std::io::Error>> + Send,
+    G: Future<Output = std::result::Result<(), std::io::Error>> + Send,
+{
+    let affected =
+        affected_packages_for_changes(&context, &batch.changed, batch.graph_before.as_deref());
+    let Some(affected) = wait_for_watch_operation(context, signals, affected).await? else {
+        return Ok(WatchControl::Stop);
+    };
+    let Some(CycleSelection { affected, selected }) =
+        select_packages(&context, state, affected.into_diagnostic()?)
+    else {
         context.ui.up_to_date();
         return Ok(WatchControl::Continue);
-    }
-    affected =
-        expand_affected_with_dependents(context.session.current_package_graph().as_ref(), affected);
-
+    };
+    let repo_root = context.session.repo_root();
     context
         .ui
-        .change_detected(&affected, &changed, context.session.repo_root().as_ref());
-    // Package-only view: the watch affected set comes from per-task input dirty
-    // tracking and dependency expansion, with no root-task input analysis, so
-    // every root task keeps its bypass here.
-    let since_affected = SinceAffected::from_packages(affected.clone());
-    let cycle_selection = context.selection.as_task_selection();
-    let cache_dir = resolve_cache_dir(context.session.repo_root().as_ref());
-    admission_probe::lock_wait(context.session);
-    let Some(lock) =
-        wait_for_watch_operation(context, signals, build_lock::acquire(&cache_dir)).await?
-    else {
-        return Ok(WatchControl::Stop);
-    };
-    let Some(_build_lock) = lock? else {
-        return Ok(WatchControl::Stop);
-    };
-    let Some(cancel) = begin_cycle_if_caught_up(context.active_cycle, context.pending) else {
-        admission_probe::requeue(context.session);
-        requeue_processed_changes(
-            context.pending,
-            &changed,
-            structural_pending,
-            rescan_pending,
-        );
-        state.requeued_affected = affected;
-        return Ok(WatchControl::Continue);
-    };
-    run_cycle_with_status(
-        context.session,
-        cycle_request(&cycle_selection, Some(&since_affected), context.config),
-        context.active_cycle,
-        cancel,
-        context.ui,
-        signals,
-    )
-    .await
+        .change_detected(&selected, &batch.changed, repo_root.as_ref());
+
+    state.requeued_affected = affected;
+    let admission = run_when_caught_up(context, state, signals, Some(&selected)).await?;
+    Ok(requeue_if_postponed(admission, context.pending, batch))
+}
+
+struct CycleSelection {
+    /// What changes selected, with dependents.
+    affected: HashSet<PackageName>,
+    /// Those, and what an interrupted cycle left.
+    selected: HashSet<PackageName>,
+}
+
+/// The packages the next cycle runs, or `None` if there's nothing to run.
+fn select_packages(
+    context: &WatchIterationContext<'_>,
+    state: &mut IterationState,
+    affected: AffectedPackages,
+) -> Option<CycleSelection> {
+    let run = context.session.run_context();
+    let with_dependents = |packages| expand_affected_with_dependents(&run.package_graph, packages);
+    let edited = with_dependents(affected.edited.clone());
+    // A change can remove the last package or task that one of the requests
+    // matched. A cycle would only report that, and end watch.
+    let can_run = LazyCell::new(|| {
+        let selection = context.selection.as_task_selection();
+        all_requests_match(&run.task_graph, &selection, &run.pruned).unwrap_or(true)
+    });
+    let left_over = state.interrupted.left_over(&edited, |id| {
+        *can_run && run.task_graph.task_node(id).is_some()
+    });
+    let mut affected = affected.all();
+    affected.extend(std::mem::take(&mut state.requeued_affected));
+    if affected.is_empty() && left_over.is_empty() {
+        return None;
+    }
+    let affected = with_dependents(affected);
+    Some(CycleSelection {
+        selected: &affected | &left_over,
+        affected,
+    })
 }
 
 async fn wait_for_pending_or_shutdown<F, G>(
@@ -837,25 +942,44 @@ where
     Ok(true)
 }
 
+/// The packages a batch of changes dirtied, without their dependents.
+struct AffectedPackages {
+    /// By a file or a dependency of their own.
+    edited: HashSet<PackageName>,
+    /// By an input outside the package, which may be another task's output.
+    by_outside_file: HashSet<PackageName>,
+}
+
+impl AffectedPackages {
+    fn all(self) -> HashSet<PackageName> {
+        &self.edited | &self.by_outside_file
+    }
+}
+
 /// Returns the packages a batch of changes dirties.
 ///
 /// Only real changes to a task's declared inputs (verified by size/mtime, then
 /// content hash) — or new files matching a task's input globs — dirty a package.
 /// Cache outputs, restore staging dirs, and touch-only events are ignored, which
-/// is what breaks the watch rebuild loop (#161). A `yarn.lock` edit adds the
-/// packages whose resolved dependencies changed. After a structural rebuild,
+/// is what breaks the watch rebuild loop (#161). A `yarn.lock` or manifest edit
+/// adds the packages whose dependencies changed. After a structural rebuild,
 /// `graph_before` is the graph it replaced: packages whose edges changed are
 /// added too, since a root `resolutions` edit rewires them without touching
-/// any task input.
-fn affected_packages_for_changes(
+/// any task input. An input outside the package, or a manifest edit that leaves
+/// the edges alone, only counts if a requested task is affected.
+async fn affected_packages_for_changes(
     context: &WatchIterationContext<'_>,
     changed: &HashSet<PathBuf>,
     graph_before: Option<&PackageGraph>,
-) -> HashSet<PackageName> {
-    let mut affected = dirty_packages_for_changes(&context.session.task_watch_registry(), changed);
-    affected.extend(rewired_packages(context, graph_before));
-    affected.extend(lockfile_affected_packages(context, changed));
-    affected
+) -> std::result::Result<AffectedPackages, WatcherError> {
+    let dirty = dirty_packages_for_changes(&context.session.task_watch_registry(), changed);
+    let mut edited = dirty.by_own_file;
+    edited.extend(rewired_packages(context, graph_before));
+    edited.extend(dependency_recheck(context, changed, graph_before).await?);
+    Ok(AffectedPackages {
+        edited,
+        by_outside_file: unless_unrequested(context, dirty.by_outside_file),
+    })
 }
 
 /// Packages whose direct workspace edges differ from `graph_before`.
@@ -871,27 +995,102 @@ fn rewired_packages(
         .unwrap_or_default()
 }
 
-/// Packages whose resolved dependencies changed when `yarn.lock` or the root
-/// manifest (its `resolutions`) is in `changed`; also moves the lockfile
-/// baseline forward.
-fn lockfile_affected_packages(
+/// Packages whose dependency pairs an edit to `yarn.lock` or a manifest
+/// changed.
+async fn dependency_recheck(
     context: &WatchIterationContext<'_>,
     changed: &HashSet<PathBuf>,
-) -> HashSet<PackageName> {
-    // A poisoned lock only means an earlier holder panicked. Its baseline may
-    // be stale, which can over-report affected packages once; it is rebuilt
-    // below either way.
-    let mut lockfile_state = context
-        .lockfile_state
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if !lockfile_state.needs_recheck(changed) {
-        return HashSet::new();
-    }
-    let workspace_root = context.session.repo_root();
-    let packages = context.session.current_package_nodes();
+    graph_before: Option<&PackageGraph>,
+) -> std::result::Result<HashSet<PackageName>, WatcherError> {
     let package_graph = context.session.current_package_graph();
-    lockfile_state.advance(&packages, package_graph.as_ref(), workspace_root.as_ref())
+    // The graphs also show a package whose directory came or went as a whole.
+    let members_changed = context.watcher_handle.has_member_manifest(changed)
+        || graph_before.is_some_and(|before| locations(before) != locations(&package_graph));
+    let recheck = lock_lockfile_state(context.lockfile_state).recheck_for(changed, members_changed);
+    let Some(recheck) = recheck else {
+        return Ok(HashSet::new());
+    };
+    let packages = move_dependency_baseline(context, recheck).await?;
+    // A cycle for a root without a name can only run root tasks.
+    if recheck == Recheck::Manifests || packages.iter().all(PackageName::is_root) {
+        Ok(unless_unrequested(context, packages))
+    } else {
+        Ok(packages)
+    }
+}
+
+/// `packages`, or none of them if no requested task is in them or in their
+/// dependents. A cycle for those would have nothing to do, and ends watch if the
+/// request is a glob.
+fn unless_unrequested(
+    context: &WatchIterationContext<'_>,
+    mut packages: HashSet<PackageName>,
+) -> HashSet<PackageName> {
+    // Most saves have nothing to check, and the check goes through every task.
+    if packages.is_empty() {
+        return packages;
+    }
+    let run = context.session.run_context();
+    // The dependents don't include `//root`, which isn't in the package graph.
+    let mut affected =
+        &packages | &expand_affected_with_dependents(&run.package_graph, packages.clone());
+    // Root tasks go by that name even if the root package has one of its own.
+    let root_package = run.package_graph.root_package();
+    if root_package.is_some_and(|root| packages.contains(root)) {
+        affected.insert(ROOT_PACKAGE_NAME.into());
+    }
+    // The first cycle already failed if the request doesn't parse.
+    let is_requested = selects_requested_task(
+        &run.task_graph,
+        &context.selection.as_task_selection(),
+        &affected,
+    )
+    .unwrap_or(true);
+    packages.retain(|_| is_requested);
+    packages
+}
+
+/// Compares every package's dependency pairs with the baseline, then moves the
+/// baseline forward.
+///
+/// Runs off the watch loop because it reads every package's manifest. The loop
+/// waits for the result, so an edit that arrives meanwhile is only compared
+/// afterwards, against the newer baseline.
+async fn move_dependency_baseline(
+    context: &WatchIterationContext<'_>,
+    recheck: Recheck,
+) -> std::result::Result<HashSet<PackageName>, WatcherError> {
+    let state = Arc::clone(context.lockfile_state);
+    let package_graph = context.session.current_package_graph();
+    let packages = context.session.current_package_nodes();
+    let workspace_root = context.session.repo_root();
+    context
+        .watcher_handle
+        .run_tracked_blocking(move || {
+            lock_lockfile_state(&state).advance(
+                recheck,
+                &packages,
+                &package_graph,
+                workspace_root.as_ref(),
+            )
+        })
+        .await
+}
+
+/// A poisoned lock only means an earlier holder panicked. Its baseline may be
+/// stale, which can over-report affected packages once.
+fn lock_lockfile_state(state: &Mutex<LockfileWatchState>) -> MutexGuard<'_, LockfileWatchState> {
+    state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn locations(graph: &PackageGraph) -> HashSet<(&PackageName, &Path)> {
+    graph
+        .as_graph()
+        .node_weights()
+        .map(|package| (&package.name, package.path.as_path()))
+        .collect()
 }
 
 /// Returns packages present in both graphs whose direct workspace
@@ -996,7 +1195,7 @@ fn apply_watch_batch(
         // Cancel the active cycle directly. This ensures the change is NOT lost
         // even if Notify permit semantics would have dropped it. Notify remains
         // only a wake hint; pending state is the source of truth.
-        active_cycle.cancel_if_active();
+        active_cycle.cancel_for_changes();
         wake.notify_one();
     }
 }
@@ -1004,6 +1203,22 @@ fn apply_watch_batch(
 enum WatchControl {
     Continue,
     Stop,
+}
+
+/// What became of a cycle that was about to start.
+enum Admission {
+    Ran,
+    Postponed,
+    Stop,
+}
+
+impl Admission {
+    fn into_control(self) -> WatchControl {
+        match self {
+            Self::Ran | Self::Postponed => WatchControl::Continue,
+            Self::Stop => WatchControl::Stop,
+        }
+    }
 }
 
 enum RecoveryOutcome {
@@ -1035,18 +1250,23 @@ struct CycleRequest<'a> {
     worker_subtasks: bool,
 }
 
+/// Runs a cycle and reports how it ended, or `None` on shutdown.
 async fn run_cycle_with_status<F, G>(
-    session: &WatchSession,
+    context: WatchIterationContext<'_>,
     request: CycleRequest<'_>,
-    active_cycle: &ActiveCycle,
     cancel: CancellationToken,
-    ui: &WatchUi,
     signals: &mut WatchSignals<F, G>,
-) -> Result<WatchControl>
+) -> Result<Option<CycleReport>>
 where
     F: Future<Output = std::result::Result<(), std::io::Error>> + Send,
     G: Future<Output = std::result::Result<(), std::io::Error>> + Send,
 {
+    let WatchIterationContext {
+        session,
+        active_cycle,
+        ui,
+        ..
+    } = context;
     ui.cycle_started()?;
 
     let cycle = session.run_cycle(
@@ -1074,18 +1294,17 @@ where
             let result = cycle.await;
             active_cycle.clear();
             shutdown_watch(session, ui, signals).await;
-            let outcome = result?;
-            ui.cycle_finished(outcome, started_at.elapsed());
-            return Ok(WatchControl::Stop);
+            ui.cycle_finished(result?.outcome, started_at.elapsed());
+            return Ok(None);
         }
     };
 
     // Clear active cycle on completion.
     active_cycle.clear();
 
-    let outcome = result?;
-    ui.cycle_finished(outcome, started_at.elapsed());
-    Ok(WatchControl::Continue)
+    let report = result?;
+    ui.cycle_finished(report.outcome, started_at.elapsed());
+    Ok(Some(report))
 }
 
 async fn shutdown_watch<F, G>(
@@ -1250,7 +1469,7 @@ mod tests {
         let pending = PendingChanges::new();
         let active_cycle = ActiveCycle::new();
 
-        let cancel = begin_cycle_if_caught_up(&active_cycle, &pending)
+        let cancel = begin_cycle_if_caught_up(&active_cycle, &pending, false)
             .expect("caught-up watcher can begin cycle");
         assert_eq!(
             (active_cycle.cancel_if_active(), cancel.is_cancelled()),
@@ -1260,11 +1479,36 @@ mod tests {
         pending.mark_rescan();
         assert_eq!(
             (
-                begin_cycle_if_caught_up(&active_cycle, &pending).is_none(),
+                begin_cycle_if_caught_up(&active_cycle, &pending, false).is_none(),
                 active_cycle.is_active()
             ),
             (true, false)
         );
+    }
+
+    /// Also if the change lands as soon as the cycle is registered.
+    #[test]
+    fn only_a_failed_watcher_cancels_a_cycle_that_has_to_finish() {
+        let pending = PendingChanges::new();
+        let active_cycle = ActiveCycle::new();
+        let apply = |batch| apply_watch_batch(batch, &pending, &Notify::new(), &active_cycle);
+        let cancel = begin_cycle_if_caught_up(&active_cycle, &pending, true)
+            .expect("caught-up watcher can begin cycle");
+
+        apply(WatchBatch {
+            changed_paths: HashSet::from([PathBuf::from("/repo/pkg/src/lib.rs")]),
+            ..WatchBatch::default()
+        });
+        assert_eq!(
+            (cancel.is_cancelled(), pending.has_changes()),
+            (false, true)
+        );
+
+        apply(WatchBatch {
+            failure: Some("backend invalidated its watch".to_string()),
+            ..WatchBatch::default()
+        });
+        assert!(cancel.is_cancelled());
     }
 
     #[test]
@@ -1687,7 +1931,7 @@ mod tests {
     fn active_cycle_cancel_if_active_cancels_set_token() {
         let active = ActiveCycle::new();
         let token = CancellationToken::new();
-        active.set(token.clone());
+        active.set(token.clone(), false);
         assert!(!token.is_cancelled());
         active.cancel_if_active();
         assert!(token.is_cancelled());
@@ -1706,7 +1950,7 @@ mod tests {
     fn active_cycle_clear_removes_token() {
         let active = ActiveCycle::new();
         let token = CancellationToken::new();
-        active.set(token.clone());
+        active.set(token.clone(), false);
         active.clear();
         // Cancel no longer does anything
         active.cancel_if_active();
@@ -1720,6 +1964,29 @@ mod driver_e2e_support;
 #[cfg(test)]
 #[path = "driver_e2e_tests.rs"]
 mod driver_e2e_tests;
+
+// These workspaces have a shell script for a worker, and one a symlink too.
+#[cfg(test)]
+#[cfg(unix)]
+#[path = "driver_e2e_failed_tests.rs"]
+mod driver_e2e_failed_tests;
+#[cfg(test)]
+#[cfg(unix)]
+#[path = "driver_e2e_interrupted_tests.rs"]
+mod driver_e2e_interrupted_tests;
+#[cfg(test)]
+#[cfg(unix)]
+#[path = "driver_e2e_logged_workspace.rs"]
+mod driver_e2e_logged_workspace;
+#[cfg(test)]
+#[cfg(unix)]
+#[path = "driver_e2e_manifest_tests.rs"]
+mod driver_e2e_manifest_tests;
+
+#[cfg(test)]
+#[cfg(unix)]
+#[path = "driver_e2e_unrequested_tests.rs"]
+mod driver_e2e_unrequested_tests;
 
 #[cfg(test)]
 #[path = "driver_rescan_e2e_tests.rs"]

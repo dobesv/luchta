@@ -1,6 +1,6 @@
 use super::*;
 use crate::watch::session::WatchSession;
-use crate::watch::watcher::{WatchBatch, WatcherHandle};
+use crate::watch::watcher::{spawn_watcher, WatchBatch, WatcherHandle, DEFAULT_DEBOUNCE_MS};
 use luchta_workspace::PackageNode;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -449,7 +449,46 @@ pub(super) struct E2eHarness {
     session: Arc<WatchSession>,
     changes_tx: mpsc::Sender<WatchBatch>,
     shutdown_tx: Option<tokio::sync::oneshot::Sender<()>>,
-    handle: Option<tokio::task::JoinHandle<()>>,
+    handle: Option<tokio::task::JoinHandle<miette::Result<()>>>,
+}
+
+/// What `luchta watch` is asked to run. By default the literal task `build`.
+#[derive(Clone, Copy)]
+pub(super) struct WatchArgs {
+    /// One task, or several with spaces between them.
+    pub(super) task: &'static str,
+    /// `-p`
+    pub(super) package: Option<&'static str>,
+    /// `-T`
+    pub(super) top_level: bool,
+    /// `--continue`
+    pub(super) continue_on_failure: bool,
+}
+
+impl Default for WatchArgs {
+    fn default() -> Self {
+        Self {
+            task: "build",
+            package: None,
+            top_level: false,
+            continue_on_failure: false,
+        }
+    }
+}
+
+/// Writes a workspace into a temporary directory and loads it.
+async fn load_workspace(
+    writer: fn(&std::path::Path),
+    max_weight_override: Option<u32>,
+) -> (tempfile::TempDir, Arc<WatchSession>) {
+    let temp_dir = tempfile::tempdir().expect("create temp dir");
+    let workspace_root = temp_dir.path().canonicalize().expect("canonicalize");
+    writer(&workspace_root);
+    let session = WatchSession::new(&workspace_root, max_weight_override)
+        .await
+        .expect("create watch session")
+        .expect("session should not be None");
+    (temp_dir, Arc::new(session))
 }
 
 pub(super) enum PackageMutation<'a> {
@@ -516,19 +555,48 @@ impl E2eHarness {
         edit: fn(&std::path::Path),
         max_weight_override: Option<u32>,
     ) -> Self {
-        let temp_dir = tempfile::tempdir().expect("create temp dir");
-        let workspace_root = temp_dir.path().canonicalize().expect("canonicalize");
-        writer(&workspace_root);
+        let (temp_dir, session) = load_workspace(writer, max_weight_override).await;
+        edit(session.repo_root().as_ref());
+        Self::watch_batches(temp_dir, session, WatchArgs::default())
+    }
 
-        let session = Arc::new(
-            WatchSession::new(&workspace_root, max_weight_override)
-                .await
-                .expect("create watch session")
-                .expect("session should not be None"),
-        );
-        edit(&workspace_root);
-        let watcher_handle = WatcherHandle::noop();
+    pub(super) async fn start_with_args(writer: fn(&std::path::Path), args: WatchArgs) -> Self {
+        let (temp_dir, session) = load_workspace(writer, None).await;
+        Self::watch_batches(temp_dir, session, args)
+    }
+
+    /// Takes the changes from the test instead of a watcher.
+    fn watch_batches(
+        temp_dir: tempfile::TempDir,
+        session: Arc<WatchSession>,
+        args: WatchArgs,
+    ) -> Self {
         let (changes_tx, changes_rx) = mpsc::channel(32);
+        let watcher = (WatcherHandle::noop(), changes_rx);
+        Self::watch(temp_dir, session, watcher, changes_tx, args)
+    }
+
+    /// Watches the files for real instead of taking batches from the test.
+    /// Whatever the tasks write has to be git-ignored, or it cancels their
+    /// own cycle.
+    pub(super) async fn start_live(writer: fn(&std::path::Path), args: WatchArgs) -> Self {
+        let (temp_dir, session) = load_workspace(writer, None).await;
+        let packages = session.current_package_nodes();
+        let watcher = spawn_watcher(session.repo_root().as_ref(), &packages, DEFAULT_DEBOUNCE_MS)
+            .await
+            .expect("spawn watcher");
+        let (unused_tx, _) = mpsc::channel(1);
+        Self::watch(temp_dir, session, watcher, unused_tx, args)
+    }
+
+    fn watch(
+        temp_dir: tempfile::TempDir,
+        session: Arc<WatchSession>,
+        (watcher_handle, changes_rx): (WatcherHandle, mpsc::Receiver<WatchBatch>),
+        changes_tx: mpsc::Sender<WatchBatch>,
+        args: WatchArgs,
+    ) -> Self {
+        let workspace_root = temp_dir.path().canonicalize().expect("canonicalize");
         let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
 
         let task_session = Arc::clone(&session);
@@ -545,13 +613,13 @@ impl E2eHarness {
                     watcher_handle,
                     changes_rx,
                     selection: OwnedSelection {
-                        requested_tasks: vec!["build".to_string()],
-                        packages: vec![],
-                        top_level: false,
+                        requested_tasks: args.task.split(' ').map(str::to_string).collect(),
+                        packages: args.package.map(str::to_string).into_iter().collect(),
+                        top_level: args.top_level,
                     },
                     config: WatchRunConfig {
                         output: OutputMode::Default,
-                        continue_on_failure: false,
+                        continue_on_failure: args.continue_on_failure,
                         no_cache: false,
                         memory_pressure_enabled: true,
                         worker_subtasks: true,
@@ -562,7 +630,6 @@ impl E2eHarness {
                 force_shutdown,
             )
             .await
-            .expect("watch loop");
         });
 
         Self {
@@ -613,6 +680,16 @@ impl E2eHarness {
             .expect("send watch batch");
     }
 
+    pub(super) async fn send_watcher_failure(&self) {
+        self.changes_tx
+            .send(WatchBatch {
+                failure: Some("backend invalidated its watch".to_string()),
+                ..WatchBatch::default()
+            })
+            .await
+            .expect("send failure batch");
+    }
+
     pub(super) async fn send_rescan(&self) {
         self.changes_tx
             .send(WatchBatch {
@@ -650,15 +727,17 @@ impl E2eHarness {
         .await;
     }
 
-    pub(super) async fn wait_for_api_input_watch_registration(&self) {
-        let task_id = luchta_types::TaskId::new("api", "build");
-        let relative_input_path = Path::new("packages/api/src/lib.rs");
+    /// Waits until the run of `package`'s `build` that read the current contents
+    /// of `file` has ended.
+    pub(super) async fn wait_for_input_watch_registration(&self, package: &str, file: &str) {
+        let task_id = luchta_types::TaskId::new(package, "build");
+        let relative_input_path = &Path::new("packages").join(package).join(file);
         let expected_hash =
             luchta_cache::blake3_file(&self.workspace_root.join(relative_input_path))
-                .expect("hash api input before watch registration");
+                .expect("hash input before watch registration");
         self.wait_until(
             Duration::from_secs(10),
-            || "timed out waiting for failed api watch registration".to_string(),
+            || format!("timed out waiting for {task_id} to register its inputs"),
             || {
                 self.session
                     .task_watch_registry()
@@ -667,7 +746,10 @@ impl E2eHarness {
                     .get(&task_id)
                     .is_some_and(|state| {
                         state.inputs.iter().any(|(path, fingerprint)| {
-                            path.ends_with(relative_input_path) && fingerprint.hash == expected_hash
+                            path.ends_with(relative_input_path)
+                                && fingerprint
+                                    .as_ref()
+                                    .is_some_and(|f| f.hash == expected_hash)
                         })
                     })
             },
@@ -734,9 +816,24 @@ impl E2eHarness {
         probe_count(&self.session.probe.requeues)
     }
 
+    pub(super) fn cancellation_count(&self) -> u64 {
+        probe_count(&self.session.probe.cancellations)
+    }
+
+    /// Waits for a cycle to be cancelled after `cancellation_count` returned
+    /// `before`, so that a test only lets a held task finish after that.
+    pub(super) async fn wait_for_cancellation_after(&self, before: u64) {
+        self.wait_until(
+            Duration::from_secs(15),
+            || "timed out waiting for the cycle to be cancelled".to_string(),
+            || self.cancellation_count() > before,
+        )
+        .await;
+    }
+
     /// Holds the build lock so the driver's next cycle stops just before
     /// admission. Pass the result to [`Self::requeue_parked_cycle`] after
-    /// sending the batch that should be requeued.
+    /// sending the batch whose cycle should be postponed.
     pub(super) async fn park_next_cycle(&self) -> ParkedCycle {
         let cache_dir = luchta_cache::resolve_cache_dir(&self.workspace_root);
         let build_lock = crate::build_lock::acquire(&cache_dir)
@@ -754,7 +851,7 @@ impl E2eHarness {
     /// Waits until the driver has drained its batch and is blocked on the
     /// build lock, lands an unrelated change in the pending set, then
     /// releases the lock. `begin_cycle_if_caught_up` sees the pending change
-    /// and must requeue; this asserts that it did, exactly once.
+    /// and must postpone the cycle; this asserts that it did, exactly once.
     pub(super) async fn requeue_parked_cycle(&self, parked: ParkedCycle) {
         let probe = &self.session.probe;
         self.wait_until(
@@ -826,14 +923,16 @@ impl E2eHarness {
     /// Rewrites `packages/app/package.json` in place (no rename) and sends the
     /// batch the watcher would classify for that edit.
     pub(super) async fn edit_app_manifest_in_place(&self, dependencies: &str) {
-        let manifest = self.workspace_root.join("packages/app/package.json");
-        std::fs::write(
-            &manifest,
-            format!(
-                r#"{{"name": "app", "version": "1.0.0", "dependencies": {dependencies}, "scripts": {{"build": "echo build"}}}}"#
-            ),
-        )
-        .expect("rewrite app package.json");
+        let contents = format!(
+            r#"{{"name": "app", "version": "1.0.0", "dependencies": {dependencies}, "scripts": {{"build": "echo build"}}}}"#
+        );
+        self.edit_manifest_in_place("packages/app/package.json", &contents)
+            .await;
+    }
+
+    pub(super) async fn edit_manifest_in_place(&self, manifest: &str, contents: &str) {
+        let manifest = self.workspace_root.join(manifest);
+        std::fs::write(&manifest, contents).expect("rewrite manifest");
         let batch = crate::watch::watcher::data_edit_batch_for_test(
             &self.workspace_root,
             &self.session.current_package_nodes(),
@@ -1018,12 +1117,31 @@ impl E2eHarness {
         std::fs::write(self.workspace_root.join(".release-1"), "").expect("release first cycle");
     }
 
+    /// Asks watch to stop, as Ctrl-C does. A task that's running still finishes.
+    pub(super) fn request_shutdown(&mut self) {
+        if let Some(shutdown) = self.shutdown_tx.take() {
+            let _ = shutdown.send(());
+        }
+    }
+
     pub(super) async fn shutdown(mut self) {
-        let _ = self.shutdown_tx.take().expect("shutdown tx").send(());
+        self.request_shutdown();
+        self.watch_result().await.expect("watch loop");
+    }
+
+    /// Waits for watch to end by itself, and returns why it did.
+    pub(super) async fn wait_for_error(mut self) -> String {
+        self.watch_result()
+            .await
+            .expect_err("watch ended")
+            .to_string()
+    }
+
+    async fn watch_result(&mut self) -> miette::Result<()> {
         timeout(TEST_TIMEOUT, self.handle.take().expect("watch handle"))
             .await
             .expect("watch loop timeout")
-            .expect("watch loop join");
+            .expect("watch loop join")
     }
 }
 

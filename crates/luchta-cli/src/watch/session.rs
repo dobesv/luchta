@@ -10,7 +10,7 @@ use arc_swap::ArcSwap;
 use miette::Result;
 use tokio_util::sync::CancellationToken;
 
-use crate::run::{run_cycle, CycleOutcome, RunContext, RunCycleParams};
+use crate::run::{run_cycle, CycleReport, RunContext, RunCycleParams};
 use crate::watch::registry::{retain_task_watch_registry_task_ids, TaskWatchRegistry};
 use luchta_engine::{PackageResolveInfo, ResolveMode, TaskGraph, WorkerManager};
 use luchta_types::TaskName;
@@ -41,6 +41,8 @@ pub(crate) struct AdmissionProbe {
     pub(crate) lock_waits: AtomicU64,
     /// Times a pending change arrived while the driver waited on an operation.
     pub(crate) changes_while_waiting: AtomicU64,
+    /// Times a change cancelled a running cycle.
+    pub(crate) cancellations: AtomicU64,
     /// Times `begin_cycle_if_caught_up` turned a cycle away and requeued it.
     pub(crate) requeues: AtomicU64,
 }
@@ -49,6 +51,9 @@ pub(crate) struct AdmissionProbe {
 /// `WatchSession`'s impl because they only touch the test probe.
 pub(crate) mod admission_probe {
     use super::WatchSession;
+    use std::future::Future;
+    use tokio_util::sync::CancellationToken;
+
     #[cfg(test)]
     use std::sync::atomic::Ordering;
 
@@ -67,6 +72,27 @@ pub(crate) mod admission_probe {
             .probe
             .changes_while_waiting
             .fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Runs `cycle`, counting it if it's cancelled.
+    #[cfg_attr(not(test), allow(unused_variables))]
+    pub(crate) async fn count_cancellation<T>(
+        session: &WatchSession,
+        cancel: CancellationToken,
+        cycle: impl Future<Output = T>,
+    ) -> T {
+        #[cfg(test)]
+        {
+            tokio::pin!(cycle);
+            tokio::select! {
+                result = &mut cycle => return result,
+                () = cancel.cancelled() => {}
+            }
+            session.probe.cancellations.fetch_add(1, Ordering::AcqRel);
+            cycle.await
+        }
+        #[cfg(not(test))]
+        cycle.await
     }
 
     /// Cycle admission was refused and the batch requeued.
@@ -104,7 +130,7 @@ impl WatchSession {
         }))
     }
 
-    fn run_context(&self) -> Arc<RunContext> {
+    pub(crate) fn run_context(&self) -> Arc<RunContext> {
         self.run.load_full()
     }
 
@@ -226,12 +252,17 @@ impl WatchSession {
         &self,
         params: RunCycleParams<'_>,
         cancel: CancellationToken,
-    ) -> Result<CycleOutcome> {
+    ) -> Result<CycleReport> {
         let run = self.run_context();
-        let (outcome, _was_interrupted) = run_cycle(&run, params, cancel).await?;
+        let report = admission_probe::count_cancellation(
+            self,
+            cancel.clone(),
+            run_cycle(&run, params, cancel),
+        )
+        .await?;
         #[cfg(test)]
         self.completed_cycles.fetch_add(1, Ordering::Release);
-        Ok(outcome)
+        Ok(report)
     }
 
     /// Gracefully shut down worker manager.

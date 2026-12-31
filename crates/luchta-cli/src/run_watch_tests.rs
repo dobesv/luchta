@@ -239,6 +239,7 @@ impl WatchTestHarness {
             )
             .await
             .expect("watch cycle result")
+            .outcome
     }
 }
 
@@ -319,7 +320,8 @@ async fn watch_session_reuses_worker_manager_across_two_real_cycles() {
             CancellationToken::new(),
         )
         .await
-        .expect("first cycle succeeds");
+        .expect("first cycle succeeds")
+        .outcome;
     assert_eq!(outcome1, CycleOutcome::Success);
 
     let outcome2 = session
@@ -336,7 +338,8 @@ async fn watch_session_reuses_worker_manager_across_two_real_cycles() {
             CancellationToken::new(),
         )
         .await
-        .expect("second cycle succeeds");
+        .expect("second cycle succeeds")
+        .outcome;
     assert_eq!(outcome2, CycleOutcome::Success);
 
     let h2 = session.worker_manager_handle();
