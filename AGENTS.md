@@ -111,7 +111,7 @@ are runtime essentials, Cargo/nextest metadata, rustup's toolchain selection
 dynamic-loader or coverage settings, or the explicit `LUCHTA_TEST_RCLONE` opt-in.
 Keeping `CARGO_HOME` ensures offline metadata uses the outer build's cache.
 The rustup variables matter because some CLI tests build worker binaries with
-`escargot`: without them the `rustc`
+a nested `cargo build`: without them the `rustc`
 proxy obeys a `rust-toolchain.toml` shipped inside a dependency's registry
 source (the `pnp` crate pins an older release) and the build fails on CI. When a test suite needs
 a new ambient customization, add its exact variable to both wrapper scripts'
@@ -126,20 +126,17 @@ any environment variable whose name contains `-`, so a runtime
 since Rust 1.100 changed Cargo's build-dir layout that search fails too. For a
 binary in the test's own package, use the compile-time
 `env!("CARGO_BIN_EXE_<name>")`; for another package's binary, build it with
-`escargot` (see `yarn_worker_bin()` in `crates/luchta-cli/tests/common/mod.rs`).
+`luchta_test_support::cargo_build_bin` (see `yarn_worker_bin()` in
+`crates/luchta-cli/tests/common/mod.rs`). The package and binary must share a name.
 To reproduce the CI layout on an older toolchain, set
 `CARGO_BUILD_BUILD_DIR` to a directory outside the target dir.
 
-`escargot` 1.0.1 (`CommandMessages` in `src/msg.rs`, called by
-`CargoBuild::run`) pipes both `stdout` and `stderr` of its nested
-`cargo build --message-format=json` and reads `stderr` only after `stdout` hits
-EOF and `child.wait()` returns non-zero. If a `luchta-cli` test hangs in
-`build_bin`, `build_worker_bin`, `yarn_worker_bin`, or `bash_worker_bin`, check
-whether the test thread is blocked in `anon_pipe_read` while the nested `cargo`
-is blocked in `anon_pipe_write` (each on a different pipe). In a stalled run,
-both streams were under the usual 64 KB pipe size (~36 KB stdout, ~10 KB stderr
-manifest warnings); inferred (not confirmed): Linux may shrink new pipes under
-load when `pipe-user-pages-soft` is exhausted.
+Use that helper rather than running `cargo` with both `stdout` and `stderr`
+piped yourself. Both pipes must be drained at the same time (as
+`Command::output()` does): a parent that reads one to EOF first deadlocks once
+the child fills the other. Linux can give new pipes much less than the usual
+64 KB when the user's pipe quota (`pipe-user-pages-soft`) is used up, so
+modest output is enough on a loaded machine.
 
 ### Code quality gate
 

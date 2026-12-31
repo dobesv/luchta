@@ -17,46 +17,37 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use assert_fs::prelude::*;
+use luchta_test_support::cargo_build_bin;
 use predicates::prelude::*;
 
 const CONCURRENCY_GATE_MAX_ATTEMPTS: usize = 500;
 const CONCURRENCY_GATE_POLL_SECONDS: f64 = 0.01;
 
 //------------------------------------------------------------------------------
-// Binary helpers (build via escargot)
+// Binary helpers (built on demand)
 //------------------------------------------------------------------------------
-
-fn build_worker_bin(name: &str) -> std::path::PathBuf {
-    escargot::CargoBuild::new()
-        .bin(name)
-        .package(name)
-        .run()
-        .unwrap_or_else(|e| panic!("build {name}: {e}"))
-        .path()
-        .to_path_buf()
-}
 
 fn yarn_filter_bin() -> std::path::PathBuf {
     static BIN: OnceLock<std::path::PathBuf> = OnceLock::new();
-    BIN.get_or_init(|| build_worker_bin("luchta-yarn-filter"))
+    BIN.get_or_init(|| cargo_build_bin("luchta-yarn-filter"))
         .clone()
 }
 
 fn file_exists_filter_bin() -> std::path::PathBuf {
     static BIN: OnceLock<std::path::PathBuf> = OnceLock::new();
-    BIN.get_or_init(|| build_worker_bin("luchta-file-exists-filter"))
+    BIN.get_or_init(|| cargo_build_bin("luchta-file-exists-filter"))
         .clone()
 }
 
 fn command_filter_bin() -> std::path::PathBuf {
     static BIN: OnceLock<std::path::PathBuf> = OnceLock::new();
-    BIN.get_or_init(|| build_worker_bin("luchta-command-filter"))
+    BIN.get_or_init(|| cargo_build_bin("luchta-command-filter"))
         .clone()
 }
 
 fn lazy_worker_bin() -> std::path::PathBuf {
     static BIN: OnceLock<std::path::PathBuf> = OnceLock::new();
-    BIN.get_or_init(|| build_worker_bin("luchta-lazy-worker"))
+    BIN.get_or_init(|| cargo_build_bin("luchta-lazy-worker"))
         .clone()
 }
 

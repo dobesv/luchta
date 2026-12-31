@@ -9,12 +9,13 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use assert_cmd::cargo::cargo_bin;
 use assert_fs::prelude::*;
 mod common;
+
+use common::{bash_worker_bin, yarn_worker_bin};
 
 use predicates::prelude::*;
 
@@ -86,31 +87,6 @@ fn write_config(temp: &assert_fs::TempDir, json: &str) {
         "luchta-config.sh",
         &format!("#!/bin/sh\necho '{json}'\n"),
     );
-}
-
-/// Builds a worker binary by name and returns its absolute path.
-fn build_worker_bin(name: &str) -> std::path::PathBuf {
-    escargot::CargoBuild::new()
-        .bin(name)
-        .package(name)
-        .run()
-        .unwrap_or_else(|e| panic!("build {name}: {e}"))
-        .path()
-        .to_path_buf()
-}
-
-/// Absolute path to built `luchta-yarn-worker` binary.
-fn yarn_worker_bin() -> std::path::PathBuf {
-    static BIN: OnceLock<std::path::PathBuf> = OnceLock::new();
-    BIN.get_or_init(|| build_worker_bin("luchta-yarn-worker"))
-        .clone()
-}
-
-/// Absolute path to built `luchta-bash-worker` binary.
-fn bash_worker_bin() -> std::path::PathBuf {
-    static BIN: OnceLock<std::path::PathBuf> = OnceLock::new();
-    BIN.get_or_init(|| build_worker_bin("luchta-bash-worker"))
-        .clone()
 }
 
 /// Empty marker file the worker scripts append to.

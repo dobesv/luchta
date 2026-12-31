@@ -19,7 +19,7 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use assert_fs::prelude::*;
-use luchta_test_support::require_nextest;
+use luchta_test_support::{cargo_build_bin, require_nextest};
 use luchta_worker::shell_single_quote;
 use serde_json::Value;
 
@@ -60,24 +60,14 @@ const RELOAD_FILE: &str = "reload.txt";
 const TO_WATCHER_LOG: &str = "to-watcher.log";
 const WATCHER_LOG: &str = "watcher.log";
 
-fn build_bin(name: &str) -> PathBuf {
-    escargot::CargoBuild::new()
-        .bin(name)
-        .package(name)
-        .run()
-        .unwrap_or_else(|e| panic!("build {name}: {e}"))
-        .path()
-        .to_path_buf()
-}
-
 fn lazy_worker_bin() -> &'static Path {
     static BIN: OnceLock<PathBuf> = OnceLock::new();
-    BIN.get_or_init(|| build_bin("luchta-lazy-worker"))
+    BIN.get_or_init(|| cargo_build_bin("luchta-lazy-worker"))
 }
 
 fn watcher_bin() -> &'static Path {
     static BIN: OnceLock<PathBuf> = OnceLock::new();
-    BIN.get_or_init(|| build_bin("luchta-worker-watcher"))
+    BIN.get_or_init(|| cargo_build_bin("luchta-worker-watcher"))
 }
 
 /// Shell-quotes a path for the worker command line, which luchta runs

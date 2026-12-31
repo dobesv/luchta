@@ -1,5 +1,8 @@
+mod build_bin;
 pub mod stdin_open;
 pub mod subtasks;
+
+pub use build_bin::cargo_build_bin;
 
 /// Assert the current test runs under `cargo nextest`, panicking with guidance
 /// otherwise. For tests that mutate process-global state (cwd, env vars, temp

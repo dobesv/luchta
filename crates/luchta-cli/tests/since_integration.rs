@@ -6,7 +6,7 @@ use common::{
     git_commit_all, git_commit_paths, setup_workspace, write_task_config_with_named_worker,
 };
 use predicates::prelude::*;
-use std::{process::Command, sync::OnceLock};
+use std::process::Command;
 
 fn add_third_package(temp: &assert_fs::TempDir) {
     temp.child("packages/c").create_dir_all().unwrap();
@@ -106,20 +106,6 @@ fn assert_run_tasks(
     cmd.assert()
 }
 
-fn bash_worker_bin() -> std::path::PathBuf {
-    static BIN: OnceLock<std::path::PathBuf> = OnceLock::new();
-    BIN.get_or_init(|| {
-        escargot::CargoBuild::new()
-            .bin("luchta-bash-worker")
-            .package("luchta-bash-worker")
-            .run()
-            .expect("build luchta-bash-worker")
-            .path()
-            .to_path_buf()
-    })
-    .clone()
-}
-
 #[test]
 fn since_gitmodules_directory_without_gitlinks_does_not_warn() {
     let temp = setup_committed();
@@ -191,7 +177,7 @@ fn since_changed_package_selects_changed_package_and_dependent() {
 #[test]
 fn since_allows_multiple_literal_tasks_pruned_to_nothing() {
     let temp = setup();
-    let worker = bash_worker_bin();
+    let worker = common::bash_worker_bin();
     write_task_config_with_named_worker(
         &temp,
         "bash",
