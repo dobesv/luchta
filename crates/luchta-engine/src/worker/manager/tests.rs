@@ -16,7 +16,7 @@ use tempfile::TempDir;
 use tokio::{process::Command, sync::Barrier, time::Instant};
 
 use super::{WorkerError, WorkerManager};
-use crate::{task_graph::TaskResolver, WorkerRequest};
+use crate::{task_graph::TaskResolver, worker::io_tasks::evict_worker_handle, WorkerRequest};
 use luchta_worker::{TaskProgress, WorkerDonePayload};
 
 #[derive(Clone, Copy)]
@@ -830,6 +830,7 @@ exit 0
             "worker 'fake'",
             "pkg#shutdown-crash",
             "signal",
+            "when luchta stopped it",
             &format!("command: sh -c {}", worker_path.display()),
         ],
     );
@@ -972,6 +973,10 @@ exit 19
             "--- end worker 'fake' stderr ---",
         ],
     );
+    assert!(
+        !error.to_string().contains("when luchta stopped it"),
+        "it exited by itself: {error}"
+    );
     manager.shutdown().await;
 }
 
@@ -1007,7 +1012,7 @@ async fn try_reuse_worker_keeps_respawned_successor_registered() {
     // Drive the PRODUCTION eviction helper with the now-stale handle: because the
     // registry entry is the successor (a different Arc instance), the instance
     // guard must leave it in place.
-    manager.evict_if_current("fake", &stale).await;
+    evict_worker_handle(&manager.workers, &stale).await;
 
     let cached = {
         let workers = manager.workers.lock().await;
@@ -1018,21 +1023,18 @@ async fn try_reuse_worker_keeps_respawned_successor_registered() {
     };
     assert!(
         Arc::ptr_eq(&cached, &successor),
-        "evict_if_current must not remove a respawned successor"
+        "evict_worker_handle must not remove a respawned successor"
     );
 
     // Now evict the handle that IS the current registry entry: the guard matches,
     // so it is removed. This proves the helper isn't a no-op.
-    manager.evict_if_current("fake", &successor).await;
+    evict_worker_handle(&manager.workers, &successor).await;
     assert!(
         manager.workers.lock().await.get("fake").is_none(),
-        "evict_if_current must remove the currently-registered handle"
+        "evict_worker_handle must remove the currently-registered handle"
     );
 
-    let _ = &stale;
-
     manager.shutdown().await;
-    stale.kill_now();
 }
 
 #[tokio::test]

@@ -1,8 +1,5 @@
 use std::{collections::HashMap, io, time::Duration};
 
-#[cfg(unix)]
-const CRASH_DETAIL_WAIT_TIMEOUT: Duration = Duration::from_millis(250);
-
 /// Environment variable the CLI reads for [`WorkerManager::with_resolve_timeout`].
 pub const RESOLVE_TIMEOUT_ENV: &str = "LUCHTA_RESOLVE_TIMEOUT_SECS";
 
@@ -19,7 +16,7 @@ const RESOLVE_WARNING_DELAY: Duration = Duration::from_secs(10);
 #[cfg(unix)]
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Arc,
+    Arc, PoisonError, Weak,
 };
 
 use luchta_types::WorkerDefinition;
@@ -89,20 +86,24 @@ pub enum WorkerError {
 
 #[cfg(unix)]
 use super::{
-    handle::{JobMap, WorkerCrashState, WorkerHandle, WorkerRegistry, WriterContext},
+    handle::{WorkerHandle, WorkerRegistry, WriterContext},
     io_tasks::{
-        collect_worker_handles, print_log_line, spawn_reader_task, spawn_reaper_task,
+        evict_worker_handle, print_log_line, spawn_reader_task, spawn_reaper_task,
         spawn_stderr_task, spawn_writer_task, LogLineContext, ReaderContext,
     },
-    reply_clock::ReplyClock,
     spawn::spawn_worker_process,
+    teardown::CRASH_EXIT_WAIT,
 };
 
 #[cfg(unix)]
 #[derive(Debug)]
 pub struct WorkerManager {
     definitions: HashMap<String, WorkerDefinition>,
+    /// The worker to use for each name.
     workers: WorkerRegistry,
+    /// Every worker that may still have processes, including ones that were
+    /// evicted from `workers` and are being torn down.
+    spawned: std::sync::Mutex<Vec<Weak<WorkerHandle>>>,
     spawn_lock: Arc<Mutex<()>>,
     shutdown_timeout: Duration,
     is_shutdown: Arc<AtomicBool>,
@@ -127,6 +128,7 @@ impl WorkerManager {
         Self {
             definitions,
             workers: Arc::new(Mutex::new(HashMap::new())),
+            spawned: std::sync::Mutex::default(),
             spawn_lock: Arc::new(Mutex::new(())),
             shutdown_timeout,
             is_shutdown: Arc::new(AtomicBool::new(false)),
@@ -185,7 +187,6 @@ impl WorkerManager {
     /// long as the worker leaves its request queue full.
     async fn dispatch_message(
         &self,
-        worker_name: &str,
         handle: &Arc<WorkerHandle>,
         message: WorkerMessage,
     ) -> Result<(String, mpsc::Receiver<WorkerResponse>), WorkerError> {
@@ -197,20 +198,15 @@ impl WorkerManager {
             jobs.insert(job_id.clone(), tx);
         }
 
-        let writer_tx = {
-            let writer_tx = handle.writer_tx.lock().await;
-            match writer_tx.as_ref() {
-                Some(writer_tx) => writer_tx.clone(),
-                None => {
-                    self.remove_job(handle, &job_id).await;
-                    return Err(self.crashed_error_for(worker_name, handle, &job_id).await);
-                }
-            }
+        let writer_tx = handle.writer_tx.lock().await.clone();
+        let Some(writer_tx) = writer_tx else {
+            self.remove_job(handle, &job_id).await;
+            return Err(self.crashed_error_for(handle, &job_id).await);
         };
 
         if writer_tx.send(message).await.is_err() {
             self.remove_job(handle, &job_id).await;
-            return Err(self.crashed_error_for(worker_name, handle, &job_id).await);
+            return Err(self.crashed_error_for(handle, &job_id).await);
         }
 
         Ok((job_id, rx))
@@ -234,7 +230,7 @@ impl WorkerManager {
         sink: Option<&ExecutionLogSink>,
         mut select: impl FnMut(WorkerResponse) -> Option<T>,
     ) -> Result<T, WorkerError> {
-        let (job_id, mut rx) = self.dispatch_message(worker_name, handle, message).await?;
+        let (job_id, mut rx) = self.dispatch_message(handle, message).await?;
 
         let outcome = loop {
             match rx
@@ -256,7 +252,7 @@ impl WorkerManager {
                         }
                     }
                 }
-                None => break Err(self.crashed_error_for(worker_name, handle, &job_id).await),
+                None => break Err(self.crashed_error_for(handle, &job_id).await),
             }
         };
 
@@ -422,44 +418,20 @@ impl WorkerManager {
             return Some(existing);
         }
 
-        self.evict_if_current(worker_name, &existing).await;
+        evict_worker_handle(&self.workers, &existing).await;
         None
     }
 
-    async fn evict_if_current(&self, worker_name: &str, dead: &Arc<WorkerHandle>) {
-        let mut workers = self.workers.lock().await;
-        if workers
-            .get(worker_name)
-            .is_some_and(|current| Arc::ptr_eq(current, dead))
-        {
-            workers.remove(worker_name);
-        }
-    }
-
-    /// Build a `Crashed` error for a job whose worker died: evict the dead handle
-    /// (instance-guarded) so the next dispatch respawns rather than reusing it,
-    /// wait briefly for the reaper to record exit status, then attach whatever
-    /// crash detail (exit status + stderr tail) is available. Shared by the
-    /// dispatch and round-trip crash paths.
-    async fn crashed_error_for(
-        &self,
-        worker_name: &str,
-        handle: &Arc<WorkerHandle>,
-        job_id: &str,
-    ) -> WorkerError {
-        self.evict_if_current(worker_name, handle).await;
-        self.wait_for_crash_detail(handle).await;
-        let detail = handle.crash_info(worker_name).await;
-        self.crashed_error(worker_name, job_id, detail)
-    }
-
-    async fn wait_for_crash_detail(&self, handle: &WorkerHandle) {
-        let _ = super::io_tasks::wait_for_exit_signal(
-            &handle.exit_notify,
-            &handle.exited,
-            CRASH_DETAIL_WAIT_TIMEOUT,
-        )
-        .await;
+    /// Build a `Crashed` error for a job whose worker died or broke off the
+    /// connection. Evicts the worker, so that the next dispatch gets a fresh
+    /// one, and waits until nothing is left of it: the job is retried right
+    /// after this and must not run next to its first attempt.
+    async fn crashed_error_for(&self, handle: &Arc<WorkerHandle>, job_id: &str) -> WorkerError {
+        handle.start_teardown(CRASH_EXIT_WAIT);
+        evict_worker_handle(&self.workers, handle).await;
+        handle.torn_down().await;
+        let detail = handle.crash_info().await;
+        self.crashed_error(&handle.name, job_id, detail)
     }
 
     async fn spawn_worker(
@@ -473,22 +445,21 @@ impl WorkerManager {
         let stdin = child.stdin.take().expect("worker stdin piped");
         let stdout = child.stdout.take().expect("worker stdout piped");
         let stderr = child.stderr.take().expect("worker stderr piped");
-        let jobs: JobMap = Arc::new(Mutex::new(HashMap::new()));
-        let child = Arc::new(Mutex::new(Some(child)));
-        let exit_notify = Arc::new(tokio::sync::Notify::new());
-        let exited = Arc::new(AtomicBool::new(false));
-        let (writer_sender, writer_rx) = tokio::sync::mpsc::channel(64);
-        let writer_tx = Arc::new(Mutex::new(Some(writer_sender)));
-        let is_shutdown = Arc::new(AtomicBool::new(false));
-        let crash_state = new_crash_state(&definition.command);
-        let reply_clock = Arc::new(ReplyClock::new());
+        let (writer_sender, writer_rx) = mpsc::channel(64);
+        let handle = Arc::new(WorkerHandle::new(
+            worker_name,
+            &definition.command,
+            pgid,
+            writer_sender,
+        ));
 
         let reader_task = spawn_reader_task(
             ReaderContext {
-                jobs: Arc::clone(&jobs),
-                is_shutdown: Arc::clone(&is_shutdown),
-                crash_state: Arc::clone(&crash_state),
-                reply_clock: Arc::clone(&reply_clock),
+                jobs: Arc::clone(&handle.jobs),
+                is_shutdown: Arc::clone(&handle.is_shutdown),
+                crash_state: Arc::clone(&handle.crash_state),
+                reply_clock: Arc::clone(&handle.reply_clock),
+                handle: Arc::downgrade(&handle),
             },
             stdout,
             Arc::clone(&self.io),
@@ -496,52 +467,48 @@ impl WorkerManager {
         let stderr_task = spawn_stderr_task(super::handle::StderrContext {
             worker: worker_name.to_owned(),
             stderr,
-            crash_state: Arc::clone(&crash_state),
+            crash_state: Arc::clone(&handle.crash_state),
         });
         let writer_task = spawn_writer_task(WriterContext {
             worker: worker_name.to_owned(),
             stdin,
             writer_rx,
-            jobs: Arc::clone(&jobs),
-            is_shutdown: Arc::clone(&is_shutdown),
+            jobs: Arc::clone(&handle.jobs),
+            is_shutdown: Arc::clone(&handle.is_shutdown),
             io: Arc::clone(&self.io),
         });
-        let handle = Arc::new(WorkerHandle {
-            writer_tx: Arc::clone(&writer_tx),
-            jobs,
+        handle
+            .lock_tasks()
+            .extend([reader_task, stderr_task, writer_task]);
+        spawn_reaper_task(ReaperContext {
+            workers: Arc::clone(&self.workers),
+            handle: Arc::downgrade(&handle),
             child,
-            exit_notify,
-            exited,
-            pgid,
-            tasks: Mutex::new(vec![reader_task, stderr_task, writer_task]),
-            reaper_task: Mutex::new(None),
-            is_shutdown,
-            crash_state,
-            reply_clock,
         });
-        let reaper_task = spawn_reaper_task(self.reaper_context(worker_name, &handle));
-        *handle.reaper_task.lock().await = Some(reaper_task);
-
-        // Return the same `Arc` the reaper holds a `Weak` to, so the registry
-        // stores that identical allocation. Re-wrapping a moved-out value in a
-        // fresh `Arc` here would orphan the reaper's `Weak` (it could never
-        // upgrade), silently disabling reaper-side eviction.
+        self.track(&handle);
         Ok(handle)
     }
 
-    fn reaper_context(&self, worker_name: &str, handle: &Arc<WorkerHandle>) -> ReaperContext {
-        ReaperContext {
-            worker: worker_name.to_owned(),
-            workers: Arc::clone(&self.workers),
-            handle: Arc::downgrade(handle),
-            child: Arc::clone(&handle.child),
-            exit_notify: Arc::clone(&handle.exit_notify),
-            exited: Arc::clone(&handle.exited),
-            writer_tx: Arc::clone(&handle.writer_tx),
-            jobs: Arc::clone(&handle.jobs),
-            is_shutdown: Arc::clone(&handle.is_shutdown),
-            crash_state: Arc::clone(&handle.crash_state),
+    /// Makes sure a shutdown stops this worker, whether it starts later or has
+    /// already looked for workers to stop.
+    fn track(&self, handle: &Arc<WorkerHandle>) {
+        let mut spawned = self.spawned.lock().unwrap_or_else(PoisonError::into_inner);
+        spawned.retain(|worker| worker.strong_count() > 0);
+        spawned.push(Arc::downgrade(handle));
+        drop(spawned);
+        if self.is_shutdown() {
+            handle.start_teardown(Duration::ZERO);
         }
+    }
+
+    /// Workers that may still have processes running.
+    fn unfinished_workers(&self) -> Vec<Arc<WorkerHandle>> {
+        let spawned = self.spawned.lock().unwrap_or_else(PoisonError::into_inner);
+        spawned
+            .iter()
+            .filter_map(Weak::upgrade)
+            .filter(|worker| !worker.is_torn_down())
+            .collect()
     }
 
     fn crashed_error(
@@ -567,31 +534,27 @@ impl WorkerManager {
         jobs.remove(job_id);
     }
 
+    /// Stops all workers at once, so the slowest one sets the total time. Also
+    /// waits for workers that were evicted earlier. A second call waits as well
+    /// and can cut the first one's `timeout` short.
+    // qual:allow(iosp) — the loop is the operation: stop whatever is running
+    // until nothing is.
     async fn shutdown_all(&self, timeout: Duration) {
-        if self.is_shutdown.swap(true, Ordering::SeqCst) {
-            return;
-        }
+        self.is_shutdown.store(true, Ordering::SeqCst);
 
         // Loop until no workers remain. A job that passed the `is_shutdown`
         // check in `run_job` just before the flag was set may spawn a worker
-        // after the first drain; collecting again catches those stragglers.
+        // after the first look; looking again catches those stragglers.
         loop {
-            let handles = collect_worker_handles(&self.workers).await;
-            if handles.is_empty() {
+            let workers = self.unfinished_workers();
+            if workers.is_empty() {
                 break;
             }
-            for handle in handles {
-                handle.shutdown(timeout).await;
-            }
+            let shutdowns = workers.iter().map(|worker| worker.shutdown(timeout));
+            futures::future::join_all(shutdowns).await;
         }
+        self.workers.lock().await.clear();
     }
-}
-
-#[cfg(unix)]
-fn new_crash_state(command: &str) -> Arc<Mutex<WorkerCrashState>> {
-    let mut crash_state = WorkerCrashState::default();
-    crash_state.set_command_line(format!("sh -c {command}"));
-    Arc::new(Mutex::new(crash_state))
 }
 
 #[cfg(unix)]
@@ -623,20 +586,13 @@ fn write_diagnostic(sink: Option<&ExecutionLogSink>, message: &str) {
     eprintln!("{message}");
 }
 
+/// The CLI calls `std::process::exit` right after this, so a teardown that is
+/// still running won't get to its SIGKILL.
 #[cfg(unix)]
 impl Drop for WorkerManager {
     fn drop(&mut self) {
-        if self.is_shutdown.load(Ordering::SeqCst) {
-            return;
-        }
-
-        self.is_shutdown.store(true, Ordering::SeqCst);
-        if let Ok(mut workers) = self.workers.try_lock() {
-            let handles: Vec<_> = workers.drain().map(|(_, handle)| handle).collect();
-            drop(workers);
-            for handle in handles {
-                handle.kill_now();
-            }
+        for worker in self.unfinished_workers() {
+            worker.kill_now();
         }
     }
 }
@@ -646,6 +602,9 @@ mod admitted;
 #[cfg(unix)]
 mod resolve;
 
+#[cfg(test)]
+#[cfg(unix)]
+mod teardown_tests;
 #[cfg(all(test, unix))]
 mod tests;
 

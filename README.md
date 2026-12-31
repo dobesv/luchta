@@ -988,6 +988,30 @@ to answer each `resolveTask`, and log messages from that worker don't extend it.
 
 Running a task has no time limit.
 
+#### Stopping workers
+Luchta runs each worker in a process group of its own. It stops a worker when the
+command ends or is interrupted, when a task fails and `luchta run` stops early,
+and when the worker breaks the protocol or doesn't answer. `luchta watch` keeps
+its workers from one cycle to the next and stops them when it exits.
+
+Stopping a worker, or a worker exiting for any other reason, also stops every
+process left in its group: they get SIGTERM, and SIGKILL if they are still there a
+second later. That includes a server that a task started with `server &`, even if
+the task succeeded, unless the worker runs its tasks in groups of their own. To
+keep such a process running, start it in a new session, and don't let it hold on
+to the task's output:
+
+```bash
+setsid server >server.log 2>&1 &
+```
+
+macOS has no `setsid` command; use a service manager there, or a script that calls
+`setsid()`.
+
+The worker behind a wrapper such as `luchta-command-filter` runs in another
+process group. Luchta doesn't signal that one. The wrapper stops it when its own
+stdin closes, but a wrapper that luchta has to signal first can leave it running.
+
 #### Worker `dependsOn` and `dependencies`
 Workers can declare their own dependencies in the configuration.
 `workers.<name>.dependsOn` uses the same syntax as task `dependsOn` (see below).
@@ -1269,23 +1293,22 @@ outside its grants aren't counted:
 - Services a resident worker starts once and shares between jobs, such as a
   Mongo or Redis instance for integration tests, hold no weight at all.
 
-Weight can also be released before the work it paid for has stopped. The
-engine frees a job's outstanding grants as soon as the job ends from its point
-of view, without waiting for the worker's own processes:
+Weight can also be released before the work it paid for has stopped. When the
+engine stops a worker, it first waits until the worker's process group is empty,
+but that doesn't cover everything a worker starts. In the other cases it frees a
+job's outstanding grants as soon as the job ends from its point of view:
 
 - `done` with a non-zero exit code while grants are still unsettled. The
   completion contract above still requires `subtaskDone` for each of them
   first, but the engine doesn't enforce it for non-zero codes yet.
-- A worker crash. The worker process itself is usually gone, but its children
-  may not be: the engine waits at most 250 ms for the exit status, signals
-  nothing, and retries the job on a fresh worker.
-- A protocol violation in `spawnSubtasks`, `runHeld` or `runReady`, fast stop
-  after the first failure on `luchta run` without `--continue`, Ctrl-C on
-  `luchta run`, or a second Ctrl-C on `luchta watch`. The engine signals the
-  worker's process group and waits for that process to exit, but wrapper
-  workers start their delegates in process groups of their own, and children a
-  worker detaches (Jest children started in a new session, for example) aren't
-  signalled either.
+- A worker crash, a protocol violation in `spawnSubtasks`, `runHeld` or
+  `runReady`, fast stop after the first failure on `luchta run` without
+  `--continue`, Ctrl-C on `luchta run`, or a second Ctrl-C on `luchta watch`.
+  The engine [stops the worker](#stopping-workers) and waits for its process
+  group before it frees the weight or retries the job. What it doesn't wait for
+  are the delegates of wrapper workers, which run in process groups of their own,
+  children a worker detaches (Jest children started in a new session, for
+  example), and a process that is still there 5 seconds after SIGKILL.
 - `done(0)` with unsettled subtasks, or while the run is held, fails the job
   without signalling the worker, and frees any grants it had. On `luchta run`
   without `--continue` the fast stop that follows signals it; with
@@ -1299,8 +1322,8 @@ of view, without waiting for the worker's own processes:
   generation's remaining jobs with `done(1)` and terminates the delegate,
   while units the delegate started may still be running.
 
-In each case the freed weight goes to other tasks, and on a crash to the job's
-own retry, while those processes may still be running, so they can overlap.
+In each case the freed weight goes to other tasks, which can overlap with the
+processes that are still running. After a crash, so can the job's own retry.
 Workers that settle every grant before `done` and exit on stdin close or
 `SIGTERM` keep the overlap short.
 

@@ -10,4 +10,5 @@ mod harness;
 mod held;
 mod lifecycle;
 mod pressure;
+mod teardown;
 mod trace;
