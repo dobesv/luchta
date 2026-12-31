@@ -2036,7 +2036,8 @@ without the ones an `onStdoutLine` or `onStderrLine` callback took.
 - The worker is supported on Unix only.
 - Every test file runs in a process of its own, so files can't share state and
   each pays Node's startup time.
-- Jest isn't included yet.
+- Only a `node:test` runner is included. For Jest or another test tool,
+  [write a `TestRunner`](#writing-a-testrunner).
 - npm's `pre` and `post` scripts aren't run.
 - With `--test-isolation=none` in the script, output that doesn't end in a
   newline can leave a test's result out of the report, though the file still
