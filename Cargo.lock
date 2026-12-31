@@ -968,17 +968,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "120339709b24832c07464b0838828361b735d793c409b8ca3147db0dae601542"
 
 [[package]]
-name = "escargot"
-version = "1.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "189159de09e965c688ce1bfae3d974b8fc6826e2eaefcb6e0d40f337ec98492b"
-dependencies = [
- "log",
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "fast-glob"
 version = "1.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2890,7 +2879,6 @@ dependencies = [
  "blake3",
  "clap",
  "dunce",
- "escargot",
  "fd-lock",
  "gix",
  "globset",
@@ -3102,6 +3090,7 @@ name = "luchta-test-support"
 version = "0.3.14"
 dependencies = [
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]
