@@ -84,20 +84,28 @@ watcher's post-failure output boundary.
   and relies on trace events being emitted synchronously next to the semaphore
   operation on a current-thread runtime.
 
-## Watcher stdout failure path and paused-time tests
+## Watcher stdout reader and paused-time tests
 
-- In `crates/luchta-worker-watcher/src/router.rs`, `receive_stdout_before`
-  checks `tokio::time::Instant::now() >= deadline` explicitly before calling
-  `tokio::time::timeout_at(deadline, rx.recv())`. `timeout_at` polls the inner
-  future once before checking the deadline, so without that guard a delegate
-  whose channel stays ready extends the 500 ms cap indefinitely.
+- In `crates/luchta-worker-watcher/src/router.rs`, the event that ends a
+  generation early (`StdinFailed` or `ShutdownForce`) must come from that
+  generation's stdout reader, after the last line it forwards. A separate timer
+  or task shares the event channel but not the reader's order, so its event can
+  overtake a buffered `done` (#1391). The router asks for a forced shutdown by
+  setting `ReaderLink::force_deadline`, one `watch` value every generation's
+  reader observes, so a replacement started late in a shutdown keeps the same
+  deadline. `ShutdownForce` carries the generation id so a stale one is ignored.
+- `receive_stdout_before` checks `tokio::time::Instant::now() >= deadline`
+  explicitly before calling `tokio::time::timeout_at(deadline, rx.recv())`.
+  `timeout_at` polls the inner future once before checking the deadline, so
+  without that guard a delegate whose channel stays ready extends the cap
+  (500 ms after a stdin failure, 1 s after the shutdown grace) indefinitely.
 - To test `spawn_stdout_reader` deterministically without a child process, use
   `#[tokio::test(start_paused = true)]` (enabled by the `tokio` `test-util`
   dev-dependency in `crates/luchta-worker-watcher/Cargo.toml`) and
   `stalled_stdout_reader()`: fill a capacity-1 `events_tx` with
-  `RouterEvent::FileChanged` and fail the stdin `oneshot` before the first
-  `await` so the current-thread runtime lets the reader observe the failure
-  first.
+  `RouterEvent::FileChanged`, and fail the stdin `oneshot` or set
+  `force_deadline` before the first `await` so the current-thread runtime lets
+  the reader observe it first.
 - `finish_raw_stdout` (`src/proxy.rs`) aborts after `RAW_STDOUT_DRAIN_TIMEOUT`
   (1 s) because the caller shutting the delegate down (such as the watcher
   router) may be the only consumer of its stdout channel; after `rx.close()`, a
