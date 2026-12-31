@@ -460,6 +460,17 @@ const workers: Record<string, WorkerDefinition> = {
     }),
     dependsOn: ['#yarn-install'],
   },
+  // Runs `node --test` scripts file by file, in packages that have a script
+  // named after the task. Its entry file is test-runner.mjs, next to this
+  // example.
+  nodeTest: {
+    command: workerCommand({
+      script: 'tools/test-runner.mjs',
+      hasScript: true,
+      watch: ['.pnp.*', 'tools/test-runner.mjs'],
+    }),
+    dependsOn: ['#yarn-install'],
+  },
 };
 
 const testTask: TaskDefinition = {
@@ -519,6 +530,32 @@ const tasks: Record<string, TaskDefinition> = {
   },
 
   test: testTask,
+
+  'test:node': {
+    description: "Run a package's node:test tests.",
+    worker: 'nodeTest',
+    dependsOn: ['build', '^build'],
+    // `node --test` finds tests anywhere in the package. If yours are in other
+    // directories than these, or import from them, add those.
+    inputs: [
+      'package.json',
+      '*.{js,cjs,mjs,ts,cts,mts}',
+      'src/**',
+      'test/**',
+      '*.config.*',
+      'tsconfig.json',
+      // The worker's entry file, since changing it can change the result.
+      '#tools/test-runner.mjs',
+    ],
+    // The package's own dependencies, which are the default, and the runner that
+    // the root package.json installs.
+    dependencies: ['**/*', '#@dobesv/luchta-workers'],
+    // Only written when COVERAGE is set, or when the script has
+    // --experimental-test-coverage.
+    outputs: ['coverage/node-test/**'],
+    cache: {},
+    env: propagateEnv({ inputs: ['COVERAGE'] }),
+  },
 
   lint: {
     description: 'Lint a package.',

@@ -1570,6 +1570,8 @@ packages, put a [filter](#wrapper--filter-workers) in front of it.
 - `@dobesv/luchta-workers/testing` has `driveSubtaskWorker(worker, runLines,
   options)` for testing a worker without Luchta. It sends the given `run`
   requests, grants every subtask, and resolves to the messages the worker sent.
+  It also has `createRunnerTestContext(options)`, for
+  [testing a runner](#testing-a-runner) of the test runner worker.
 
 ##### Updating with Renovate
 
@@ -1620,6 +1622,425 @@ occurrences of the version in the URL changed, that `.tool-versions` changed to
 the same version, and that your lockfile was updated. If it wasn't, run
 `yarn install` (or `npm install`) on the pull request's branch and commit the
 result.
+
+#### Test runner worker
+
+`@dobesv/luchta-workers/test-runner` is a resident worker for running tests in a
+JavaScript monorepo. One worker process runs every package's `node:test` files.
+It reads each package's test script, runs each test file in a process of its
+own, schedules those files within Luchta's concurrency budget as
+[subtasks](#worker-subtasks), and attaches a [CTRF report](#worker-reports) to
+each task.
+
+##### Setup
+
+Install `@dobesv/luchta-workers` in the root `package.json`, as described in
+[Writing a worker in TypeScript](#writing-a-worker-in-typescript). The
+`node:test` runner needs Node 22.14.0 or later (23.7.0 or later on Node 23).
+
+Save this as `tools/test-runner.mjs`
+([`examples/test-runner.mjs`](examples/test-runner.mjs) is the same file with
+comments):
+
+```js
+import { runWorkerMain } from "@dobesv/luchta-workers";
+import {
+  createTestRunnerWorker,
+  nodeTestRunner,
+} from "@dobesv/luchta-workers/test-runner";
+
+runWorkerMain(createTestRunnerWorker({ runners: [nodeTestRunner()] }));
+```
+
+Then add a worker and a task to your config.
+[`examples/luchta-config.mts`](examples/luchta-config.mts) has a `nodeTest`
+worker and a `test:node` task to copy. The worker depends on the example's
+`#yarn-install` task, so copy that too, or change its `dependsOn`. The task runs
+the package script with the same name (or the one named by the task's
+`command`), so a package opts in with:
+
+```json
+{ "scripts": { "test:node": "node --test" } }
+```
+
+The example's `hasScript: true` is what skips packages without the script, by
+putting `luchta-yarn-filter` in front of the worker. Without the filter, those
+packages fail with `The package has no script`. The filter looks for a script
+named after the task, even when the task has a different `command`.
+
+The task's `inputs` need to cover `package.json`, the test files, the code they
+test and the worker's entry file. `package.json` holds the test script, and
+without it as an input an edit to the script can still hit the cache. A task's
+`dependencies` are its own package's by default, so name the runner in the root
+`package.json` as well: `dependencies: ["**/*", "#@dobesv/luchta-workers"]`.
+Without it, a new version of the runner can still hit the cache.
+
+##### Worker options
+
+`createTestRunnerWorker` takes these options. Only `runners` is required.
+
+| Option | Default | Meaning |
+|---|---|---|
+| `runners` | | The test runners. Each is asked in order, and every one that returns a plan takes part in the task. |
+| `concurrency` | `LUCHTA_TEST_CONCURRENCY`, else one less than the CPU count or one per 2 GiB of memory, whichever is smaller, and at least 4 | Capacity of the worker's own queue, which is used when files don't run as subtasks. |
+| `subtasks` | `true`, unless `LUCHTA_TEST_SUBTASKS` is `0`, `false`, `off` or `no` | Run files as Luchta subtasks when Luchta offers them. |
+| `subtaskBatch` | `1` | How many files with `subtaskWeight` 1 and the same kind may share one subtask. |
+| `tracePath` | `LUCHTA_TEST_TRACE` | File to append the worker's scheduling events to, as JSON lines that `scripts/sched-trace-analyze.py --local-trace` reads. This isn't Luchta's own [scheduling trace](#scheduling-trace) (`LUCHTA_SCHED_TRACE`). |
+| `unrecognized` | `"fail"` | What to do when no runner covers a command: `"fail"` the task, or `"pass"` over the command and run the rest. |
+| `onStage(event)` | | Called at the start and end of the `discovery` and `execution` stages, with `{ stage, phase, task }`. `phase` is `"start"` or `"end"`, and an end event adds `durationMs` and `ok`, which is `false` if the stage threw or a file failed. A task that fails in discovery has no execution events. An error the hook throws is printed and doesn't fail the task. If it returns a promise, the end of the stage isn't reported and the task doesn't go on until that promise settles, so it must settle. |
+| `env` | `process.env` | Where the three variables are read from, once, when the worker is created. |
+
+The variables come from the worker process's environment, not from a task's
+`env`:
+
+| Variable | Effect |
+|---|---|
+| `LUCHTA_TEST_CONCURRENCY` | A positive integer for `concurrency`. Other values are ignored. |
+| `LUCHTA_TEST_SUBTASKS` | `0`, `false`, `off` or `no` turns subtasks off. |
+| `LUCHTA_TEST_TRACE` | Path for `tracePath`. |
+
+##### How the script is read
+
+No shell runs the script. The worker splits it into commands at `&&`, `||`, `;`,
+`|`, `&` and newlines outside quotes, and expands `$NAME`, `${NAME}` and
+`${NAME:-default}` from the task's environment. It follows references to other
+scripts in the same `package.json`:
+
+- `yarn x`, `yarn run x`, `npm run x`, `npm test` and `npm t`. Extra arguments go
+  to the last command of the referenced script. npm passes on the words after the
+  script's name, except its own flags, and everything after `--`.
+- `run-s` and `run-p`, including `prefix:*` (one more `:` segment) and
+  `prefix:**` (any number).
+
+It follows a reference to `npm` or `yarn` only if every flag on it is one of
+`-s`, `--silent`, `-q`, `--quiet`, `-d`, `--verbose` and `--if-present`. With any
+other flag, such as `--workspace`, `--prefix` or `--cwd`, the script may be
+another package's, so the command stays as it is and no runner covers it. Flags
+after `--` (npm) or after the script's name (Yarn) are arguments of the script.
+
+For `run-s` and `run-p` the flags are `-c`, `--continue-on-error`, `-l`,
+`--print-label`, `-n`, `--print-name`, `-s`, `--silent`, `--aggregate-output` and
+`--max-parallel`. Short flags can be combined, as in `-cs`. With any other flag,
+such as `--race`, the command stays as it is. So does a reference back to a
+script that is already being read.
+
+This syntax isn't supported:
+
+- Command substitution (`$(...)` and backticks) and redirects (such as `> out.txt`
+  and `2>&1`).
+- Any other `${...}` than the two above, such as `${NAME-default}`, and a default
+  that holds a quote, a backslash or another expansion.
+- Quotes that don't end.
+- An unquoted variable joined to quoted text, as in `"test/"$NAME`, when its value
+  has blanks that a shell would split it at.
+- Every command after one that only sets variables, as in
+  `DIR=test; node --test "$DIR/*.js"`. Set `DIR` in the task's `env` instead.
+- Arguments for a script that doesn't end in a command, but in a comment, `;`,
+  `&`, a newline or an assignment. They wouldn't reach the command before it.
+
+A command that has one, or that was reached through a reference that has one,
+isn't covered by the `node:test` runner, so the task fails and names the command
+and the syntax. Quoted and escaped text is fine, except for an expansion in double
+quotes, which a shell would still do. Subshells aren't understood either. A `#` at
+the start of a word starts a comment, as in a shell.
+
+The commands only say which files to run and how. All their files are scheduled
+together, so `&&`, `||`, `;`, `|` and `&` don't order them or stop one because
+another failed.
+
+Every command must be covered by a runner. Otherwise the task fails before
+anything runs and names the command, so that a task can't pass having skipped
+part of its script. With `tsc && node --test`, move the type check into a task
+of its own. `unrecognized: "pass"` skips `tsc` instead, and the type check then
+doesn't run at all in this task.
+
+##### The `node:test` runner
+
+`nodeTestRunner` covers a command whose first word is `node` and that has
+`--test` among Node's own options, before the first other argument. So
+`node --test` is covered and `node build.js --test` isn't, nor is one with
+`--run`, `--eval` or `--print`. `yarn node` counts as `node`, but the files still
+run without Yarn.
+
+The arguments after the options are file names or globs, matched as
+`node --test` matches them, and without arguments the runner looks where
+`node --test` looks. A command that only names files that don't exist fails the
+task, as it does in Node, and `{a,b}.test.js` counts as naming two files. A
+command or a runner that finds no files, such as when a glob matches nothing, says
+so in the task's output, and that alone doesn't fail the task. Files under
+`node_modules` are left out, but this and the `exclude` option don't apply to the
+paths a custom `files` option returns.
+
+Each file runs as `node --test <file>` using the Node binary that runs the
+worker. The command's other Node options, such as `--import`, `--test-timeout`
+and `--test-name-pattern`, are passed to each file's process. These are not,
+because the worker does that work itself: `--test-reporter`,
+`--test-reporter-destination`, `--test-concurrency`, `--test-shard` and
+`--watch`. So a script that shards its tests runs all of them. A coverage
+threshold (`--test-coverage-lines`, `-branches` or `-functions`) fails the task,
+because thresholds aren't supported.
+
+Some options only mean something when all the files run together, so the runner
+doesn't cover a command that has one of them, and says which it is:
+`--test-isolation=none` (or `--experimental-test-isolation=none`),
+`--test-rerun-failures` and `--test-global-setup`.
+
+A file fails if Node exits with 0 without having run it, as it does for
+`node --test --version`.
+
+With `.pnp.cjs` in the workspace root (the directory with `yarn.lock`), the
+runner adds it to each process's `NODE_OPTIONS`, along with `.pnp.loader.mjs` if
+that exists too. With the loader, Node prints two `ExperimentalWarning` lines
+for every file. To silence them, have `fileOptions` set `NODE_NO_WARNINGS=1`.
+
+All options are optional:
+
+| Option | Default | Meaning |
+|---|---|---|
+| `name` | `"node-test"` | The runner's name, and the kind of a file `classify` gives none. |
+| `covers(command, task, isNodeTest)` | `isNodeTest` | Which commands to run. `isNodeTest` is the answer of the default check: a `node` or `yarn node` command with `--test`, no [unsupported syntax](#how-the-script-is-read) and none of the options above that need all files in one run. When a command you cover holds syntax the worker can't follow, its assignments reach the child as written, and `fileOptions` can override them through `env`. |
+| `files(command, task)` | As `node --test` | The test files, absolute or relative to the package. Required, with `nodeArgs`, when `covers` accepts a command with unsupported syntax; without them the task fails. |
+| `exclude` | `[]` | Globs to leave out when the runner finds files itself. |
+| `nodeArgs` | The command's | Node options for every file, or a function of `(command, task)`. Replaces the command's. |
+| `classify(file, task, command)` | | Returns `{ kind, weight, subtaskWeight }` for a file, all optional. `command` is the command in `task.commands` that the file came from. |
+| `fileOptions(file, task, { kind, command })` | | Called just before a file runs, with the kind it was scheduled as and the command it came from. Returns extra `nodeArgs` and `env`, and a `timeoutMs` that replaces `fileTimeoutMs`. |
+| `weight` | `1` | Weight of a file `classify` gives none. |
+| `fileTimeoutMs` | `600000` (10 minutes) | A file that runs longer is killed and fails. `Infinity` means no deadline. |
+| `childEnv` | `"task"` | `"worker"` puts the task's environment on top of the worker's own. |
+| `coverage` | | See [Coverage](#coverage). |
+
+`weight` is what a file costs in the worker's own queue. `subtaskWeight` is what
+it costs in Luchta's budget, and defaults to `weight`. Both are positive
+integers.
+
+##### Child environment
+
+A test process gets the task's environment and nothing from the worker's: the
+variables you declare for the task, plus the
+[passthrough whitelist](#strict-mode--passthrough-whitelist). Assignments in the
+script, such as `TZ=UTC node --test`, apply on top. The processes aren't started
+through Yarn or npm, so `node_modules/.bin` isn't added to `PATH` and `npm_*`
+variables aren't set. Declare what your tests read in the task's `env`, or set
+`childEnv: "worker"`, keeping in mind that the worker's variables don't count in
+the task's cache key.
+
+##### Output and reports
+
+A test file's stdout and stderr appear in the task's output as they're written.
+A line over 65536 bytes is cut to its first 4096 bytes.
+
+When a test file's process ends, whatever it left running in the background is
+killed. A process that made a process group of its own, such as one started with
+`detached: true` or `setsid`, escapes this, and the kill at a deadline or on
+shutdown too.
+
+The task attaches `report.ctrf.json`, for failed tests too:
+
+```bash
+luchta logs test:node --package my-package --file report.ctrf.json
+```
+
+Test names in it start with the file's path, relative to the directory with
+`yarn.lock`, or to the package if there is none. `skip` and `todo` tests are
+reported as skipped, and a failing `todo` test doesn't fail its file. A skipped
+suite, whose tests don't run, is reported as one skipped test.
+
+##### Coverage
+
+The runner collects coverage when a covered command has
+`--experimental-test-coverage`, or when `COVERAGE` is set to anything but an
+empty string, `0` or `false`, either by the command (`COVERAGE=1 node --test`) or
+in the task's environment. The command's value wins, so `COVERAGE=0 node --test`
+turns it off even when the task sets `COVERAGE=1`. It writes one Istanbul
+`coverage/node-test/coverage-final.json` per package. Every Node release the
+runner supports has the coverage options it uses
+(`--test-coverage-include` and `--test-coverage-exclude` arrived in 22.5.0).
+
+The `coverage` option takes:
+
+| Option | Default | Meaning |
+|---|---|---|
+| `enabled(task)` | The rule above | Whether to collect coverage for a task. |
+| `include` | The command's `--test-coverage-include` | Globs of files to report. |
+| `exclude` | The command's `--test-coverage-exclude` | Globs of files to leave out. |
+| `directory` | `"coverage/node-test"` | Where to write, relative to the package and inside it. |
+
+The runner deletes `directory` before writing to it, so don't point it at a
+directory that holds anything else. A directory that isn't inside the package,
+once symlinks are followed, is neither deleted nor written to.
+
+Add `coverage/node-test/**` to the task's `outputs`, and declare `COVERAGE` in
+its `env` if you use the variable. Restoring the file from cache needs the
+[shared build cache](#shared-build-cache).
+
+Failing to collect or write coverage doesn't fail a task; the task's output says
+what went wrong. If no file produced any, nothing is written and an older report
+is deleted. Two covered tasks of one package write the same file, so the last to
+finish wins. When different test files load different functions or branches that
+share a source line, the merged counts for that line are approximate.
+
+##### Writing a `TestRunner`
+
+A runner turns the commands it recognizes into units, usually one per test file.
+This one runs each `bats <file>` command:
+
+```typescript
+import { join } from "node:path";
+import type { TestRunner } from "@dobesv/luchta-workers/test-runner";
+
+export const batsRunner: TestRunner = {
+  name: "bats",
+  plan(task, ctx) {
+    const commands = task.commands.filter(
+      ({ words, unsupportedSyntax }) => words[0] === "bats" && !unsupportedSyntax,
+    );
+    if (commands.length === 0) return undefined;
+    const { cwd, env } = task.target;
+    return {
+      commands,
+      units: commands.map((command) => {
+        const file = join(cwd, command.words.at(-1) ?? ".");
+        return {
+          file,
+          kind: "bats",
+          async run({ runChild }) {
+            const started = performance.now();
+            const { code, error } = await runChild("bats", command.words.slice(1), {
+              cwd,
+              env: { ...env, ...command.assignments },
+              timeoutMs: 60_000,
+            });
+            const passed = code === 0;
+            return {
+              file,
+              passed,
+              tests: [
+                {
+                  name: "bats",
+                  status: passed ? "passed" : "failed",
+                  message: error?.message,
+                },
+              ],
+              durationMs: performance.now() - started,
+            };
+          },
+        };
+      }),
+      finish(results) {
+        const passed = results.filter((result) => result.passed).length;
+        ctx.stdout(`bats: ${passed} of ${results.length} files passed`);
+      },
+    };
+  },
+};
+```
+
+Add it to the worker with `runners: [nodeTestRunner(), batsRunner]`. `bats` has
+to be on the task's `PATH`, and `node_modules/.bin` isn't added to it.
+
+- `plan(task, ctx)` returns `undefined` when the script has nothing for this
+  runner. Otherwise `commands` must be the objects from `task.commands` that the
+  runner covers, not copies. A command two runners cover runs twice. Leave out a
+  command with `unsupportedSyntax`, which names shell syntax the worker doesn't
+  understand, unless the runner can do without the command's exact words.
+- A unit's `file` is an absolute path. Its `weight` and `subtaskWeight` default
+  to 1 and to `weight`, and can be at most 4294967295.
+- Start processes with `ctx.runChild(cmd, args, options)`, which streams their
+  output to the task, kills them on shutdown and never rejects. It resolves to
+  `{ code, signal, error, pid, stderr }`, where `stderr` holds the last 20
+  stderr lines your callback didn't take. Its options are:
+  - `cwd`: the process's directory.
+  - `env`: the process's whole environment.
+  - `timeoutMs`: kill the process after this long, at least 1 and at most
+    2147483647. `code` is then 1 and `error` says it timed out. `Infinity`, or
+    leaving it out, means no deadline.
+  - `onStdoutLine(line)` and `onStderrLine(line)`: called with each line of
+    output, to parse it. Return `true` to take the line, which keeps it out of
+    the task's output (and out of `stderr`). A line over 65536 bytes doesn't reach
+    the callback; the task's output and `stderr` get it cut.
+
+  It resolves when the process has ended and closed its output. Once the process
+  is killed, for running too long or on shutdown, it resolves within about two
+  seconds, even if a descendant in another process group holds that output open.
+  A process ended by a shutdown never counts as successful: `code` is not 0 and
+  `error` says it was cancelled, whatever it exited with. The same goes for one
+  whose output callback throws, with what it threw as `error`.
+- A unit whose `run` throws, or resolves to something that isn't a file result,
+  is reported as failed. So is one with a failed test, whatever its `passed` says.
+  The other units still run.
+- `run` must settle soon after `ctx.signal` aborts. Units that haven't started
+  by then are reported as failed without running.
+- `finish(results)` is called once for every plan `plan` returned, with the
+  results of that plan's units in no particular order, or with `[]` if the task
+  failed before any ran. Release what the plan holds here. An error it throws is
+  printed and doesn't change the exit code.
+- `slot` limits how many packages use something expensive at once. Create one
+  with `createPackageSlots(limit)`, where `limit` is a positive integer, keep it
+  on the runner, and return the same object from every plan. A package that needs
+  several slots takes them in one order for the whole worker, that of `runners`
+  when they were first used. A package waits for its slot after `plan`, so open the
+  expensive thing when the first unit runs and close it in `finish`. When files
+  run as subtasks, a package gives its weight back to Luchta while it waits.
+- `ctx.scheduler` is for a runner that keeps processes of its own, such as a
+  pool. `concurrency` is the capacity of the worker's queue, and
+  `heldSubtaskWeight()` is the weight of the subtasks Luchta has granted that are
+  running now, across all packages. Those don't go through the queue, so let a
+  pool grow to the sum of the two, and call the function each time you need a
+  process.
+- A runner may also have `purge()`, called while the worker is idle, and
+  `shutdown()`, called before it exits. The runners' hooks are called one at a
+  time in the order of `runners`, each after the one before has settled, even if
+  it failed. If one runner's `shutdown` needs a service that another stops, list
+  it first.
+
+A worker process serves many tasks, so keep per-task state in the plan and
+anything shared in the runner object, made by a factory function, instead of in
+module variables.
+
+###### Testing a runner
+
+`createRunnerTestContext` from `@dobesv/luchta-workers/testing` gives you the
+`task` and `ctx` that the worker would pass to your runner for a package, so you
+can test the runner without a worker:
+
+```typescript
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { createRunnerTestContext } from "@dobesv/luchta-workers/testing";
+import { batsRunner } from "./bats-runner.ts";
+
+test("runs the package's bats files", async (t) => {
+  const { task, ctx, stdout } = await createRunnerTestContext({
+    cwd: "fixtures/bats-package",
+    env: { PATH: process.env.PATH ?? "" },
+    signal: t.signal,
+  });
+  const plan = await batsRunner.plan(task, ctx);
+  assert.ok(plan);
+  const results = await Promise.all(plan.units.map((unit) => unit.run(ctx)));
+  await plan.finish?.(results);
+  assert.ok(results.every(({ passed }) => passed));
+  assert.equal(stdout.at(-1), "bats: 1 of 1 files passed");
+});
+```
+
+`cwd` is a directory with a `package.json`. The task runs its `test` script
+unless you pass `script`, and its environment is only what you pass as `env`.
+`ctx.runChild` starts real processes, and aborting `signal` kills them. `stdout`
+and `stderr` hold the lines written so far by the runner and its processes,
+without the ones an `onStdoutLine` or `onStderrLine` callback took.
+`concurrency` sets `ctx.scheduler.concurrency`, which is 1 by default.
+
+##### Limits
+
+- The worker is supported on Unix only.
+- Every test file runs in a process of its own, so files can't share state and
+  each pays Node's startup time.
+- Jest isn't included yet.
+- npm's `pre` and `post` scripts aren't run.
+- With `--test-isolation=none` in the script, output that doesn't end in a
+  newline can leave a test's result out of the report, though the file still
+  passes or fails correctly.
 
 #### Standard Worker Binaries
 

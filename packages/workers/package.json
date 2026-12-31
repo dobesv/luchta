@@ -15,6 +15,10 @@
       "types": "./dist/sarif/index.d.ts",
       "default": "./dist/sarif/index.js"
     },
+    "./test-runner": {
+      "types": "./dist/testRunner/index.d.ts",
+      "default": "./dist/testRunner/index.js"
+    },
     "./testing": {
       "types": "./dist/testing/index.d.ts",
       "default": "./dist/testing/index.js"
@@ -28,7 +32,11 @@
     "test:e2e": "node --disable-warning=ExperimentalWarning --test 'e2e/**/*.test.ts'",
     "smoke": "node scripts/smoke-tarball.mjs"
   },
+  "dependencies": {
+    "istanbul-lib-coverage": "^3.2.2"
+  },
   "devDependencies": {
+    "@types/istanbul-lib-coverage": "^2.0.6",
     "@types/node": "^26.0.0",
     "typescript": "~7.1.0"
   }

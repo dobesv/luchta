@@ -15,5 +15,7 @@ test('root exports exactly the public runtime values', () => {
 
 test('subpath entry points export their helpers', () => {
   assert.deepEqual(Object.keys(sarif).sort(), ['findRepoRoot', 'relativizeSarifUris']);
-  assert.deepEqual(Object.keys(testing).sort(), ['driveSubtaskWorker']);
+  assert.deepEqual(Object.keys(testing).sort(), [
+    'createRunnerTestContext', 'driveSubtaskWorker',
+  ]);
 });
