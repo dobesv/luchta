@@ -546,7 +546,7 @@ tasks: {
 
 A `luchta 0.3.7` → `luchta 0.3.8` bump now selects their packages under `luchta run format lint --since main`, even with no source changes. `tools` controls `--since` selection, while the prerequisite enforces the running version only when protected tasks execute. Keep the prerequisite free of `cache` and `inputs` so a previous success cannot hide a mismatch and `--since` can still run it. Graph queries and unrelated tasks can run with a different pin.
 
-`tools` doesn't add `.tool-versions` to cache hashes; worker-reported tool versions already invalidate cached results once tasks are selected. If a worker does not report `tool_version`, `--since` selects the task but its cache key is unchanged, so a cache-enabled task can reuse old outputs. To bust the cache reliably, read the pinned version from `.tool-versions` in the config script and pass it to [`cache.nonce`](#cache-nonce-force-busting-stale-cache) or an [`env`](#environment-variables) `value`. Listing `"#.tool-versions"` in [`inputs`](#input-pattern-prefixes) only works if the worker preserves declared inputs instead of replacing them at resolve time. Tool-version selection applies to `--since`, not watch mode.
+`tools` doesn't add `.tool-versions` to cache hashes; worker-reported tool versions already invalidate cached results once tasks are selected. If a worker does not report `tool_version`, `--since` selects the task but its cache key is unchanged, so a cache-enabled task can reuse old outputs. To bust the cache reliably, read the pinned version from `.tool-versions` in the config script and pass it to [`cache.nonce`](#cache-nonce-force-busting-stale-cache) or an [`env`](#environment-variables) `value`. Listing `"#.tool-versions"` in [`inputs`](#input-pattern-prefixes) only works if the worker preserves declared inputs instead of replacing them at resolve time, as the bundled workers do. Tool-version selection applies to `--since`, not watch mode.
 
 Additional targeting rules:
 - **AND Logic**: Filters across dimensions are combined, including `--since` (e.g. `-p pkg --since main build` matches goals where package name matches `pkg`, task name matches `build`, and package is in affected set).
@@ -2079,7 +2079,7 @@ Standard worker binaries are resolved via `PATH`. They ship inside each release 
   - Declaration emit can report TS2883 ("inferred type ... cannot be named") where `luchta-tsc-worker` succeeds:
     (a) an exported inferred type references a package listed only in `devDependencies` (TypeScript 7.1 excludes `devDependencies` when deciding which packages a declaration may import; the Go worker's older compiler doesn't), and
     (b) under PnP, an inferred type needs a package the workspace doesn't declare itself (the Go worker emits an import that consumers can't resolve). Fix: add an explicit type annotation or declare the dependency.
-- **luchta-ast-grep-worker** scans source files in-process using the custom rules in `sgconfig.yml`. Inline `ast-grep-ignore` comments have the same next-line, same-line, file-level, and rule-specific suppression semantics as the ast-grep CLI, and suppressed matches are also excluded from `--fix`.
+- **luchta-ast-grep-worker** scans source files in-process using the custom rules in `sgconfig.yml`. Inline `ast-grep-ignore` comments have the same next-line, same-line, file-level, and rule-specific suppression semantics as the ast-grep CLI, and suppressed matches are also excluded from `--fix`. The task's cache covers `package.json`, `**/*`, `.gitignore`, and the `sgconfig.yml` and rule files inside the task's `cwd`, plus whatever the task lists in [`inputs`](#input-pattern-prefixes). A config or rule directory in a parent directory isn't added, so list it yourself (for example `#sgconfig.yml` and `#rules/**`). A `!` pattern also excludes files from the worker's own patterns. It only affects the cache; excluded files are still scanned.
 - **luchta-yarn-worker** runs `package.json` scripts for Yarn Plug'n'Play
   projects. The task's `command` is the script name (defaulting to the task
   name); anything after it is appended to the script as extra arguments.
@@ -2163,6 +2163,20 @@ Luchta bundles three in-process workers built on the oxc toolchain (git-pinned t
   ```
 
   **Config discovery:** Finds `.oxlintrc.json` or `.oxlintrc.jsonc` by walking ancestor directories from the task's `cwd`. JavaScript/TypeScript config (`oxlint.config.ts`) is not supported.
+
+  **Inputs:** The task's cache covers `package.json`, `src/**`, `.oxlintrc.json`, `.oxlintrc.jsonc`, `.gitignore`, `.ignore`, `.oxlintignore` and `oxlint-suppressions.json` in the task's `cwd`, plus whatever the task lists in [`inputs`](#input-pattern-prefixes). The worker doesn't add a config found in a parent directory or source files outside `src/`, so list those yourself, along with any `--config` file not named above. A `!` pattern also excludes files from the worker's own patterns. It only affects the cache; excluded files are still linted.
+
+  For example:
+
+  ```typescript
+  tasks: {
+    lint: {
+      worker: "oxlint",
+      cache: {},
+      inputs: ["#.oxlintrc.json", "scripts/**", "!src/generated/**"]
+    }
+  }
+  ```
 
   **Type-aware linting:** Supported via the external `oxlint-tsgolint` binary.
   - **Enable:** Set `options.typeAware: true` (and `typeCheck`) in `.oxlintrc`, or use `OXLINT_OPTS="--type-aware --type-check"`.

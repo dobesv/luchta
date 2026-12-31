@@ -254,16 +254,21 @@ fn resolve_modifies_inputs_when_rules_exist() {
 }
 
 #[test]
-fn resolve_preserves_repo_root_hash_inputs_when_rules_exist() {
+fn resolve_adds_worker_inputs_to_declared_ones() {
     let fixture = tempdir().expect("tempdir");
     write_fixture_rule_set(fixture.path());
     let mut request =
-        resolve_task_request("resolve-rules-hash", Some(fixture.path()), ResolveMode::Run);
-    request.inputs = vec![
-        "#sgconfig.yml".to_owned(),
-        "#etc/ast-grep/rules/**/*.yml".to_owned(),
-        "src/**".to_owned(),
-    ];
+        resolve_task_request("resolve-declared", Some(fixture.path()), ResolveMode::Run);
+    request.inputs = [
+        "#.oxlintrc.json",
+        "^^package.json",
+        "pkg#path",
+        "src/**",
+        "!excluded",
+        "sgconfig.yml",
+    ]
+    .map(str::to_owned)
+    .to_vec();
     let input = format!("{}\n", resolve_line(request));
     let (output, stderr) = run_worker(&input);
     assert!(stderr.is_empty(), "unexpected worker stderr: {stderr}");
@@ -271,18 +276,21 @@ fn resolve_preserves_repo_root_hash_inputs_when_rules_exist() {
         .iter()
         .find(|value| value["type"].as_str() == Some("resolved"))
         .expect("resolved message");
-    assert_eq!(resolved["id"].as_str(), Some("resolve-rules-hash"));
+    assert_eq!(resolved["id"].as_str(), Some("resolve-declared"));
     assert_eq!(resolved["result"]["decision"].as_str(), Some("modify"));
     assert_eq!(
         resolved["result"]["inputs"],
         serde_json::json!([
-            "#etc/ast-grep/rules/**/*.yml",
-            "#sgconfig.yml",
+            "!excluded",
+            "#.oxlintrc.json",
             "**/*",
             ".gitignore",
+            "^^package.json",
             "package.json",
+            "pkg#path",
             "rules/no-console-log.yml",
-            "sgconfig.yml"
+            "sgconfig.yml",
+            "src/**"
         ])
     );
 }
