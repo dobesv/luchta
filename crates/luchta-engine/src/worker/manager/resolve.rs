@@ -10,7 +10,8 @@ use tokio::time::Instant;
 use super::{write_diagnostic, WorkerError, WorkerManager};
 use crate::{
     worker::{
-        handle::{KillGroupOnDrop, WorkerHandle},
+        handle::WorkerHandle,
+        io_tasks::evict_worker_handle,
         protocol::{ResolveResult, ResolveTask, WorkerMessage, WorkerResponse},
     },
     TaskResolver,
@@ -52,7 +53,7 @@ impl WorkerManager {
             biased;
             outcome = exchange => outcome,
             () = self.watch_for_silence(worker_name, &handle, &id) => {
-                self.kill_unresponsive(worker_name, &handle).await;
+                self.kill_unresponsive(&handle).await;
                 return Err(self.resolve_timeout_error(worker_name, &handle, &id).await);
             }
         };
@@ -67,13 +68,15 @@ impl WorkerManager {
     }
 
     /// Returns once the worker has been silent for the whole limit, after
-    /// warning about it on the way.
+    /// warning about it on the way. Never returns if the worker is being
+    /// stopped by then. That ends the request by itself, with the reason the
+    /// worker was stopped for, which may be a crash to retry.
     async fn watch_for_silence(&self, worker_name: &str, handle: &WorkerHandle, id: &str) {
         let clock = &handle.reply_clock;
         let sent = Instant::now();
         if self.resolve_warning_delay < self.resolve_timeout {
             clock.silence(sent, self.resolve_warning_delay).await;
-            if clock.claim_warning() {
+            if !handle.is_stopping() && clock.claim_warning() {
                 write_diagnostic(
                     None,
                     &format!(
@@ -85,26 +88,18 @@ impl WorkerManager {
             }
         }
         clock.silence(sent, self.resolve_timeout).await;
+        if handle.is_stopping() {
+            std::future::pending::<()>().await;
+        }
     }
 
-    /// Evict the worker, so that later requests get a fresh process, and kill
-    /// its process group. Closes the channels of the other jobs on it, so that
-    /// they fail or retry. Does nothing if another request is already doing this.
-    ///
-    /// Both still happen if this future is dropped. The guard is out here, not
-    /// in the task, so that dropping it kills the group at once; the task then
-    /// sees the exit and closes the channels. Nothing else would close them:
-    /// the reader, writer and reaper leave that to `shutdown` once it starts.
-    pub(super) async fn kill_unresponsive(&self, worker_name: &str, handle: &Arc<WorkerHandle>) {
-        if !handle.reply_clock.claim_kill() {
-            return;
-        }
-        let _kill = KillGroupOnDrop(handle.pgid);
-        self.evict_if_current(worker_name, handle).await;
-        let handle = Arc::clone(handle);
-        let shutdown = tokio::spawn(async move { handle.shutdown(Duration::ZERO).await });
-        // Fails only if the runtime is stopping, which drops the jobs too.
-        let _ = shutdown.await;
+    /// Evict the worker, so that later requests get a fresh process, and stop
+    /// it. The other jobs on it fail or retry.
+    pub(super) async fn kill_unresponsive(&self, handle: &Arc<WorkerHandle>) {
+        handle.reply_clock.set_unresponsive();
+        handle.start_teardown(Duration::ZERO);
+        evict_worker_handle(&self.workers, handle).await;
+        handle.shutdown(Duration::ZERO).await;
     }
 
     async fn resolve_timeout_error(
@@ -128,4 +123,4 @@ impl WorkerManager {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

@@ -3,7 +3,6 @@
 //! time in `reply_clock`.
 
 use std::{
-    collections::HashMap,
     fs,
     path::Path,
     sync::{atomic::Ordering, Arc},
@@ -14,7 +13,7 @@ use futures::future::join_all;
 use luchta_types::WorkerDefinition;
 use luchta_worker::{ResolveDecision, ResolveMode, ResolveTask, WorkerRequest};
 use tempfile::TempDir;
-use tokio::{process::Command, time::Instant};
+use tokio::time::Instant;
 
 use super::super::tests::{wait_for_startup_file, write_worker_script};
 use crate::{worker::handle::WorkerHandle, TaskResolver, WorkerManager};
@@ -39,13 +38,20 @@ reply() {
 accept() { reply resolved '"result":{"decision":"accept"}'; }
 "#;
 
-struct Fixture {
-    dir: TempDir,
-    manager: WorkerManager,
+pub(in crate::worker::manager) struct Fixture {
+    pub(in crate::worker::manager) dir: TempDir,
+    pub(in crate::worker::manager) manager: WorkerManager,
 }
 
 impl Fixture {
     fn new(body: &str, limit: Duration) -> Self {
+        let mut fixture = Self::with_workers(&["fake"], body);
+        fixture.manager = fixture.manager.with_resolve_timeout(limit);
+        fixture
+    }
+
+    /// One worker per name, all running the same script.
+    pub(in crate::worker::manager) fn with_workers(names: &[&str], body: &str) -> Self {
         let dir = TempDir::new().expect("tempdir");
         let script = format!("#!/bin/sh\nDIR='{}'\n{PRELUDE}{body}", dir.path().display());
         let path = write_worker_script(dir.path(), "worker.sh", &script);
@@ -57,14 +63,16 @@ impl Fixture {
             env: std::collections::BTreeMap::new(),
             cache: None,
         };
-        let manager = WorkerManager::new(HashMap::from([("fake".to_owned(), definition)]))
-            .with_resolve_timeout(limit);
+        let definitions = names
+            .iter()
+            .map(|name| ((*name).to_owned(), definition.clone()));
+        let manager = WorkerManager::new(definitions.collect());
         Self { dir, manager }
     }
 
     /// Starts the worker and waits until its script has written `$DIR/{file}`,
     /// so that slow process startup doesn't use up a request's limit.
-    async fn start(&self, file: &str) -> Arc<WorkerHandle> {
+    pub(in crate::worker::manager) async fn start(&self, file: &str) -> Arc<WorkerHandle> {
         let handle = self.manager.get_or_spawn("fake").await.expect("spawn");
         wait_for_startup_file(&self.dir.path().join(file)).await;
         handle
@@ -75,7 +83,7 @@ impl Fixture {
     }
 }
 
-fn read(path: &Path) -> String {
+pub(in crate::worker::manager) fn read(path: &Path) -> String {
     fs::read_to_string(path).unwrap_or_else(|error| panic!("read {}: {error}", path.display()))
 }
 
@@ -92,22 +100,23 @@ fn task(id: &str) -> ResolveTask {
     }
 }
 
-/// Waits until the process named in `pid_file` is gone or a zombie. An orphan
-/// stays a zombie where nothing reaps it, as in some containers.
+/// Whether the process runs. An orphan stays a zombie where nothing reaps it,
+/// as in some containers, so a zombie doesn't count.
+pub(in crate::worker::manager) fn is_running(pid: &str) -> bool {
+    let output = std::process::Command::new("ps")
+        .args(["-o", "stat=", "-p", pid])
+        .output()
+        .expect("run ps");
+    let state = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    !state.is_empty() && !state.starts_with('Z')
+}
+
+/// Waits until the process named in `pid_file` stops running.
 async fn assert_stops_running(pid_file: &Path) {
     let pid = read(pid_file).trim().to_owned();
     let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        let output = Command::new("ps")
-            .args(["-o", "stat=", "-p", &pid])
-            .output()
-            .await
-            .expect("run ps");
-        let state = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-        if state.is_empty() || state.starts_with('Z') {
-            return;
-        }
-        assert!(Instant::now() < deadline, "process {pid} still {state}");
+    while is_running(&pid) {
+        assert!(Instant::now() < deadline, "process {pid} still runs");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
@@ -213,7 +222,7 @@ while :; do sleep 60; done
     wait_for_startup_file(&worker.dir.path().join("child")).await;
 
     // Shorter than the wait between SIGTERM and SIGKILL.
-    let kill = worker.manager.kill_unresponsive("fake", &handle);
+    let kill = worker.manager.kill_unresponsive(&handle);
     let cancelled = tokio::time::timeout(Duration::from_millis(100), kill).await;
 
     assert!(
@@ -245,6 +254,33 @@ async fn steady_replies_may_take_longer_than_the_limit_in_total() {
 
     assert!(start.elapsed() > limit, "the queue was too short to matter");
     assert_eq!(worker.starts(), 1);
+    worker.manager.shutdown().await;
+}
+
+/// The first process breaks off the connection and then takes longer to stop
+/// than the limit.
+#[tokio::test]
+async fn crash_is_retried_even_if_stopping_the_worker_takes_longer_than_the_limit() {
+    let worker = Fixture::new(
+        r#"if [ "$(wc -l < "$DIR/starts")" -eq 1 ]; then
+  trap '' TERM
+  IFS= read -r line
+  exec >&-
+  while :; do sleep 60; done
+fi
+while IFS= read -r line; do accept; done
+"#,
+        Duration::from_secs(3),
+    );
+    worker.start("starts").await;
+
+    let resolves = ["pkg#a", "pkg#b"].map(|id| worker.manager.resolve("fake", task(id)));
+    for outcome in join_all(resolves).await {
+        let result = outcome.expect("the crash is retried");
+        assert!(matches!(result.decision, ResolveDecision::Accept));
+    }
+
+    assert_eq!(worker.starts(), 2);
     worker.manager.shutdown().await;
 }
 

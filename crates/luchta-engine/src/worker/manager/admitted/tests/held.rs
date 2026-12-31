@@ -363,7 +363,7 @@ async fn kill_of_silent_worker_while_held_retries_with_parent_weight() {
         let held = HeldRun::at(stage).await;
         let manager = &held.rig.manager;
         let handle = manager.get_or_spawn("fake").await.expect("live worker");
-        manager.kill_unresponsive("fake", &handle).await;
+        manager.kill_unresponsive(&handle).await;
         retries_with_parent_weight(held.rig, held.run, held.sibling).await;
     }
 }

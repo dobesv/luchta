@@ -1,6 +1,6 @@
 use std::{
     io,
-    process::{ExitStatus, Stdio},
+    process::Stdio,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -11,7 +11,7 @@ use std::{
 use tokio::{
     io::AsyncWriteExt,
     process::{Child, ChildStdin, ChildStdout},
-    sync::{mpsc, Mutex, Notify},
+    sync::{Mutex, Notify},
     task::JoinHandle,
     time::timeout,
 };
@@ -22,11 +22,12 @@ use crate::{sched_trace::IoCounters, ExecutionLogSink};
 
 use super::{
     handle::{
-        JobMap, SharedWriterTx, StderrContext, WorkerCrashState, WorkerHandle, WorkerRegistry,
-        WriterContext, WriterRuntime,
+        JobMap, StderrContext, WorkerCrashState, WorkerHandle, WorkerRegistry, WriterContext,
+        WriterRuntime,
     },
     protocol::{LogStream, WorkerMessage, WorkerResponse},
     reply_clock::ReplyClock,
+    teardown::CRASH_EXIT_WAIT,
 };
 
 // Worker report payloads can be large (e.g. multi-MiB SARIF), so the per-line
@@ -39,6 +40,7 @@ pub(crate) struct ReaderContext {
     pub(crate) is_shutdown: Arc<std::sync::atomic::AtomicBool>,
     pub(crate) crash_state: Arc<Mutex<WorkerCrashState>>,
     pub(crate) reply_clock: Arc<ReplyClock>,
+    pub(crate) handle: std::sync::Weak<WorkerHandle>,
 }
 
 pub(crate) struct LogLineContext<'a> {
@@ -138,56 +140,44 @@ pub(crate) fn spawn_writer_task(context: WriterContext) -> JoinHandle<()> {
 }
 
 pub(crate) struct ReaperContext {
-    pub(crate) worker: String,
     pub(crate) workers: WorkerRegistry,
     pub(crate) handle: std::sync::Weak<WorkerHandle>,
-    pub(crate) child: Arc<Mutex<Option<Child>>>,
-    pub(crate) exit_notify: Arc<Notify>,
-    pub(crate) exited: Arc<AtomicBool>,
-    pub(crate) writer_tx: SharedWriterTx,
-    pub(crate) jobs: JobMap,
-    pub(crate) is_shutdown: Arc<std::sync::atomic::AtomicBool>,
-    pub(crate) crash_state: Arc<Mutex<WorkerCrashState>>,
+    pub(crate) child: Child,
 }
 
-pub(crate) fn spawn_reaper_task(context: ReaperContext) -> JoinHandle<()> {
+/// Reaps the worker's shell. It isn't part of the teardown, so that a shell
+/// that outlives the teardown's wait is still reaped when it does exit.
+pub(crate) fn spawn_reaper_task(mut context: ReaperContext) -> JoinHandle<()> {
     tokio::spawn(async move {
-        let reap_result = reap_child(Arc::clone(&context.child)).await;
-        match reap_result {
-            Ok(Some(status)) => context.crash_state.lock().await.set_status(status),
-            Ok(None) => {}
-            Err(error) => context.crash_state.lock().await.set_wait_error(error),
+        let reaped = context.child.wait().await;
+        let Some(handle) = context.handle.upgrade() else {
+            return;
+        };
+        // Nothing holds the pgid any more unless descendants are left, so check
+        // before doing anything else.
+        handle.group.signal(0);
+        match reaped {
+            Ok(status) => handle.crash_state.lock().await.set_status(status),
+            Err(error) => handle.crash_state.lock().await.set_wait_error(error),
         }
-        context.exited.store(true, Ordering::SeqCst);
-        context.exit_notify.notify_waiters();
+        handle.exited.store(true, Ordering::SeqCst);
+        handle.exit_notify.notify_waiters();
 
-        clear_writer_sender(context.writer_tx.as_ref());
-        evict_worker_handle(&context.workers, &context.worker, &context.handle).await;
-
-        if !context
-            .is_shutdown
-            .load(std::sync::atomic::Ordering::SeqCst)
-        {
-            crash_all_jobs(&context.jobs).await;
-        }
+        evict_worker_handle(&context.workers, &handle).await;
+        // The shell may have left descendants behind, and jobs on the worker
+        // need their channels closed.
+        handle.start_teardown(Duration::ZERO);
     })
 }
 
-async fn evict_worker_handle(
-    workers: &WorkerRegistry,
-    worker_name: &str,
-    handle: &std::sync::Weak<WorkerHandle>,
-) {
-    let Some(handle) = handle.upgrade() else {
-        return;
-    };
-
+/// Takes the worker out of the registry, unless a newer one has replaced it.
+pub(crate) async fn evict_worker_handle(workers: &WorkerRegistry, handle: &Arc<WorkerHandle>) {
     let mut workers = workers.lock().await;
     if workers
-        .get(worker_name)
-        .is_some_and(|current| Arc::ptr_eq(current, &handle))
+        .get(&handle.name)
+        .is_some_and(|current| Arc::ptr_eq(current, handle))
     {
-        workers.remove(worker_name);
+        workers.remove(&handle.name);
     }
 }
 
@@ -249,12 +239,19 @@ async fn route_worker_response(jobs: &JobMap, line: &str) -> Result<(), serde_js
     Ok(())
 }
 
+/// Nobody reads the worker's stdout any more, so it can't answer any job. Stops
+/// the worker too: one without jobs would otherwise be given the next one.
+// qual:allow(iosp) — both steps depend on what is left of the worker: open job
+// channels, and a handle.
 async fn crash_reader_jobs(context: &ReaderContext) {
     if !context
         .is_shutdown
         .load(std::sync::atomic::Ordering::SeqCst)
     {
         crash_all_jobs(&context.jobs).await;
+    }
+    if let Some(handle) = context.handle.upgrade() {
+        handle.start_teardown(CRASH_EXIT_WAIT);
     }
 }
 
@@ -302,27 +299,6 @@ async fn write_request_line(stdin: &mut ChildStdin, line: &str) -> io::Result<()
     stdin.flush().await
 }
 
-pub(crate) async fn collect_worker_handles(
-    workers: &WorkerRegistry,
-) -> Vec<Arc<super::handle::WorkerHandle>> {
-    let mut workers = workers.lock().await;
-    workers.drain().map(|(_, handle)| handle).collect()
-}
-
-pub(crate) fn clear_writer_sender(writer_tx: &Mutex<Option<mpsc::Sender<WorkerMessage>>>) {
-    if let Ok(mut writer_tx) = writer_tx.try_lock() {
-        writer_tx.take();
-    }
-}
-
-pub(crate) fn abort_task_handles(tasks: &Mutex<Vec<JoinHandle<()>>>) {
-    if let Ok(mut tasks) = tasks.try_lock() {
-        for task in tasks.drain(..) {
-            task.abort();
-        }
-    }
-}
-
 pub(crate) async fn wait_for_exit_signal(
     exit_notify: &Arc<Notify>,
     exited: &Arc<AtomicBool>,
@@ -342,24 +318,6 @@ pub(crate) async fn wait_for_exit_signal(
     }
 
     timeout(shutdown_timeout, notified).await
-}
-
-pub(crate) async fn wait_for_reaper_completion(reaper_task: &Mutex<Option<JoinHandle<()>>>) {
-    let task = reaper_task.lock().await.take();
-    if let Some(task) = task {
-        let _ = task.await;
-    }
-}
-
-async fn reap_child(child: Arc<Mutex<Option<Child>>>) -> io::Result<Option<ExitStatus>> {
-    let mut child_guard = child.lock().await;
-    let Some(process) = child_guard.as_mut() else {
-        return Ok(None);
-    };
-
-    let status = process.wait().await;
-    child_guard.take();
-    status.map(Some)
 }
 
 pub(crate) async fn crash_all_jobs(jobs: &JobMap) {
@@ -386,31 +344,6 @@ pub(crate) fn print_log_line(context: LogLineContext<'_>, stream: LogStream, lin
     match stream {
         LogStream::Stdout => println!("{} {}", prefix, line),
         LogStream::Stderr => eprintln!("{} {}", prefix, line),
-    }
-}
-
-/// Politely ask the worker's process group to terminate (SIGTERM), giving the
-/// worker and its children (e.g. node/babel) a chance to exit cleanly instead
-/// of being hard-killed mid-write, which avoids stack-trace spam on the
-/// terminal.
-pub(crate) fn terminate_process_group(pgid: i32) {
-    // SAFETY: `libc::kill` is async-signal-safe. `pgid` is the worker's process
-    // group id captured at spawn (the worker runs in its own group via
-    // `process_group(0)`), so signalling `-pgid` targets only that worker and
-    // its descendants. A stale pgid simply yields ESRCH, which is harmless.
-    unsafe {
-        libc::kill(-pgid, libc::SIGTERM);
-    }
-}
-
-/// Forcibly kill the worker's process group (SIGKILL). Used as the fallback
-/// after a SIGTERM grace period, or when an immediate, unconditional kill is
-/// required.
-pub(crate) fn kill_process_group(pgid: i32) {
-    // SAFETY: see `terminate_process_group` — `libc::kill` is async-signal-safe
-    // and `-pgid` targets only the worker's own process group.
-    unsafe {
-        libc::kill(-pgid, libc::SIGKILL);
     }
 }
 
@@ -481,6 +414,7 @@ mod tests {
             is_shutdown: Arc::new(AtomicBool::new(false)),
             crash_state: Arc::clone(&crash_state),
             reply_clock: Arc::new(ReplyClock::new()),
+            handle: std::sync::Weak::new(),
         };
 
         let line = r#"{"type":"spawnSubtasks","id":"pkg#build","version":-1,"subtasks":[]}"#;
@@ -513,6 +447,7 @@ mod tests {
             is_shutdown: Arc::new(AtomicBool::new(false)),
             crash_state: Arc::clone(&crash_state),
             reply_clock: Arc::new(ReplyClock::new()),
+            handle: std::sync::Weak::new(),
         };
 
         let (mut writer, reader) = tokio::io::duplex(MAX_LINE_LENGTH + 1024);
@@ -548,6 +483,7 @@ mod tests {
             is_shutdown: Arc::new(AtomicBool::new(false)),
             crash_state: Arc::clone(&crash_state),
             reply_clock: Arc::new(ReplyClock::new()),
+            handle: std::sync::Weak::new(),
         };
 
         let io_error = std::io::Error::new(std::io::ErrorKind::BrokenPipe, "pipe gone");
@@ -628,6 +564,7 @@ mod tests {
                 is_shutdown: Arc::new(AtomicBool::new(false)),
                 crash_state: Arc::new(Mutex::new(WorkerCrashState::default())),
                 reply_clock: Arc::clone(&clock),
+                handle: std::sync::Weak::new(),
             },
             child.stdout.take().expect("piped stdout"),
             Arc::clone(&io),

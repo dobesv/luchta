@@ -18,13 +18,14 @@ use std::{
 
 use luchta_worker::{SubtaskSpec, WorkerDonePayload};
 use serde_json::json;
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 
 use super::{write_diagnostic, WorkerError, WorkerManager};
 use crate::{
     admission::{RunAdmission, TracedPermit},
     worker::{
         handle::{SharedWriterTx, WorkerHandle},
+        io_tasks::evict_worker_handle,
         protocol::{WorkerMessage, WorkerRequest, WorkerResponse},
     },
     ExecutionLogSink,
@@ -51,6 +52,8 @@ struct Attempt<'a> {
     offered: Option<u32>,
     job_id: String,
     source: GrantSource,
+    /// What the worker sends for this job.
+    frames: mpsc::Receiver<WorkerResponse>,
     announced: HashSet<String>,
     queue: VecDeque<(String, u32)>,
     /// The one acquisition in progress: the next subtask's, or the parent
@@ -70,9 +73,9 @@ impl<'a> Attempt<'a> {
         admission: &'a mut RunAdmission,
         attempt: u32,
         offered: Option<u32>,
-        job: (String, SharedWriterTx),
+        (job_id, frames): (String, mpsc::Receiver<WorkerResponse>),
+        writer_tx: SharedWriterTx,
     ) -> Self {
-        let (job_id, writer_tx) = job;
         let source = GrantSource {
             budget: Arc::clone(&admission.budget),
             attempt,
@@ -84,6 +87,7 @@ impl<'a> Attempt<'a> {
             offered,
             job_id,
             source,
+            frames,
             announced: HashSet::new(),
             queue: VecDeque::new(),
             pending: None,
@@ -91,15 +95,6 @@ impl<'a> Attempt<'a> {
             dispatched: HashMap::new(),
             running: watch::channel(0).0,
         }
-    }
-
-    async fn next_grant(&mut self) -> Grant {
-        let Some(pending) = self.pending.as_mut() else {
-            return std::future::pending().await;
-        };
-        let grant = pending.await;
-        self.pending = None;
-        grant
     }
 
     fn start_next(&mut self) {
@@ -151,11 +146,24 @@ impl<'a> Attempt<'a> {
         Ok(())
     }
 
-    /// Stop granting: cancel the pending acquisition and drop queued keys.
-    fn stop_granting(&mut self) {
+    /// The job is over, but its worker still has to stop. Meanwhile it must
+    /// not keep a place in the queue for weight. Nor may it leave its frames
+    /// unread: once its channel is full, the worker's reader blocks on it and
+    /// the other jobs' last frames are lost.
+    fn abandon(&mut self) {
         self.pending = None;
         self.queue.clear();
+        self.frames.close();
     }
+}
+
+async fn next_grant(pending: &mut Option<GrantFuture>) -> Grant {
+    let Some(acquisition) = pending.as_mut() else {
+        return std::future::pending().await;
+    };
+    let grant = acquisition.await;
+    *pending = None;
+    grant
 }
 
 fn protocol_error(worker_name: &str, job_id: &str, detail: String) -> WorkerError {
@@ -202,17 +210,23 @@ impl WorkerManager {
     ) -> Result<WorkerDonePayload, WorkerError> {
         let offered = request.subtask_version();
         let handle = self.worker_for_job(worker_name, &request.id).await?;
-        let (job_id, mut rx) = self
-            .dispatch_message(worker_name, &handle, WorkerMessage::Run(request))
+        let (job_id, frames) = self
+            .dispatch_message(&handle, WorkerMessage::Run(request))
             .await?;
         let writer_tx = Arc::clone(&handle.writer_tx);
-        let mut state = Attempt::new(admission, attempt, offered, (job_id.clone(), writer_tx));
+        let mut state = Attempt::new(
+            admission,
+            attempt,
+            offered,
+            (job_id.clone(), frames),
+            writer_tx,
+        );
 
         let outcome = loop {
             let event = tokio::select! {
                 biased;
-                grant = state.next_grant() => AttemptEvent::Grant(grant),
-                response = rx.recv() => AttemptEvent::Frame(response),
+                grant = next_grant(&mut state.pending) => AttemptEvent::Grant(grant),
+                response = state.frames.recv() => AttemptEvent::Frame(response),
             };
             if let Some(outcome) = self
                 .attempt_step(worker_name, (&handle, sink), &mut state, event)
@@ -244,9 +258,10 @@ impl WorkerManager {
                 state.on_resumed(permit);
                 None
             }
-            AttemptEvent::Grant(Grant::WriteFailed) | AttemptEvent::Frame(None) => Some(Err(self
-                .crashed_error_for(worker_name, handle, &state.job_id)
-                .await)),
+            AttemptEvent::Grant(Grant::WriteFailed) | AttemptEvent::Frame(None) => {
+                state.abandon();
+                Some(Err(self.crashed_error_for(handle, &state.job_id).await))
+            }
             AttemptEvent::Frame(Some(response)) => {
                 let response =
                     self.consume_stream_frame(worker_name, &state.job_id, sink, response)?;
@@ -301,7 +316,7 @@ impl WorkerManager {
             .await))
     }
 
-    /// A live protocol violation: stop granting, evict and terminate the
+    /// A live protocol violation: abandon the job, evict and terminate the
     /// worker so sibling jobs go through crash handling (including their
     /// retry), and fail this job. The attempt's weight is released by the
     /// caller once the job is torn down.
@@ -312,9 +327,10 @@ impl WorkerManager {
         state: &mut Attempt<'_>,
         detail: String,
     ) -> WorkerError {
-        state.stop_granting();
+        state.abandon();
+        handle.start_teardown(Duration::ZERO);
         self.remove_job(handle, &state.job_id).await;
-        self.evict_if_current(worker_name, handle).await;
+        evict_worker_handle(&self.workers, handle).await;
         handle.shutdown(Duration::ZERO).await;
         protocol_error(worker_name, &state.job_id, detail)
     }

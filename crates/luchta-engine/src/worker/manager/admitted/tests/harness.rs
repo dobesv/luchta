@@ -34,14 +34,20 @@ pub(crate) const LIMIT: Duration = Duration::from_secs(20);
 
 /// Pipes worker stdin to the test's socket and the socket to worker stdout.
 /// Exits when either side closes, which the engine sees as the worker exiting.
+/// With one more argument it ignores SIGTERM and a closed stdin.
 const RELAY: &str = r#"
-import os, socket, sys, threading
+import os, signal, socket, sys, threading
+stubborn = len(sys.argv) > 2
+if stubborn:
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
 sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 sock.connect(sys.argv[1])
 def upstream():
     while True:
         data = sys.stdin.buffer.read1(65536)
         if not data:
+            if stubborn:
+                return
             os._exit(0)
         sock.sendall(data)
 threading.Thread(target=upstream, daemon=True).start()
@@ -64,6 +70,7 @@ pub(crate) async fn within<F: std::future::Future>(what: &str, future: F) -> F::
 pub(crate) struct Conn {
     lines: Lines<BufReader<OwnedReadHalf>>,
     writer: OwnedWriteHalf,
+    pub(crate) pid: String,
     /// Latest grant token received per (job id, key), echoed by `subtask_done`.
     grants: HashMap<(String, String), u64>,
 }
@@ -419,8 +426,21 @@ impl Rig {
         Self::configured(max, |executor| executor)
     }
 
+    /// Workers that keep running until SIGKILL, a second into their teardown.
+    pub(crate) fn stubborn(max: u32) -> Self {
+        Self::build(max, "stubborn", |executor| executor)
+    }
+
     pub(crate) fn configured(
         max: u32,
+        configure: impl FnOnce(WeightedExecutor) -> WeightedExecutor,
+    ) -> Self {
+        Self::build(max, "", configure)
+    }
+
+    fn build(
+        max: u32,
+        relay_argument: &str,
         configure: impl FnOnce(WeightedExecutor) -> WeightedExecutor,
     ) -> Self {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -433,7 +453,7 @@ impl Rig {
             "fake".to_owned(),
             WorkerDefinition {
                 command: format!(
-                    "python3 -u {} {}",
+                    "python3 -u {} {} {relay_argument}",
                     shell_single_quote(&relay.to_string_lossy()),
                     shell_single_quote(&socket.to_string_lossy())
                 ),
@@ -465,10 +485,13 @@ impl Rig {
         let (stream, _) = within("worker connection", self.listener.accept())
             .await
             .expect("accept worker");
+        let peer = stream.peer_cred().expect("peer credentials");
+        let pid = peer.pid().expect("peer pid").to_string();
         let (read, writer) = stream.into_split();
         Conn {
             lines: BufReader::new(read).lines(),
             writer,
+            pid,
             grants: HashMap::new(),
         }
     }

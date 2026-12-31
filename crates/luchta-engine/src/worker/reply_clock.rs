@@ -58,10 +58,9 @@ impl ReplyClock {
         !self.warned.swap(true, Ordering::SeqCst)
     }
 
-    /// Give up on this process. True for the first caller only, which is the
-    /// one that has to kill it.
-    pub(crate) fn claim_kill(&self) -> bool {
-        !self.unresponsive.swap(true, Ordering::SeqCst)
+    /// Give up on this process.
+    pub(crate) fn set_unresponsive(&self) {
+        self.unresponsive.store(true, Ordering::SeqCst);
     }
 
     /// Whether some resolve request already gave up on this process.
@@ -138,11 +137,11 @@ mod tests {
     }
 
     #[test]
-    fn warning_and_kill_are_each_claimed_once() {
+    fn a_process_is_warned_about_once_and_stays_given_up() {
         let clock = ReplyClock::new();
         assert!(clock.claim_warning() && !clock.claim_warning());
         assert!(!clock.is_unresponsive());
-        assert!(clock.claim_kill() && !clock.claim_kill());
+        clock.set_unresponsive();
         assert!(clock.is_unresponsive());
     }
 }

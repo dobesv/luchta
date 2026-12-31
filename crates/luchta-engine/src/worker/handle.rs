@@ -1,19 +1,23 @@
 use std::{
     collections::{HashMap, VecDeque},
     process::ExitStatus,
-    sync::{atomic::AtomicBool, Arc},
-    time::Duration,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, MutexGuard, PoisonError,
+    },
 };
 
 use tokio::{
-    process::{Child, ChildStderr, ChildStdin},
-    sync::{mpsc, Mutex, Notify},
+    process::{ChildStderr, ChildStdin},
+    sync::{mpsc, watch, Mutex, Notify},
     task::JoinHandle,
 };
 
 use super::{
+    process_group::ProcessGroup,
     protocol::{WorkerMessage, WorkerResponse},
     reply_clock::ReplyClock,
+    teardown::TeardownState,
 };
 
 pub(crate) type JobSender = mpsc::Sender<WorkerResponse>;
@@ -35,6 +39,8 @@ pub(crate) struct WorkerCrashState {
     pub(crate) wait_error: Option<String>,
     pub(crate) stderr_tail: VecDeque<String>,
     pub(crate) command_line: String,
+    /// We signalled the worker while it ran, so its status isn't its own doing.
+    stopped_by_luchta: bool,
 }
 
 impl Default for WorkerCrashState {
@@ -44,6 +50,7 @@ impl Default for WorkerCrashState {
             wait_error: None,
             stderr_tail: VecDeque::with_capacity(STDERR_TAIL_LIMIT),
             command_line: String::new(),
+            stopped_by_luchta: false,
         }
     }
 }
@@ -64,6 +71,10 @@ impl WorkerCrashState {
         self.status = Some(status);
     }
 
+    pub(crate) fn set_stopped_by_luchta(&mut self) {
+        self.stopped_by_luchta = true;
+    }
+
     pub(crate) fn set_wait_error(&mut self, error: std::io::Error) {
         self.wait_error = Some(error.to_string());
     }
@@ -72,7 +83,12 @@ impl WorkerCrashState {
         let mut detail = Vec::new();
 
         if let Some(status) = self.status {
-            detail.push(format_exit_status(status));
+            let by_luchta = if self.stopped_by_luchta {
+                " when luchta stopped it"
+            } else {
+                ""
+            };
+            detail.push(format!("{}{by_luchta}", format_exit_status(status)));
         }
 
         if let Some(wait_error) = &self.wait_error {
@@ -114,28 +130,30 @@ impl WorkerCrashState {
 
 #[derive(Debug)]
 pub(crate) struct WorkerHandle {
+    pub(crate) name: String,
     pub(crate) writer_tx: SharedWriterTx,
     pub(crate) jobs: JobMap,
-    pub(crate) child: Arc<Mutex<Option<Child>>>,
     pub(crate) exit_notify: Arc<Notify>,
+    /// The `sh -c` that leads the group exited and was reaped. Its descendants
+    /// may still be running.
     pub(crate) exited: Arc<AtomicBool>,
-    pub(crate) pgid: i32,
-    pub(crate) tasks: Mutex<Vec<JoinHandle<()>>>,
-    pub(crate) reaper_task: Mutex<Option<JoinHandle<()>>>,
-    pub(crate) is_shutdown: Arc<std::sync::atomic::AtomicBool>,
+    pub(crate) group: ProcessGroup,
+    /// Reader, stderr and writer tasks.
+    tasks: std::sync::Mutex<Vec<JoinHandle<()>>>,
+    /// Set when the teardown starts. From then on only the teardown closes job
+    /// channels.
+    pub(crate) is_shutdown: Arc<AtomicBool>,
     pub(crate) crash_state: Arc<Mutex<WorkerCrashState>>,
     pub(crate) reply_clock: Arc<ReplyClock>,
+    pub(super) teardown: watch::Sender<TeardownState>,
 }
 
-/// SIGKILLs a worker's process group when dropped. Held while an evicted worker
-/// shuts down: the kill still happens if that future is cancelled, and it also
-/// reaches a worker that ignored SIGTERM when only the group leader exited. The
-/// leader is `sh -c`, which many shells keep running as the worker's parent.
-pub(crate) struct KillGroupOnDrop(pub(crate) i32);
-
-impl Drop for KillGroupOnDrop {
+/// Normally there is nothing left to kill. This is for a runtime that stops
+/// in the middle of a teardown.
+impl Drop for WorkerHandle {
     fn drop(&mut self) {
-        super::io_tasks::kill_process_group(self.0);
+        self.kill_now();
+        self.lock_tasks().iter().for_each(|task| task.abort());
     }
 }
 
@@ -163,83 +181,49 @@ pub(crate) struct WriterRuntime<'a> {
 }
 
 impl WorkerHandle {
-    /// Grace period to wait after SIGTERM before escalating to SIGKILL. Long
-    /// enough for a well-behaved child (node/babel/yarn) to flush and exit
-    /// cleanly, short enough to keep Ctrl-C responsive.
-    const TERMINATE_GRACE: Duration = Duration::from_secs(1);
-
-    pub(crate) async fn shutdown(&self, shutdown_timeout: Duration) {
-        use std::sync::atomic::Ordering;
-
-        if self.is_shutdown.swap(true, Ordering::SeqCst) {
-            return;
+    pub(crate) fn new(name: &str, command: &str, pgid: i32, writer: WriterSender) -> Self {
+        let mut crash_state = WorkerCrashState::default();
+        crash_state.set_command_line(format!("sh -c {command}"));
+        Self {
+            name: name.to_owned(),
+            writer_tx: Arc::new(Mutex::new(Some(writer))),
+            jobs: JobMap::default(),
+            exit_notify: Arc::new(Notify::new()),
+            exited: Arc::new(AtomicBool::new(false)),
+            group: ProcessGroup::new(pgid),
+            tasks: std::sync::Mutex::default(),
+            is_shutdown: Arc::new(AtomicBool::new(false)),
+            crash_state: Arc::new(Mutex::new(crash_state)),
+            reply_clock: Arc::new(ReplyClock::new()),
+            teardown: watch::Sender::default(),
         }
-
-        self.writer_tx.lock().await.take();
-
-        // Give worker chance to exit on its own (it closes once its stdin is
-        // gone and its in-flight job finishes). `shutdown_timeout` may be zero
-        // on an interrupt, in which case we move straight to signalling.
-        if super::io_tasks::wait_for_exit_signal(&self.exit_notify, &self.exited, shutdown_timeout)
-            .await
-            .is_err()
-        {
-            // Escalate gracefully: SIGTERM process group first so worker and
-            // its children (node/babel/yarn) can exit cleanly and quietly,
-            // then SIGKILL only if they ignore it.
-            super::io_tasks::terminate_process_group(self.pgid);
-            if super::io_tasks::wait_for_exit_signal(
-                &self.exit_notify,
-                &self.exited,
-                Self::TERMINATE_GRACE,
-            )
-            .await
-            .is_err()
-            {
-                super::io_tasks::kill_process_group(self.pgid);
-            }
-        }
-
-        super::io_tasks::wait_for_reaper_completion(&self.reaper_task).await;
-
-        // Drop every pending job sender so that any in-flight `run_job` call
-        // (blocked on `rx.recv()`) observes channel close and returns. Reader,
-        // writer, reaper crash paths intentionally skip this while
-        // `is_shutdown` is set (to avoid spurious "worker crashed" reporting),
-        // so shutdown must clear jobs itself. Without this, interrupted run
-        // would hang forever waiting for walker to drain.
-        super::io_tasks::crash_all_jobs(&self.jobs).await;
-
-        self.abort_tasks().await;
-        self.child.lock().await.take();
     }
 
-    pub(crate) fn kill_now(&self) {
-        use std::sync::atomic::Ordering;
+    pub(super) fn lock_tasks(&self) -> MutexGuard<'_, Vec<JoinHandle<()>>> {
+        self.tasks.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 
-        self.is_shutdown.store(true, Ordering::SeqCst);
-        super::io_tasks::kill_process_group(self.pgid);
-        super::io_tasks::clear_writer_sender(&self.writer_tx);
-        super::io_tasks::abort_task_handles(&self.tasks);
+    /// SIGKILL the group without waiting. For callers that can't wait; everyone
+    /// else goes through the teardown.
+    pub(crate) fn kill_now(&self) {
+        self.group.signal(libc::SIGKILL);
+    }
+
+    /// Whether the teardown has started.
+    pub(crate) fn is_stopping(&self) -> bool {
+        self.is_shutdown.load(Ordering::SeqCst)
     }
 
     pub(crate) async fn is_alive(&self) -> bool {
-        if self.exited.load(std::sync::atomic::Ordering::SeqCst) {
+        if self.exited.load(Ordering::SeqCst) || self.is_stopping() {
             return false;
         }
 
         self.writer_tx.lock().await.is_some()
     }
 
-    pub(crate) async fn crash_info(&self, worker_name: &str) -> Option<WorkerCrashInfo> {
-        self.crash_state.lock().await.crash_info(worker_name)
-    }
-
-    async fn abort_tasks(&self) {
-        let mut tasks = self.tasks.lock().await;
-        for task in tasks.drain(..) {
-            task.abort();
-        }
+    pub(crate) async fn crash_info(&self) -> Option<WorkerCrashInfo> {
+        self.crash_state.lock().await.crash_info(&self.name)
     }
 }
 
