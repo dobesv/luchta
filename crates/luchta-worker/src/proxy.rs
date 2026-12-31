@@ -13,9 +13,11 @@ use tokio::sync::{mpsc, oneshot, watch, Mutex};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
+#[cfg(unix)]
+use crate::delegate_groups::{wrapper_depth, DELEGATE_GROUPS, WRAPPER_DEPTH_ENV};
 use crate::{WorkerMessage, WorkerResponse};
 
-const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 #[cfg(not(unix))]
 const REAPER_POLL_WAIT: Duration = Duration::from_millis(25);
 /// Give exit-status monitor brief window to publish child exit before logging.
@@ -554,8 +556,11 @@ fn spawn_delegate_child(delegate_command: &[String]) -> Result<Child, ProxyError
     #[cfg(unix)]
     {
         command.process_group(0);
+        let depth = wrapper_depth().saturating_add(1);
+        command.env(WRAPPER_DEPTH_ENV, depth.to_string());
+        DELEGATE_GROUPS.spawn(&mut command)
     }
-
+    #[cfg(not(unix))]
     Ok(command.spawn()?)
 }
 
@@ -671,7 +676,11 @@ async fn reap_delegate_child(
         return;
     };
 
-    if let Ok(status) = child.wait().await {
+    let child_pid = child.id();
+    let status = child.wait().await;
+    // No await in between: once reaped, the pid can be reused.
+    DELEGATE_GROUPS.forget(child_pid);
+    if let Ok(status) = status {
         *exit_status.lock().await = Some(status);
     }
 }
@@ -984,8 +993,7 @@ fn terminate_child(
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), ProxyError>> + Send>> {
     Box::pin(async move {
         let id = child_pid.ok_or(ProxyError::MissingChildId)? as i32;
-        nix_killpg(id, libc::SIGTERM)?;
-        Ok(())
+        DELEGATE_GROUPS.terminate(id)
     })
 }
 
@@ -1001,7 +1009,7 @@ fn kill_child(
 }
 
 #[cfg(unix)]
-fn nix_killpg(pgid: i32, signal: i32) -> Result<(), ProxyError> {
+pub(crate) fn nix_killpg(pgid: i32, signal: i32) -> Result<(), ProxyError> {
     let result = unsafe { libc::kill(-pgid, signal) };
     if result == 0 {
         return Ok(());
@@ -1024,7 +1032,7 @@ fn nix_killpg(pgid: i32, signal: i32) -> Result<(), ProxyError> {
 /// would otherwise fail the shutdown. `apple` is passed in rather than read
 /// from `cfg!` here so both platform behaviors stay testable everywhere.
 #[cfg(unix)]
-fn is_process_group_gone(errno: Option<i32>, apple: bool) -> bool {
+pub(crate) fn is_process_group_gone(errno: Option<i32>, apple: bool) -> bool {
     match errno {
         Some(libc::ESRCH) => true,
         Some(libc::EPERM) => apple,
@@ -1068,6 +1076,8 @@ pub enum ProxyError {
     MissingDelegateCommand,
     #[error("missing child pipe: {0}")]
     MissingPipe(&'static str),
+    #[error("delegate not started: the wrapper is shutting down")]
+    ShuttingDown,
     #[error("missing child id")]
     MissingChildId,
     #[error("duplicate in-flight id: {0}")]

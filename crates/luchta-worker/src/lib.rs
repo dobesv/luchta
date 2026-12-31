@@ -1,3 +1,5 @@
+#[cfg(unix)]
+mod delegate_groups;
 mod middleware;
 pub mod parallel;
 pub mod paths;
@@ -14,6 +16,8 @@ use std::{collections::HashMap, path::Path};
 use luchta_types::{DependsOn, TaskDefinition};
 use serde::{Deserialize, Serialize};
 
+#[cfg(unix)]
+pub use delegate_groups::{TERMINATE_GRACE, WRAPPER_DEPTH_ENV};
 pub use middleware::{run_concurrent_middleware, MiddlewareError};
 pub use parallel::process_items_in_parallel;
 pub use progress::{ItemProgress, ItemProgressGuard, ParallelProgress, TaskProgress};

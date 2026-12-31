@@ -61,8 +61,9 @@ Forwarding the received lines has no time limit of its own. If whatever reads
 the watcher's output is slow, it can run past those 4 s, and the watcher still
 won't replace a `done` among them with a `done(1)`. The engine does have a
 limit: it gives a worker 5 s to exit, then sends the watcher `SIGTERM`.
-Lines not forwarded by then are lost, and a delegate that ignores stdin EOF
-can be left running.
+Lines not forwarded by then are lost. The watcher passes the signal on to its
+delegate's process group, kills whatever is left of it after at most 0.8 s, and
+exits.
 
 ## Limitations / Contracts
 
