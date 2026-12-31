@@ -131,6 +131,65 @@ fn resolve_task_reports_tool_version() {
     );
 }
 
+fn resolved_inputs(declared: &[&str]) -> Value {
+    let fixture = tempdir().expect("tempdir");
+    write_file(fixture.path().join("src/index.js"), "export const x = 1;\n");
+    let mut resolve = resolve_task_request("resolve-inputs", fixture.path(), ResolveMode::Run);
+    resolve.inputs = declared.iter().map(|input| (*input).to_owned()).collect();
+
+    let (output, _stderr) = run_worker(&format!("{}\n", resolve_line(resolve)));
+
+    let resolved = output
+        .iter()
+        .find(|value| value["type"].as_str() == Some("resolved"))
+        .expect("resolved message");
+    resolved["result"]["inputs"].clone()
+}
+
+#[test]
+fn resolve_task_reports_default_inputs_when_none_are_declared() {
+    assert_eq!(
+        resolved_inputs(&[]),
+        serde_json::json!([
+            "package.json",
+            "src/**",
+            ".oxlintrc.json",
+            ".oxlintrc.jsonc",
+            ".gitignore",
+            ".ignore",
+            ".oxlintignore",
+            "oxlint-suppressions.json"
+        ])
+    );
+}
+
+#[test]
+fn resolve_task_adds_default_inputs_to_declared_ones() {
+    assert_eq!(
+        resolved_inputs(&[
+            "#.oxlintrc.json",
+            "^^package.json",
+            "pkg#path",
+            "src/**",
+            "!excluded",
+        ]),
+        serde_json::json!([
+            "package.json",
+            "src/**",
+            ".oxlintrc.json",
+            ".oxlintrc.jsonc",
+            ".gitignore",
+            ".ignore",
+            ".oxlintignore",
+            "oxlint-suppressions.json",
+            "#.oxlintrc.json",
+            "^^package.json",
+            "pkg#path",
+            "!excluded"
+        ])
+    );
+}
+
 #[test]
 fn resolve_task_prunes_when_no_supported_files() {
     let fixture = tempdir().expect("tempdir");

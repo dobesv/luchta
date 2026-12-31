@@ -328,7 +328,7 @@ async fn emit_failure(ctx: &JobContext, message: String) -> InProcessOutcome {
 /// Shared root `sgconfig.yml` and rule dirs discovered via ancestor walk are intentionally
 /// omitted here when they live outside task `cwd`; worker must never synthesize `../` inputs for
 /// per-package tasks.
-fn declared_inputs(cwd: &Path, config: &DiscoveredConfig) -> Vec<String> {
+fn worker_inputs(cwd: &Path, config: &DiscoveredConfig) -> Vec<String> {
     let mut inputs = vec![
         "package.json".to_owned(),
         "**/*".to_owned(),
@@ -350,18 +350,12 @@ fn declared_inputs(cwd: &Path, config: &DiscoveredConfig) -> Vec<String> {
     inputs
 }
 
-/// Engine applies worker input modifications as replacement, not merge.
-/// Preserve consumer-declared repo-root `#...` inputs so shared root `sgconfig.yml` and rule-dir
-/// cache invalidation survives resolve. Keep filter narrow: package-relative user inputs are
-/// already subsumed by worker-owned `**/*` coverage.
-fn resolve_inputs(cwd: &Path, config: &DiscoveredConfig, user_inputs: &[String]) -> Vec<String> {
-    let mut inputs = declared_inputs(cwd, config);
-    inputs.extend(
-        user_inputs
-            .iter()
-            .filter(|input| input.starts_with('#'))
-            .cloned(),
-    );
+/// The engine replaces a task's inputs with the ones resolve returns, so every
+/// declared one has to be returned too: `**/*` doesn't stand in for a `!`
+/// exclusion, a file in another package or a git-ignored file named literally.
+fn resolve_inputs(cwd: &Path, config: &DiscoveredConfig, declared: &[String]) -> Vec<String> {
+    let mut inputs = worker_inputs(cwd, config);
+    inputs.extend(declared.iter().cloned());
     inputs.sort();
     inputs.dedup();
     inputs
@@ -406,7 +400,7 @@ mod tests {
         ResolveDecision, ResolveMode, ResolveTask, TaskModification, Worker, WorkerRequest,
     };
 
-    use super::{declared_inputs, resolve_inputs, AstGrepOpts, AstGrepWorker};
+    use super::{resolve_inputs, worker_inputs, AstGrepOpts, AstGrepWorker};
     use crate::config::discover_config;
 
     fn resolve_task(cwd: Option<String>) -> ResolveTask {
@@ -477,39 +471,16 @@ mod tests {
         );
     }
 
-    #[test]
-    fn resolve_inputs_preserve_repo_root_hash_inputs() {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let pkg = temp.path().join("packages/app");
-        fs::create_dir_all(&pkg).expect("pkg");
-        fs::create_dir_all(temp.path().join("rules")).expect("rules");
-        fs::write(temp.path().join("sgconfig.yml"), "ruleDirs:\n  - rules\n").expect("config");
-        fs::write(temp.path().join("rules/shared.yml"), "id: shared\n").expect("rule");
-
-        let config = discover_config(&pkg)
-            .expect("discover")
-            .expect("config present");
-        let inputs = resolve_inputs(
-            &pkg,
-            &config,
-            &[
-                "#sgconfig.yml".to_owned(),
-                "#etc/ast-grep/rules/**/*.yml".to_owned(),
-                "src/**".to_owned(),
-            ],
-        );
-
-        assert!(inputs.iter().all(|input| !input.starts_with("../")));
-        assert!(inputs.contains(&"package.json".to_owned()));
-        assert!(inputs.contains(&"**/*".to_owned()));
-        assert!(inputs.contains(&".gitignore".to_owned()));
-        assert!(inputs.contains(&"#sgconfig.yml".to_owned()));
-        assert!(inputs.contains(&"#etc/ast-grep/rules/**/*.yml".to_owned()));
-        assert!(!inputs.contains(&"src/**".to_owned()));
-    }
+    const DECLARED: [&str; 5] = [
+        "#.oxlintrc.json",
+        "^^package.json",
+        "pkg#path",
+        "src/**",
+        "!excluded",
+    ];
 
     #[test]
-    fn resolve_task_preserves_repo_root_hash_inputs() {
+    fn resolve_inputs_keeps_every_declared_input() {
         let temp = tempfile::tempdir().expect("tempdir");
         fs::create_dir_all(temp.path().join("rules")).expect("rules");
         fs::write(temp.path().join("sgconfig.yml"), "ruleDirs:\n  - rules\n").expect("config");
@@ -517,27 +488,31 @@ mod tests {
 
         let result = AstGrepWorker.resolve_task(&resolve_task_with_inputs(
             Some(temp.path().display().to_string()),
-            vec!["#sgconfig.yml", "#etc/ast-grep/rules/**/*.yml", "src/**"],
+            DECLARED.to_vec(),
         ));
 
         let ResolveDecision::Modify(modification) = result.decision else {
             panic!("expected modify decision");
         };
-        let inputs = modification.inputs.expect("inputs");
-
-        assert!(inputs.iter().all(|input| !input.starts_with("../")));
-        assert!(inputs.contains(&"package.json".to_owned()));
-        assert!(inputs.contains(&"**/*".to_owned()));
-        assert!(inputs.contains(&".gitignore".to_owned()));
-        assert!(inputs.contains(&"sgconfig.yml".to_owned()));
-        assert!(inputs.contains(&"rules/no-console.yml".to_owned()));
-        assert!(inputs.contains(&"#sgconfig.yml".to_owned()));
-        assert!(inputs.contains(&"#etc/ast-grep/rules/**/*.yml".to_owned()));
-        assert!(!inputs.contains(&"src/**".to_owned()));
+        assert_eq!(
+            modification.inputs.expect("inputs"),
+            [
+                "!excluded",
+                "#.oxlintrc.json",
+                "**/*",
+                ".gitignore",
+                "^^package.json",
+                "package.json",
+                "pkg#path",
+                "rules/no-console.yml",
+                "sgconfig.yml",
+                "src/**",
+            ]
+        );
     }
 
     #[test]
-    fn declared_inputs_omit_ancestor_config_and_rule_files() {
+    fn resolve_inputs_lists_a_declared_worker_input_once() {
         let temp = tempfile::tempdir().expect("tempdir");
         let pkg = temp.path().join("packages/app");
         fs::create_dir_all(&pkg).expect("pkg");
@@ -548,7 +523,28 @@ mod tests {
         let config = discover_config(&pkg)
             .expect("discover")
             .expect("config present");
-        let inputs = declared_inputs(&pkg, &config);
+        let declared = ["package.json", "**/*", "package.json"].map(str::to_owned);
+
+        // The config and rules above the package stay out, as without declared inputs.
+        assert_eq!(
+            resolve_inputs(&pkg, &config, &declared),
+            ["**/*", ".gitignore", "package.json"]
+        );
+    }
+
+    #[test]
+    fn worker_inputs_omit_ancestor_config_and_rule_files() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let pkg = temp.path().join("packages/app");
+        fs::create_dir_all(&pkg).expect("pkg");
+        fs::create_dir_all(temp.path().join("rules")).expect("rules");
+        fs::write(temp.path().join("sgconfig.yml"), "ruleDirs:\n  - rules\n").expect("config");
+        fs::write(temp.path().join("rules/shared.yml"), "id: shared\n").expect("rule");
+
+        let config = discover_config(&pkg)
+            .expect("discover")
+            .expect("config present");
+        let inputs = worker_inputs(&pkg, &config);
 
         assert!(inputs.iter().all(|input| !input.starts_with("../")));
         assert!(inputs.contains(&"package.json".to_owned()));
@@ -560,7 +556,7 @@ mod tests {
     }
 
     #[test]
-    fn declared_inputs_include_config_and_rules_within_task_cwd() {
+    fn worker_inputs_include_config_and_rules_within_task_cwd() {
         let temp = tempfile::tempdir().expect("tempdir");
         fs::create_dir_all(temp.path().join("rules/nested")).expect("rules");
         fs::write(temp.path().join("sgconfig.yml"), "ruleDirs:\n  - rules\n").expect("config");
@@ -574,7 +570,7 @@ mod tests {
         let config = discover_config(temp.path())
             .expect("discover")
             .expect("config present");
-        let inputs = declared_inputs(temp.path(), &config);
+        let inputs = worker_inputs(temp.path(), &config);
 
         assert!(inputs.iter().all(|input| !input.starts_with("../")));
         assert!(inputs.contains(&"package.json".to_owned()));

@@ -49,13 +49,8 @@ struct OxlintWorker;
 #[cfg(feature = "oxc")]
 impl Worker for OxlintWorker {
     fn resolve_task(&self, req: &ResolveTask) -> ResolveResult {
-        let inputs = default_inputs();
         let Some(cwd) = req.cwd.as_deref() else {
-            return ResolveResult::modify(TaskModification {
-                inputs: Some(inputs),
-                tool_version: Some(env!("LUCHTA_TOOL_VERSION").to_owned()),
-                ..TaskModification::default()
-            });
+            return accept_task(&req.inputs);
         };
 
         let cwd = Path::new(cwd);
@@ -89,11 +84,7 @@ impl Worker for OxlintWorker {
             return ResolveResult::reject(action_logs.join("; "));
         }
 
-        ResolveResult::modify(TaskModification {
-            inputs: Some(inputs),
-            tool_version: Some(env!("LUCHTA_TOOL_VERSION").to_owned()),
-            ..TaskModification::default()
-        })
+        accept_task(&req.inputs)
     }
 
     fn build_command(&self, _req: &WorkerRequest) -> String {
@@ -295,6 +286,29 @@ impl Worker for OxlintWorker {
 }
 
 #[cfg(feature = "oxc")]
+fn accept_task(declared: &[String]) -> ResolveResult {
+    ResolveResult::modify(TaskModification {
+        inputs: Some(merge_inputs(declared, default_inputs())),
+        tool_version: Some(env!("LUCHTA_TOOL_VERSION").to_owned()),
+        ..TaskModification::default()
+    })
+}
+
+/// The engine replaces a task's inputs with the ones resolve returns, so the
+/// declared ones have to be returned too. They go after the worker's, without
+/// sorting: the order is part of the cache key, and a task that declares nothing
+/// should keep the key it had.
+#[cfg(feature = "oxc")]
+fn merge_inputs(declared: &[String], worker: Vec<String>) -> Vec<String> {
+    let mut seen = std::collections::BTreeSet::new();
+    worker
+        .into_iter()
+        .chain(declared.iter().cloned())
+        .filter(|input| seen.insert(input.clone()))
+        .collect()
+}
+
+#[cfg(feature = "oxc")]
 fn default_inputs() -> Vec<String> {
     vec![
         "package.json".to_owned(),
@@ -342,4 +356,24 @@ fn real_main() {
 fn real_main() {
     eprintln!("this binary was built without the 'oxc' feature; the oxlint worker is unavailable");
     std::process::exit(1);
+}
+
+#[cfg(test)]
+#[cfg(feature = "oxc")]
+mod tests {
+    use super::{default_inputs, merge_inputs};
+
+    #[test]
+    fn merge_inputs_keeps_the_worker_order_when_nothing_is_declared() {
+        assert_eq!(merge_inputs(&[], default_inputs()), default_inputs());
+    }
+
+    #[test]
+    fn merge_inputs_appends_each_new_declared_input_once() {
+        let declared = ["!excluded", "src/**", "pkg#path", "!excluded"].map(str::to_owned);
+
+        let mut expected = default_inputs();
+        expected.extend(["!excluded", "pkg#path"].map(str::to_owned));
+        assert_eq!(merge_inputs(&declared, default_inputs()), expected);
+    }
 }
