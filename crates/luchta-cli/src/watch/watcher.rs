@@ -40,7 +40,7 @@ use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 
 const DEFAULT_CHANNEL_CAPACITY: usize = 32;
-const DEFAULT_DEBOUNCE_MS: u64 = 150;
+pub(crate) const DEFAULT_DEBOUNCE_MS: u64 = 150;
 const WATCHER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 const IGNORED_DIR_NAMES: &[&str] = &["target", "node_modules", ".git", ".luchta"];
 
@@ -285,6 +285,14 @@ impl WatcherHandle {
         run_backend_job(&self.backend_jobs, operation).await
     }
 
+    /// Whether `paths` contains the manifest of a current or former workspace
+    /// package. A poisoned filter counts as a yes: comparing the dependencies
+    /// again takes a moment, but a missed edit leaves tasks stale.
+    pub(crate) fn has_member_manifest(&self, paths: &HashSet<PathBuf>) -> bool {
+        read_ignore_filter(&self.ignore_filter)
+            .map_or(true, |filter| !filter.member_manifests.is_disjoint(paths))
+    }
+
     pub async fn reconcile_watch_roots(
         &self,
         workspace_root: &Path,
@@ -302,9 +310,7 @@ impl WatcherHandle {
         let result = run_backend_job(&self.backend_jobs, move || {
             let reconcile =
                 reconcile_shared_watched_dirs(debouncer.as_ref(), &watched_dirs, desired_dirs);
-            *ignore_filter
-                .write()
-                .map_err(|_| WatcherError::WatchStatePoisoned)? = next_filter;
+            replace_filter(&ignore_filter, next_filter)?;
             reconcile
         })
         .await?;
@@ -965,7 +971,8 @@ fn is_always_ignored(workspace_root: &Path, path: &Path) -> bool {
 struct IgnoreFilter {
     workspace_root: PathBuf,
     gitignores: Vec<(PathBuf, Gitignore)>,
-    /// `package.json` paths of the session's current workspace members.
+    /// `package.json` paths of the session's current and former
+    /// workspace members.
     member_manifests: HashSet<PathBuf>,
 }
 
@@ -1209,6 +1216,22 @@ fn read_ignore_filter(
     ignore_filter
         .read()
         .map_err(|_| WatcherError::WatchStatePoisoned)
+}
+
+/// Keeps the manifests of former members. An editor can remove a manifest and
+/// write it again; a rebuild in between drops the member, and nothing but its
+/// path tells the watcher that the new file has to bring it back.
+fn replace_filter(
+    ignore_filter: &SharedIgnoreFilter,
+    mut next: IgnoreFilter,
+) -> Result<(), WatcherError> {
+    let mut current = ignore_filter
+        .write()
+        .map_err(|_| WatcherError::WatchStatePoisoned)?;
+    next.member_manifests
+        .extend(current.member_manifests.drain());
+    *current = next;
+    Ok(())
 }
 
 fn reconcile_shared_watched_dirs(
@@ -1939,9 +1962,9 @@ mod tests {
         PackageNode::new(name.into(), root.join("packages").join(name))
     }
 
-    /// The live watcher learns members at spawn and replaces them on
+    /// The live watcher learns members at spawn and adds to them on
     /// `reconcile_watch_roots`: an in-place edit is structural only for a
-    /// manifest of the current member set.
+    /// manifest that is or was a member's.
     #[tokio::test]
     async fn spawn_watcher_tracks_member_manifests_across_reconcile() {
         let temp = tempdir().expect("create tempdir");
@@ -1971,7 +1994,9 @@ mod tests {
         drain_batches(&mut rx).await;
 
         assert!(structural_flag_for_edit(&mut rx, &manifest("c"), "{\"v\":2}\n").await);
-        assert!(!structural_flag_for_edit(&mut rx, &manifest("a"), "{\"v\":2}\n").await);
+        // `a` may be missing from the workspace only because its manifest was
+        // gone for a moment.
+        assert!(structural_flag_for_edit(&mut rx, &manifest("a"), "{\"v\":2}\n").await);
 
         handle.shutdown().await;
     }

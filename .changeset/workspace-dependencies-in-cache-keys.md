@@ -7,7 +7,7 @@ luchta: minor
 
 - Unlisted fields such as `version`, `scripts`, and `description` are ignored, and reordering top-level keys or bumping an internal workspace range leaves the hash unchanged. Reordering nested keys (such as `exports` conditions) busts the cache.
 - Workspace manifest fields are tracked even when there is no `yarn.lock`.
-- `luchta why` and `--since` use the same workspace identity logic (`--since` now also selects `optionalDependencies` and workspace-bound `peerDependencies` consumers when an upstream package's entry points change). Watch mode does not yet recheck after an `exports`-only edit in a workspace dependency until the next `yarn.lock` change.
+- `luchta why` and `--since` use the same workspace identity logic (`--since` now also selects `optionalDependencies` and workspace-bound `peerDependencies` consumers when an upstream package's entry points change).
 - **Relative root `patch:` overrides:** A selected dependency replaced by a relative root `patch:` entry in `resolutions` (for example `patch:x@npm%3A1.0.0#./x.patch`) is now read from `yarn.lock` and hashed into cache keys, even with an external-only filter. Editing the patch file triggers a rerun once `yarn install` updates the entry's hash (`resolution` / `checksum`) in `yarn.lock`.
 
 **Expected impact after upgrading:**

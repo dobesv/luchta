@@ -293,20 +293,21 @@ See root `AGENTS.md` for workspace-wide validation, `walkdir` error rules, and r
   fail-closed, and one-sided package rules.
 - `crates/luchta-cli/src/watch/watcher.rs::IgnoreFilter::is_package_graph_input`
   marks in-place edits to root `package.json`, root `yarn.lock` and each
-  current member's `package.json` as `structural`, so
+  current or former member's `package.json` as `structural`, so
   `watch/driver.rs` rebuilds `PackageGraph` before `lockfile_state.advance`
   and dependent expansion run. The driver also reruns packages whose direct
   workspace edges differ from the graph before the rebuild. That pre-rebuild
   graph (`graph_baseline`) survives recovery retries, which rebuild again. When
   `begin_cycle_if_caught_up` requeues a batch, the packages it had already
   selected (`requeued_affected`) are carried into the retry, because the rewire
-  and `yarn.lock` diffs that picked them are used up. The watcher learns the
+  and dependency diffs that picked them are used up. The watcher learns the
   member directories from the session's `PackageNode`s at `spawn_watcher` and
   again in `reconcile_watch_roots` after each rebuild, canonicalized like the
-  workspace root so they match backend event paths. Other nested
+  workspace root so they match backend event paths. It keeps former members: a
+  manifest that is only briefly missing drops its package from a rebuild, and
+  has to bring it back when it's written again. Other nested
   `package.json` files (fixtures, `node_modules`, directories outside the
-  workspace globs) stay non-structural. A root manifest edit
-  also reruns the `yarn.lock` dependency comparison
-  (`LockfileWatchState::needs_recheck`) when a lockfile exists, since a
-  `resolutions` change can swap the entry a range resolves to without
-  touching edges.
+  workspace globs) stay non-structural. Root and member manifest edits also
+  rerun the comparison of dependency pairs (`LockfileWatchState::recheck_for`),
+  since `resolutions` can swap the lockfile entry a range resolves to, and
+  `exports` changes a consumer's cache key, without touching edges.

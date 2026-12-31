@@ -267,6 +267,11 @@ mod tests {
             task_watch_registry: empty_task_watch_registry(),
             pre_snapshot: Some(Vec::new()),
             output: ProgressOutput::new(false),
+            reporter: Arc::new(ProgressReporter::new(
+                OutputMode::Default,
+                HashMap::new(),
+                0,
+            )),
         }
     }
 
