@@ -245,15 +245,35 @@ pub struct TaskDefinition {
     /// output hashes, or downstream invalidation.
     #[serde(default, rename = "cacheFiles", alias = "cache_files")]
     pub cache_files: Vec<String>,
-    /// Package-dependency filter selecting which dependencies' resolved
-    /// versions (and their full transitive closures) feed this task's
+    /// Package-dependency filter selecting which dependencies feed this task's
     /// dependency cache hash. Reuses the same pattern grammar as `inputs`
-    /// (`^`/`^^` inherit dependency specs from direct/transitive upstream
-    /// workspace packages, `pkg#`/`#` scope to a specific package / project
-    /// root, plain globs match the package's own dependency names). Unlike
-    /// `inputs`, these patterns select dependency VERSIONS, not file contents.
-    /// Defaults to `["**/*"]` (all package dependencies + closures =
-    /// conservative default; narrowing only reduces cache invalidation).
+    /// (`^`/`^^` select declarations from direct/transitive upstream
+    /// workspace packages, `pkg#`/`#` select from a named package or the
+    /// project root, plain globs match the package's own dependency names).
+    /// Unlike `inputs`, these patterns select package manifests and resolved
+    /// versions, not arbitrary files.
+    ///
+    /// Each selected external dependency contributes its full transitive
+    /// `yarn.lock` closure, except for some path dependencies: notably
+    /// plain-path root `resolutions` for a selected dependency or below an
+    /// external package, packages below a package's own `portal:` to a
+    /// non-workspace directory, and `file:` dependencies of an upstream
+    /// workspace with Yarn 1. See the README's "Untracked path dependencies"
+    /// section for the full list. Each selected workspace dependency (including
+    /// `optionalDependencies` and workspace-bound `peerDependencies`) contributes
+    /// its built-in entry-point/resolution `package.json` fields (such as
+    /// `exports`, `types`, `main`, `type`, `bin`), its own external dependencies'
+    /// lockfile closures (including `devDependencies`), the declared ranges of
+    /// its external peers and of external dependencies `yarn.lock` has no entry
+    /// for, and the same recursively for every workspace package it depends on.
+    /// Unlisted fields such as `version`, `scripts`, and `description` are
+    /// ignored. Workspace manifest fields count even when there is no `yarn.lock`.
+    ///
+    /// Defaults to `["**/*"]` (all direct dependencies and their closures).
+    /// Use `[]` or an external-only filter (e.g. `["@babel/*"]`) to opt out
+    /// of workspace tracking. A selected dependency replaced by a relative
+    /// root `patch:` in `resolutions` still hashes its `yarn.lock` entry
+    /// (version, resolution hash, and checksum).
     #[serde(default = "default_dependencies")]
     pub dependencies: Vec<String>,
     /// Environment variables provided to task, keyed by variable name.

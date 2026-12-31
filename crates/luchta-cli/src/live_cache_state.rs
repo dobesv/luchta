@@ -13,17 +13,21 @@ use miette::Result;
 
 use crate::{
     cache_ctx::{
-        build_current_state, gather_pkg_dep_pairs_filtered, LockfileState, PackageDirResolver,
+        build_current_state, gather_pkg_dep_pairs_filtered, IdentifiedGraph, LockfileState,
+        PackageDirResolver,
     },
     cache_nonce::resolve_cache_nonce,
     dep_outputs::resolve_dependency_outputs,
     run::PreparedWorkspace,
+    workspace_identity::WorkspaceIdentities,
 };
 
 /// Inputs that are stable for a single read-only cache inspection.
 pub(crate) struct LiveCacheContext<'a> {
     pub(crate) prepared: &'a PreparedWorkspace,
     pub(crate) package_graph: &'a Arc<PackageGraph>,
+    /// For `package_graph` only.
+    pub(crate) workspace_identities: &'a WorkspaceIdentities,
     pub(crate) cache: &'a Cache,
     pub(crate) task_envs: &'a HashMap<TaskId, BTreeMap<String, EnvSpec>>,
     pub(crate) lockfile_state: &'a LockfileState,
@@ -104,7 +108,10 @@ pub(crate) fn build_live_task_state(
     };
     let package_dependencies = gather_pkg_dep_pairs_filtered(
         package,
-        context.package_graph.as_ref(),
+        IdentifiedGraph {
+            package_graph: context.package_graph.as_ref(),
+            identities: context.workspace_identities,
+        },
         context.workspace_root,
         context.lockfile_state,
         &task_definition.dependencies,

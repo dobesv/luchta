@@ -66,6 +66,35 @@ fn a_missing_entry_is_not_replaced_by_one_of_another_package() {
     }
 }
 
+/// The same for a path in `resolutions`, which belongs to the root.
+#[test]
+fn a_missing_replacement_is_not_replaced_by_an_entry_of_another_package() {
+    for replacement in [VENDORED, "patch:x@npm%3A1.0.0#./x.patch"] {
+        let resolutions = format!(r#"{{"x":"{replacement}"}}"#);
+        let with = |entries: &[String]| digests(&resolutions, "^1", &berry(entries));
+        assert_eq!(
+            with(&[bound("x", replacement, B, "bbb")]),
+            with(&[npm("y", "^1", "1.0.0")]),
+            "{replacement}"
+        );
+    }
+}
+
+/// Yarn records `./v` as `file:./v`.
+#[test]
+fn a_plain_path_counts_by_its_own_entry() {
+    let with = |hash_of_a| {
+        let entries = [
+            bound("x", VENDORED, A, hash_of_a),
+            bound("x", VENDORED, B, "bbb"),
+        ];
+        digests("{}", "./v", &berry(&entries))
+    };
+    let (base, changed) = (with("aaa"), with("ccc"));
+    assert_ne!(base.0, changed.0);
+    assert_eq!(base.1, changed.1);
+}
+
 /// Yarn 1 records the range as written, whichever package it is in.
 #[test]
 fn yarn_1_paths_are_looked_up_as_written() {

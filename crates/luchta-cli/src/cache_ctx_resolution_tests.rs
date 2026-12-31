@@ -3,8 +3,8 @@
 
 use std::fs;
 
+use super::once::{gather_pkg_dep_pairs, gather_pkg_dep_pairs_filtered, without_digests};
 use super::*;
-use crate::workspace_identity::WorkspaceIdentities;
 use luchta_types::PackageName;
 use luchta_workspace::PackageNode;
 use tempfile::TempDir;
@@ -44,7 +44,7 @@ fn graph_with_lockfile(root: &Path, packages: &[PackageNode], lockfile: &str) ->
 /// `app` reaches the `has-flag` workspace through `hf1`, while root
 /// `resolutions` pin its own `has-flag` dependency to the registry 4.0.0.
 /// That replacement is what Yarn installed, so it is hashed even though
-/// `has-flag` names a workspace in the closure.
+/// `has-flag` names a workspace in the closure, which `hf1` adds as well.
 #[test]
 fn external_replacement_is_hashed_when_its_name_is_also_a_workspace() {
     let root = TempDir::new().unwrap();
@@ -95,11 +95,14 @@ fn external_replacement_is_hashed_when_its_name_is_also_a_workspace() {
         gather_pkg_dep_pairs(app, &graph, &parse_lockfile_content(LOCKFILE)).expect("pairs");
 
     assert_eq!(
-        pairs,
-        vec![(
-            "has-flag".to_string(),
-            "4.0.0 resolution=has-flag@npm:4.0.0 checksum=10/hasflag4".to_string()
-        )]
+        without_digests(&pairs),
+        [
+            (
+                "has-flag",
+                "4.0.0 resolution=has-flag@npm:4.0.0 checksum=10/hasflag4"
+            ),
+            ("workspace-root:packages/app:hf1", "packages/has-flag"),
+        ]
     );
 }
 
@@ -313,6 +316,35 @@ fn directory_replacement_pairs(protocol: &str, lockfile: &str) -> Vec<(String, S
     gather_pkg_dep_pairs(&packages[0], &graph, &parse_lockfile_content(lockfile)).expect("pairs")
 }
 
+/// An outdated lockfile can lack the root's entry for a replacement and still
+/// have one that another package's own declaration bound. That one is hashed,
+/// and has to be for existing keys to stay as they are.
+#[test]
+fn a_path_replacement_without_its_own_entry_uses_the_only_other_one() {
+    for protocol in ["file", "portal"] {
+        let resolution = format!(
+            "left-pad@{protocol}:./vendor/left-pad::locator=lib%40workspace%3Apackages%2Flib"
+        );
+        let lockfile = format!(
+            r#"__metadata:
+  version: 9
+  cacheKey: 10c0
+
+"{resolution}":
+  version: 1.3.0
+  resolution: "{resolution}"
+"#
+        );
+        assert_eq!(
+            directory_replacement_pairs(protocol, &lockfile),
+            [(
+                "left-pad".to_owned(),
+                format!("1.3.0 resolution={resolution}")
+            )],
+        );
+    }
+}
+
 /// `link:` points at a directory that isn't fetched and whose dependencies
 /// Yarn doesn't resolve; nothing in the lockfile describes it.
 #[test]
@@ -407,8 +439,8 @@ fn yarn1_npm_aliases_to_a_workspace_name_are_hashed() {
             .expect("pairs")
     };
     let base = pairs("1.0.0");
-    let names: Vec<_> = base.iter().map(|(name, _)| name.as_str()).collect();
-    assert_eq!(names, ["hf", "hf1"]);
+    let names: Vec<_> = without_digests(&base).iter().map(|pair| pair.0).collect();
+    assert_eq!(names, ["hf", "hf1", "workspace-root:packages/app:has-flag"]);
     assert_ne!(base, pairs("1.0.1"));
 }
 
@@ -790,11 +822,11 @@ fn portal_workspace_replacement_hashes_installed_children() {
     }
 }
 
-/// Cache keys already have these pairs for a dependency replaced with a
-/// portal. The workspace pairs added next to them have to spell them the same
-/// way, so that merging the two changes nothing.
+/// The installed closure of a portal comes from two places, the walk over
+/// external dependencies and the workspace pairs. They have to agree, or the
+/// key would hold both versions.
 #[test]
-fn portal_workspace_pairs_include_the_ones_hashed_today() {
+fn a_portal_to_a_workspace_adds_its_installed_closure_once() {
     let root = TempDir::new().unwrap();
     let packages = workspace(
         root.path(),
@@ -807,20 +839,185 @@ fn portal_workspace_pairs_include_the_ones_hashed_today() {
     let lockfile = include_str!("../tests/common/portal-workspace.lock");
     let graph = graph_with_lockfile(root.path(), &packages, lockfile);
     let lockfile = parse_lockfile_content(lockfile);
-    let today = gather_pkg_dep_pairs(&packages[0], &graph, &lockfile).unwrap();
-    assert_eq!(has_flag_versions(&today), ["4.0.1"], "{today:?}");
+    let pairs = gather_pkg_dep_pairs(&packages[0], &graph, &lockfile).unwrap();
+    assert_eq!(
+        without_digests(&pairs),
+        [
+            (
+                "has-flag",
+                "4.0.1 resolution=has-flag@npm:~4 checksum=10/hasflag401"
+            ),
+            (
+                "left-pad",
+                "0.0.0-use.local resolution=left-pad@portal:./packages/c::locator=root%40workspace%3A."
+            ),
+            ("workspace-root:packages/a:left-pad", "packages/c"),
+        ]
+    );
+}
 
-    let selected = SelectedDependencyRoot {
-        name: "left-pad".to_owned(),
-        version: "^1".to_owned(),
-        origin_package_path: packages[0].path.clone(),
+/// `a`'s pairs when root `resolutions` replace its dependency `x` with `patch`,
+/// recorded under `key`.
+fn patched_pairs(patch: &str, key: &str, hash: &str) -> Vec<(String, String)> {
+    let root = TempDir::new().unwrap();
+    let packages = workspace(
+        root.path(),
+        &format!(r#"{{"x":"{patch}"}}"#),
+        &[("a", r#"{"name":"a","dependencies":{"x":"^1.0.0"}}"#)],
+    );
+    let lockfile = format!(
+        "__metadata:\n  version: 9\n  cacheKey: 10c0\n\n\"x@{key}\":\n  version: 1.0.0\n  resolution: \"x@{patch}::version=1.0.0&hash={hash}\"\n  checksum: 10c0/{hash}\n"
+    );
+    let graph = graph_with_lockfile(root.path(), &packages, &lockfile);
+    gather_pkg_dep_pairs_filtered(
+        &packages[0],
+        &graph,
+        root.path(),
+        &parse_lockfile_content(&lockfile),
+        &["x".to_string()],
+    )
+    .expect("pairs")
+}
+
+/// Berry records a patch file relative to the root under the root's locator
+/// (shape from Yarn 4.18.1), and one under `~/` as it is.
+#[test]
+fn patch_replacement_is_hashed_from_berry_lockfile() {
+    const RELATIVE: &str = "patch:x@npm%3A1.0.0#./x.patch";
+    const IN_PROJECT: &str = "patch:x@npm%3A1.0.0#~/x.patch";
+    let bound = |package: &str| format!("{RELATIVE}::locator={package}");
+    let of_root = bound("root%40workspace%3A.");
+    for (patch, key) in [(RELATIVE, of_root.as_str()), (IN_PROJECT, IN_PROJECT)] {
+        let base = patched_pairs(patch, key, "aaaaaa");
+        assert_eq!(
+            without_digests(&base),
+            [(
+                "x",
+                format!(
+                    "1.0.0 resolution=x@{patch}::version=1.0.0&hash=aaaaaa checksum=10c0/aaaaaa"
+                )
+                .as_str()
+            )]
+        );
+        assert_ne!(base, patched_pairs(patch, key, "bbbbbb"));
+    }
+    // The entry of `a`'s own patch file says nothing about the root's.
+    let of_member = bound("a%40workspace%3Apackages%2Fa");
+    assert_eq!(patched_pairs(RELATIVE, &of_member, "aaaaaa"), []);
+}
+
+/// A filter that selects no workspace must keep the key it always had. The
+/// peers of a package were never part of it.
+#[test]
+fn filters_without_a_workspace_add_only_external_pairs() {
+    let root = TempDir::new().unwrap();
+    let packages = workspace(
+        root.path(),
+        "{}",
+        &[
+            (
+                "app",
+                r#"{"name":"app","dependencies":{"lib":"workspace:*","left-pad":"^1.0.0"},"peerDependencies":{"left-pad":"^2.0.0","react":"^18","malformed":18}}"#,
+            ),
+            (
+                "lib",
+                r#"{"name":"lib","peerDependencies":{"react":"^18"}}"#,
+            ),
+        ],
+    );
+    const LOCKFILE: &str = r#"__metadata:
+  version: 8
+  cacheKey: 10
+
+"left-pad@npm:^1.0.0":
+  version: 1.0.0
+  resolution: "left-pad@npm:1.0.0"
+  checksum: 10/leftpad10
+
+"left-pad@npm:^2.0.0":
+  version: 2.0.0
+  resolution: "left-pad@npm:2.0.0"
+
+"react@npm:^18":
+  version: 18.0.0
+  resolution: "react@npm:18.0.0"
+"#;
+    let graph = graph_with_lockfile(root.path(), &packages, LOCKFILE);
+    let pairs = |lockfile: &str, patterns: &[&str]| {
+        let patterns: Vec<_> = patterns.iter().map(|it| it.to_string()).collect();
+        let lockfile = parse_lockfile_content(lockfile);
+        gather_pkg_dep_pairs_filtered(&packages[0], &graph, root.path(), &lockfile, &patterns)
     };
-    let manifests = CheckedManifests::new(&graph, &lockfile, &FileSystemManifests).unwrap();
-    let mut pairs = WorkspaceIdentities::new(Vec::new())
-        .pairs(&manifests, &BTreeSet::from([selected]))
+    let left_pad = (
+        "left-pad",
+        "1.0.0 resolution=left-pad@npm:1.0.0 checksum=10/leftpad10",
+    );
+    for (patterns, expected) in [
+        (&["left-pad"][..], &[left_pad][..]),
+        (&["left-pad", "react"], &[left_pad]),
+        (&["react", "^react", "^^react"], &[]),
+        (&["no-such-*"], &[]),
+        (&[], &[]),
+    ] {
+        let found = pairs(LOCKFILE, patterns).unwrap();
+        let found: Vec<_> = found
+            .iter()
+            .map(|(a, b)| (a.as_str(), b.as_str()))
+            .collect();
+        assert_eq!(found, expected, "{patterns:?}");
+    }
+    let error = pairs(LOCKFILE, &["malformed"]).unwrap_err().to_string();
+    assert!(
+        error.contains("`malformed` in the peerDependencies"),
+        "{error}"
+    );
+}
+
+/// A peer that is a workspace counts, through every kind of pattern, and the
+/// other peers still don't.
+#[test]
+fn a_peer_that_is_a_workspace_is_selected() {
+    let root = TempDir::new().unwrap();
+    let packages = workspace(
+        root.path(),
+        "{}",
+        &[
+            (
+                "app",
+                r#"{"name":"app","dependencies":{"mid":"workspace:*"},"peerDependencies":{"lib":"^1.0.0","react":"^18"}}"#,
+            ),
+            (
+                "mid",
+                r#"{"name":"mid","peerDependencies":{"lib":"^1.0.0"}}"#,
+            ),
+            ("lib", r#"{"name":"lib","version":"1.0.0"}"#),
+        ],
+    );
+    let graph = graph_with_lockfile(root.path(), &packages, "");
+    for (pattern, declared_by) in [
+        ("lib", "app"),
+        ("^lib", "mid"),
+        ("^^lib", "mid"),
+        ("mid#lib", "mid"),
+    ] {
+        let pairs = gather_pkg_dep_pairs_filtered(
+            &packages[0],
+            &graph,
+            root.path(),
+            &LockfileState::Absent,
+            &[pattern.to_string()],
+        )
         .unwrap();
-    pairs.retain(|(name, _)| !name.starts_with("workspace"));
-    assert_eq!(pairs.into_iter().collect::<Vec<_>>(), today);
+        assert_eq!(
+            without_digests(&pairs),
+            [(
+                format!("workspace-root:packages/{declared_by}:lib").as_str(),
+                "packages/lib"
+            )],
+            "{pattern}"
+        );
+        assert_eq!(pairs.len(), 2, "{pattern}: {pairs:?}");
+    }
 }
 
 #[test]

@@ -26,6 +26,7 @@ use crate::run::{
     analyze_tasks, build_globset, collect_matched_package_names, collect_requested_subgraph,
     prepare_workspace, CollectSubgraphRequest, PreparedWorkspace, TaskAnalysis, TaskSelection,
 };
+use crate::workspace_identity::WorkspaceIdentities;
 use luchta_engine::{PrunedTask, TaskGraph};
 
 pub(crate) struct WhyOptions<'a> {
@@ -40,6 +41,7 @@ pub(crate) struct WhyOptions<'a> {
 struct WhyContext<'a> {
     prepared: &'a PreparedWorkspace,
     package_graph: Arc<PackageGraph>,
+    workspace_identities: WorkspaceIdentities,
     cache: &'a Cache,
     prune_reasons: &'a HashMap<TaskId, String>,
     invalid: &'a HashMap<TaskId, String>,
@@ -90,11 +92,11 @@ pub async fn execute_why(workspace_root: &Path, options: &WhyOptions<'_>) -> Res
     sorted_ids.sort_by_key(|id| id.to_string());
 
     let TaskAnalysis { invalid, task_envs } = analyze_tasks(&prepared, workspace_root);
-    let package_graph = Arc::new(prepared.package_graph.clone());
 
     let ctx = WhyContext {
         prepared: &prepared,
-        package_graph,
+        package_graph: Arc::new(prepared.package_graph.clone()),
+        workspace_identities: WorkspaceIdentities::new(Vec::new()),
         cache: &cache,
         prune_reasons: &prune_reasons,
         invalid: &invalid,
@@ -324,6 +326,7 @@ fn print_live_decision(
     let live_context = LiveCacheContext {
         prepared: ctx.prepared,
         package_graph: &ctx.package_graph,
+        workspace_identities: &ctx.workspace_identities,
         cache: ctx.cache,
         task_envs: ctx.task_envs,
         lockfile_state: ctx.lockfile_state,

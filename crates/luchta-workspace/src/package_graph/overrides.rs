@@ -116,26 +116,30 @@ impl PackageGraph {
     }
 
     /// Returns the range Berry's lockfile records for a path dependency
-    /// (`file:`, `portal:`, `link:` or `patch:`) that the workspace at `path`
-    /// declares as `range`, or that root `resolutions` contain when `path` is
-    /// the root:
-    /// `portal:../lib::locator=app%40workspace%3Apackages%2Fapp`. Two
-    /// packages can declare the same relative path and get different entries,
-    /// which only the bound range tells apart.
+    /// (`file:`, `portal:`, `link:`, `patch:`, or a plain path starting with
+    /// `./`, `../`, or `/`, which Berry records as `file:`) that the workspace
+    /// at `path` declares as `range`, or that root `resolutions` contain when
+    /// `path` is the root:
+    /// `portal:../lib::locator=app%40workspace%3Apackages%2Fapp`, or
+    /// `file:./v::locator=app%40workspace%3Apackages%2Fapp` for a plain path.
+    /// Two packages can declare the same path and get different entries, which
+    /// only the bound range tells apart.
     ///
     /// `None` when Berry records `range` as it is, and for directories that
     /// aren't workspaces. It leaves other specifiers and ranges that already
     /// have a locator alone, as well as a `patch:` whose patch files don't
     /// depend on the declaring package: absolute, `~/` for the project root,
-    /// or built in.
+    /// built in, or absent. Absolute plain paths (`/v.tgz`) and `file:`,
+    /// `portal:`, and `link:` ranges are still bound.
     pub fn locator_bound_range(&self, path: &Path, range: &str) -> Option<String> {
-        if range.contains("::") || !depends_on_declaring_package(range) {
+        if range.contains("::") {
             return None;
         }
+        let protocol = declaring_package_protocol(range)?;
         let ident = self.ident_at(path)?;
         let locator = format!("{ident}@workspace:{}", self.path_in_workspace(path)?);
         let locator = utf8_percent_encode(&locator, QUERY_VALUE);
-        Some(format!("{range}::locator={locator}"))
+        Some(format!("{protocol}{range}::locator={locator}"))
     }
 
     fn override_for(
@@ -164,23 +168,29 @@ impl From<Override<'_>> for ResolutionOverride {
     }
 }
 
-/// Whether the directory of the package declaring `range` decides what it
-/// installs.
-fn depends_on_declaring_package(range: &str) -> bool {
-    match range.strip_prefix("patch:") {
-        Some(patch) => has_relative_patch_file(patch),
-        None => ["file:", "portal:", "link:"]
-            .iter()
-            .any(|protocol| range.starts_with(protocol)),
+/// What Berry puts in front of `range` when it binds it to the package that
+/// declares it: `file:` for a plain path, nothing when it has a protocol.
+/// `None` when the declaring package doesn't affect what is installed.
+fn declaring_package_protocol(range: &str) -> Option<&'static str> {
+    let starts_with_any = |prefixes: &[&str]| prefixes.iter().any(|it| range.starts_with(it));
+    if starts_with_any(&["./", "../", "/"]) {
+        return Some("file:");
     }
+    let bound = match range.strip_prefix("patch:") {
+        Some(patch) => has_relative_patch_file(patch),
+        None => starts_with_any(&["file:", "portal:", "link:"]),
+    };
+    bound.then_some("")
 }
 
 /// Reads the patch files of `<source>#<file>[&<file>...]` as Berry's
 /// `patchUtils` does. Each can have flags in front: `optional!./fix.patch`.
+/// Nothing after the `#` means no patch files.
 fn has_relative_patch_file(patch: &str) -> bool {
-    let Some((_, files)) = patch.split_once('#') else {
+    let files = patch.split_once('#').map_or("", |(_, files)| files);
+    if files.is_empty() {
         return false;
-    };
+    }
     let files = percent_decode_str(files).decode_utf8_lossy();
     files.split('&').any(|file| {
         let path = file.rsplit('!').next().unwrap_or(file);

@@ -19,9 +19,10 @@
 //! mistaken for an external package's.
 //!
 //! A workspace that root `resolutions` put below an *external* package is left
-//! out; see `collect_dep_pairs_for_package`.
+//! out; see [`Closures::installed_pairs`].
 
 mod binding;
+mod closures;
 mod digest;
 mod memo;
 
@@ -36,13 +37,16 @@ use miette::Result;
 
 use crate::{cache_ctx::SelectedDependencyRoot, graph_check::CheckedManifests};
 use binding::{Binding, Declaration};
+use closures::Closures;
+pub(crate) use closures::Lookup;
 use digest::PackageIdentity;
 use memo::Memo;
 
 /// `(name, value)` pairs to hash, sorted.
 type Pairs = BTreeSet<(String, String)>;
 
-/// Computes workspace pairs, remembering each package's digest.
+/// Computes workspace pairs, remembering each package's digest and what the
+/// lockfile installs below each external package.
 ///
 /// Tasks running in parallel can share one. Use it for a single
 /// [`PackageGraph`] only: a digest depends on how the graph binds
@@ -54,18 +58,22 @@ pub(crate) struct WorkspaceIdentities {
     /// here because remembered digests depend on them.
     extra_fields: Vec<String>,
     memo: Memo,
+    closures: Closures,
 }
 
 impl WorkspaceIdentities {
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "called from cache_ctx in #1401's PR 4")
-    )]
     pub(crate) fn new(extra_fields: Vec<String>) -> Self {
         Self {
             extra_fields,
             memo: Memo::default(),
+            closures: Closures::default(),
         }
+    }
+
+    /// Lockfile closures, shared with the pairs of the external packages that
+    /// tasks depend on themselves.
+    pub(crate) fn closures(&self) -> &Closures {
+        &self.closures
     }
 
     /// The pairs for the workspaces that `roots` bind to and everything those
@@ -81,10 +89,6 @@ impl WorkspaceIdentities {
     /// Fails when a package's manifest can't be read or no longer matches the
     /// graph. Every package's manifest is read on every call, whether or not
     /// its digest is remembered.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "called from cache_ctx in #1401's PR 4")
-    )]
     pub(crate) fn pairs(
         &self,
         manifests: &CheckedManifests<'_>,
@@ -93,7 +97,7 @@ impl WorkspaceIdentities {
         let mut pairs = Pairs::new();
         let mut pending = Vec::new();
         for root in roots {
-            pending.extend(add_root(manifests, root, &mut pairs)?);
+            pending.extend(add_root(manifests, &self.closures, root, &mut pairs)?);
         }
         let mut visited = BTreeSet::new();
         while let Some(package) = pending.pop() {
@@ -117,12 +121,21 @@ impl WorkspaceIdentities {
         manifests: &CheckedManifests<'_>,
         package: &Path,
     ) -> Result<Arc<PackageIdentity>> {
-        // Reading comes first even for a remembered digest: it also checks the
-        // manifest against the graph.
-        let manifest = manifests.read(package)?;
+        // Read even when the digest is remembered, since that is what notices
+        // an edit. A digest is only remembered for a manifest that passed the
+        // check, which goes by the same text and lockfile, so a remembered one
+        // doesn't need it again.
+        let manifest = manifests.read_unchecked(package)?;
         let lockfile = manifests.shared_lockfile();
         self.memo.get_or_compute(package, &manifest, lockfile, || {
-            digest::package_identity(manifests, package, &manifest, &self.extra_fields)
+            manifests.check(package, &manifest)?;
+            digest::package_identity(
+                manifests,
+                &self.closures,
+                package,
+                &manifest,
+                &self.extra_fields,
+            )
         })
     }
 }
@@ -130,6 +143,7 @@ impl WorkspaceIdentities {
 /// Adds the pairs of `root` itself and returns the workspace it binds to.
 fn add_root(
     manifests: &CheckedManifests<'_>,
+    closures: &Closures,
     root: &SelectedDependencyRoot,
     pairs: &mut Pairs,
 ) -> Result<Option<PathBuf>> {
@@ -139,7 +153,7 @@ fn add_root(
         range: &root.version,
     };
     let binding = Binding::resolve(manifests, declaration)?;
-    pairs.extend(portal_pairs(manifests, declaration, &binding)?);
+    pairs.extend(portal_pairs(manifests, closures, declaration, &binding)?);
     let target = binding
         .into_workspace()
         .filter(|target| declaration.is_to_another_package(target));
@@ -153,11 +167,12 @@ fn add_root(
 /// What Yarn installed for `declaration` if it is a portal, else nothing.
 fn portal_pairs(
     manifests: &CheckedManifests<'_>,
+    closures: &Closures,
     declaration: Declaration<'_>,
     binding: &Binding,
 ) -> Result<Pairs> {
     match binding {
-        Binding::Portal { .. } => declaration.installed_pairs(manifests, binding),
+        Binding::Portal { .. } => declaration.installed_pairs(manifests, closures, binding),
         Binding::Workspace(_) | Binding::External { .. } => Ok(Pairs::new()),
     }
 }

@@ -135,11 +135,17 @@ interface TaskDefinition {
   cacheFiles?: string[];
 
   /**
-   * External dependencies whose resolved versions affect the result, as globs
-   * on their names. A plain pattern selects from the package's own direct
-   * dependencies, and `pkg#` from another workspace package's. Whatever those
-   * depend on is included. Setting this replaces the default, which is all of
-   * the package's own dependencies.
+   * Dependencies whose resolved versions (for external packages) or built-in
+   * `package.json` fields and external closures (for workspace packages) affect
+   * the result, as globs on their names. A plain pattern selects from the
+   * package's own direct dependencies (`dependencies`, `devDependencies`,
+   * `optionalDependencies`, and workspace-bound `peerDependencies`); `pkg#`
+   * selects what `pkg` declares, not `pkg` itself; `#` selects what the
+   * project root declares. `^` and `^^` select what direct or transitive
+   * upstream packages declare. Matched packages bring their full transitive
+   * closures. The default selects all of this package's own dependencies;
+   * setting this replaces that default. Use `[]` or an external-only filter to
+   * opt out of workspace tracking.
    */
   dependencies?: string[];
 

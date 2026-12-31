@@ -164,7 +164,7 @@ fn a_registry_package_named_like_a_workspace_is_external() {
 }
 
 /// Root `resolutions` put `packages/c` below `ext`. That is left out, as
-/// `collect_dep_pairs_for_package` documents.
+/// `Closures::installed_pairs` documents.
 #[test]
 fn a_workspace_reached_only_below_an_external_package_is_left_out() {
     let project = Project::new(

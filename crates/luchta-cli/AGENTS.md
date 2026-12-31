@@ -53,26 +53,41 @@ Scoped invariants for dependency freshness in cache lookups and writes, and for
 
 `WorkspaceIdentities::pairs` gives the pairs for the workspaces that a task's
 selected dependencies bind to, and everything those depend on. Its module doc
-has the format. Nothing calls it yet: #1401's PR 4 merges its pairs into the
-key.
+has the format. `cache_ctx::pairs_for_dependency_roots` merges its pairs with
+the external ones, so run, shared cache, `luchta why`, `luchta await`, watch and
+`--since` all get them, with or without a lockfile.
 
 - Use one `WorkspaceIdentities` per `PackageGraph`. Remembered digests are
   checked against the manifest text and the lockfile, but not against the
   graph, so the two sides of `--since`, a watch iteration that rebuilt the
-  graph, and a reload each need a new one.
+  graph, and a reload each need a new one. They live beside the graph in
+  `DecisionContext` (run and watch), `WhyContext`, `AwaitContext`,
+  `packages_with_changed_dep_closures` (one per side) and the watch lockfile
+  snapshot.
+- Peers matching the filter go to `pairs` only. They aren't roots of external
+  pairs: a peer that a workspace doesn't provide adds nothing to the consumer.
 - A digest names the workspaces its package depends on by path and never
   includes their digests. Folding those in would make it depend on where a
   cycle was entered, and remembered digests would then depend on task order.
-- Read a package's manifest through `CheckedManifests` before asking for its
-  remembered digest. The read is what notices an edited dependency map.
+- Read a package's manifest from disk before asking for its remembered digest.
+  The read is what notices an edited dependency map. A remembered digest means
+  the same text already passed `CheckedManifests::check`, so only a new text is
+  checked.
+- `Closures` remembers what the lockfile installs below each external package,
+  for digests and for the pairs of tasks' own external dependencies. Without it
+  a no-change run of 440 packages with large external closures took about 50%
+  longer.
 - In a Berry lockfile, look relative `file:`, `portal:`, `link:` and `patch:`
   ranges up only as `PackageGraph::locator_bound_range` spells them. Looked up
   as written, a missing entry is replaced by the root's or another package's.
-- `Binding::Portal` and `Binding::External` keep the `resolutions` value apart
-  from the range that is looked up, because only the first is what the user
-  wrote.
+- Digest records of dependencies that root `resolutions` replaces include the
+  replacement as the user wrote it, resolved or not. The locator-bound spelling
+  is for lookups only.
+- Today's external pairs bind only `patch:` replacements
+  (`cache_ctx::recorded_replacement`). Binding `file:` or `portal:` ones there
+  too would change existing keys.
 - A workspace that `resolutions` put below an *external* package is left out;
-  `collect_dep_pairs_for_package` says why.
+  `Closures::installed_pairs` says why.
 
 ## `--since` base dependency closure (`base_workspace.rs`, `dep_closure_diff.rs`, `since.rs`)
 
@@ -113,13 +128,14 @@ key.
   are ignored. This global fallback covers only failures to load the base
   workspace.
 - **Per-package closure errors:** a manifest that builds into the graph can
-  still fail the later closure read on either side. For example, with a
-  parsed lockfile, a numeric `optionalDependencies` value passes graph
-  parsing (`PackageJsonDependencies` ignores those values) but fails
-  `gather_pkg_dep_pairs_from_source`. So does a member's working-tree manifest
-  edited after the graph was built; an edited root manifest fails it for every
-  candidate. `packages_with_changed_dep_closures` then selects
-  just that package, silently: no warning and no select-all.
+  still fail the later closure read on either side. For example, a numeric
+  `optionalDependencies` value passes graph parsing (`PackageJsonDependencies`
+  ignores those values) but fails `gather_pkg_dep_pairs_from_source`. So does a
+  member's working-tree manifest edited after the graph was built; an edited
+  root manifest fails it for every candidate.
+  `packages_with_changed_dep_closures` then selects that package and those that
+  depend on it, whose closures read the same manifest, silently: no warning and
+  no select-all.
 - **One-sided packages and `Absent` lockfiles:** `ClosureSide::closure` returns
   `None` when a package is absent from that side's `PackageGraph`, and a
   candidate missing from the base graph is always selected. That covers a
@@ -128,11 +144,10 @@ key.
   pairs. A base graph with no packages selects every candidate. That
   happens when loading failed, and also when an unnamed root's `workspaces`
   globs match nothing, which loads cleanly with no warning. Base-only packages are
-  excluded from `candidates` because they have no HEAD tasks to run. Each closure is the external pairs,
-  the names of direct workspace dependencies from that side's graph, and the
-  declared-name-to-workspace bindings
-  (`PackageGraph::workspace_dependency_bindings`), so a root `resolutions`
-  retarget from one workspace to another, or a swap of two dependencies'
-  targets, selects the dependent. Both-`Absent` lockfiles compare only those
-  workspace edges and bindings; `--since` checks the root manifest there but
-  doesn't read member manifests for external pairs.
+  excluded from `candidates` because they have no HEAD tasks to run. Each closure is the
+  package's dependency pairs, external and workspace, plus the names of direct
+  workspace dependencies from that side's graph and the declared-name-to-workspace
+  bindings (`PackageGraph::workspace_dependency_bindings`). The edges are still
+  compared because they include workspaces that `resolutions` put below an
+  external package, which have no pairs. Both-`Absent` lockfiles compare the
+  workspace pairs, so member manifests are read there too.

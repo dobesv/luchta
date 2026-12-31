@@ -11,7 +11,7 @@ use luchta_cache::{
     ListingCache, ResolveOptions,
 };
 use luchta_engine::{expand_input_patterns, InputExpansionError};
-use luchta_lockfiles::{EdgeOverride, Lockfile};
+use luchta_lockfiles::{Lockfile, LockfileFormat};
 use luchta_types::{EnvSpec, InputPattern, PackageName, TaskDefinition};
 use luchta_workspace::{
     explicit_npm_alias_target, npm_alias_target, FileSystemManifests, ManifestSource, PackageGraph,
@@ -20,9 +20,12 @@ use luchta_workspace::{
 use miette::{IntoDiagnostic, Result};
 use serde::Deserialize;
 
-use crate::graph_check::CheckedManifests;
 pub(crate) use crate::lockfile_state::{
     load_lockfile_state, parse_lockfile_content, LockfileState,
+};
+use crate::{
+    graph_check::CheckedManifests,
+    workspace_identity::{Lookup, WorkspaceIdentities},
 };
 
 pub(crate) struct PackageDirResolver {
@@ -116,6 +119,14 @@ struct PackageJsonExternalDeps {
     optional_dependencies: HashMap<String, String>,
 }
 
+/// Kept apart from [`PackageJsonExternalDeps`] and unparsed, so a malformed
+/// entry only matters to a task that selects it.
+#[derive(Debug, Deserialize)]
+struct PackageJsonPeerDeps {
+    #[serde(default, rename = "peerDependencies")]
+    peer_dependencies: serde_json::Value,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct SelectedDependencyRoot {
     pub(crate) name: String,
@@ -124,81 +135,154 @@ pub(crate) struct SelectedDependencyRoot {
     pub(crate) origin_package_path: PathBuf,
 }
 
-pub(crate) fn gather_pkg_dep_pairs(
-    package: &PackageNode,
-    package_graph: &PackageGraph,
-    lockfile: &LockfileState,
-) -> Result<Vec<(String, String)>> {
-    gather_pkg_dep_pairs_from_source(package, package_graph, lockfile, &FileSystemManifests)
+/// The dependencies that packages declare, or those a task selects.
+#[derive(Debug, Default)]
+struct DependencyRoots {
+    /// `dependencies`, `devDependencies` and `optionalDependencies`.
+    installed: BTreeSet<SelectedDependencyRoot>,
+    /// The ranges in `peerDependencies` by declaring package and name. The
+    /// consumer decides what an external peer is, so only the ones that are
+    /// workspaces add to a key.
+    peers: BTreeMap<(PathBuf, String), serde_json::Value>,
 }
 
-/// The `(name, version)` pairs of `package`'s external dependencies and
-/// their lockfile closures, reading `package`'s own manifest from
-/// `manifests`. `--since` passes the base commit's git tree here so the base
-/// closure uses the manifest that commit had.
+impl DependencyRoots {
+    fn read(manifests: &CheckedManifests<'_>, package_path: &Path) -> Result<Self> {
+        let manifest = manifests.read(package_path)?;
+        let installed =
+            collect_external_dependencies(serde_json::from_str(&manifest).into_diagnostic()?);
+        let peers: PackageJsonPeerDeps = serde_json::from_str(&manifest).into_diagnostic()?;
+        Ok(Self {
+            installed: dependency_roots_from_pairs(&installed, package_path),
+            peers: peers
+                .peer_dependencies
+                .as_object()
+                .into_iter()
+                .flatten()
+                .map(|(name, range)| ((package_path.to_owned(), name.clone()), range.clone()))
+                .collect(),
+        })
+    }
+
+    fn extend(&mut self, other: Self) {
+        self.installed.extend(other.installed);
+        self.peers.extend(other.peers);
+    }
+
+    /// Every root, as [`WorkspaceIdentities::pairs`] takes them.
+    fn all(&self) -> Result<BTreeSet<SelectedDependencyRoot>> {
+        let mut all = self.installed.clone();
+        for ((package_path, name), range) in &self.peers {
+            let range = range.as_str().ok_or_else(|| {
+                miette::miette!(
+                    "the range of `{name}` in the peerDependencies of {} isn't a string",
+                    package_path.display()
+                )
+            })?;
+            all.insert(SelectedDependencyRoot {
+                name: name.clone(),
+                version: range.to_owned(),
+                origin_package_path: package_path.clone(),
+            });
+        }
+        Ok(all)
+    }
+}
+
+/// A package graph with the identities remembered for it, which are no use for
+/// any other graph.
+#[derive(Clone, Copy)]
+pub(crate) struct IdentifiedGraph<'a> {
+    pub(crate) package_graph: &'a PackageGraph,
+    pub(crate) identities: &'a WorkspaceIdentities,
+}
+
+pub(crate) fn gather_pkg_dep_pairs(
+    package: &PackageNode,
+    graph: IdentifiedGraph<'_>,
+    lockfile: &LockfileState,
+) -> Result<Vec<(String, String)>> {
+    gather_pkg_dep_pairs_from_source(package, graph, lockfile, &FileSystemManifests)
+}
+
+/// The pairs of everything `package` depends on: `(name, version)` for its
+/// external dependencies and their lockfile closures, and what
+/// [`WorkspaceIdentities::pairs`] gives for the workspaces. Manifests are read
+/// from `manifests`: `--since` passes the base commit's git tree here so the
+/// base closure uses the manifests that commit had.
 ///
-/// Fails when the root manifest, `package`'s manifest or the lockfile no
-/// longer matches `package_graph`.
+/// Fails when the root manifest, the manifest of `package` or of a workspace
+/// below it, or the lockfile no longer matches the graph.
 pub(crate) fn gather_pkg_dep_pairs_from_source(
     package: &PackageNode,
-    package_graph: &PackageGraph,
+    graph: IdentifiedGraph<'_>,
     lockfile: &LockfileState,
     manifests: &dyn ManifestSource,
 ) -> Result<Vec<(String, String)>> {
-    let manifests = CheckedManifests::new(package_graph, lockfile, manifests)?;
-    let Some(lockfile) = manifests.lockfile() else {
-        return Ok(Vec::new());
-    };
-    let external_dependencies = read_external_dependencies(&manifests, &package.path)?;
-    let selected_roots = dependency_roots_from_pairs(&external_dependencies, &package.path);
-    pairs_for_dependency_roots(package, package_graph, lockfile, selected_roots)
+    let manifests = CheckedManifests::new(graph.package_graph, lockfile, manifests)?;
+    let declared = DependencyRoots::read(&manifests, &package.path)?;
+    pairs_for_dependency_roots(package, &manifests, graph.identities, &declared)
 }
 
-/// The pairs of the external dependencies that `dependency_patterns`, a
+/// The same pairs, but only for the dependencies that `dependency_patterns`, a
 /// task's `dependencies`, select.
 ///
-/// Fails when the root manifest, a manifest the patterns read or the lockfile
-/// no longer matches `package_graph`: the graph can't resolve declarations it
-/// wasn't built from. `package`'s own manifest always counts as read, even
-/// without a lockfile to look its dependencies up in.
+/// Fails when the root manifest, a manifest the patterns read, that of a
+/// workspace they reach or the lockfile no longer matches the graph, which
+/// can't resolve declarations it wasn't built from. `package`'s own
+/// manifest always counts as read, even when nothing is selected.
 pub(crate) fn gather_pkg_dep_pairs_filtered(
     package: &PackageNode,
-    package_graph: &PackageGraph,
+    graph: IdentifiedGraph<'_>,
     repo_root: &Path,
     lockfile: &LockfileState,
     dependency_patterns: &[String],
 ) -> Result<Vec<(String, String)>> {
-    let manifests = CheckedManifests::new(package_graph, lockfile, &FileSystemManifests)?;
-    let external_dependencies = read_external_dependencies(&manifests, &package.path)?;
-    let Some(lockfile) = manifests.lockfile() else {
-        return Ok(Vec::new());
-    };
-    let selected_roots = select_dependency_roots(
+    let manifests = CheckedManifests::new(graph.package_graph, lockfile, &FileSystemManifests)?;
+    let declared = DependencyRoots::read(&manifests, &package.path)?;
+    let selected = select_dependency_roots(
         package,
         &manifests,
         repo_root,
         dependency_patterns,
-        &external_dependencies,
+        &declared,
     )?;
-    pairs_for_dependency_roots(package, package_graph, lockfile, selected_roots)
+    pairs_for_dependency_roots(package, &manifests, graph.identities, &selected)
+}
+
+/// The pairs to hash for `roots`. Without a lockfile only workspaces have any.
+fn pairs_for_dependency_roots(
+    package: &PackageNode,
+    manifests: &CheckedManifests<'_>,
+    identities: &WorkspaceIdentities,
+    roots: &DependencyRoots,
+) -> Result<Vec<(String, String)>> {
+    let mut pairs = identities.pairs(manifests, &roots.all()?)?;
+    let external = manifests
+        .lockfile()
+        .map(|lockfile| external_pairs(package, manifests, lockfile, identities, &roots.installed));
+    pairs.extend(external.transpose()?.unwrap_or_default());
+    Ok(pairs.into_iter().collect())
 }
 
 /// Hashed `(name, version)` pairs for the external dependencies in
 /// `selected_roots` and their lockfile closures.
-fn pairs_for_dependency_roots(
+fn external_pairs(
     package: &PackageNode,
-    package_graph: &PackageGraph,
+    manifests: &CheckedManifests<'_>,
     lockfile: &dyn Lockfile,
-    selected_roots: BTreeSet<SelectedDependencyRoot>,
-) -> Result<Vec<(String, String)>> {
+    identities: &WorkspaceIdentities,
+    selected_roots: &BTreeSet<SelectedDependencyRoot>,
+) -> Result<BTreeSet<(String, String)>> {
+    let package_graph = manifests.package_graph();
     let (workspace_names, workspace_paths) = workspace_closure(package, package_graph)?;
     let mut pairs = BTreeSet::new();
 
     for selected_root in selected_roots {
         // Root `resolutions` decide what Yarn installed for the declared
-        // range. A real workspace locator is covered by its task outputs;
-        // a portal alias still needs its own installed dependency closure.
-        let replacement = match resolution_override(package_graph, &selected_root) {
+        // range. A workspace has pairs of its own instead of an external
+        // one; a portal to it still needs its own installed closure.
+        let replacement = match resolution_override(package_graph, selected_root) {
             Some(ResolutionOverride::Workspace(_)) => continue,
             Some(
                 ResolutionOverride::Replacement(replacement)
@@ -208,25 +292,44 @@ fn pairs_for_dependency_roots(
         };
         if is_covered_elsewhere(
             lockfile,
-            &selected_root,
+            selected_root,
             replacement.as_deref(),
             &workspace_names,
             &workspace_paths,
         ) {
             continue;
         }
-        collect_dep_pairs_for_package(
-            lockfile,
-            package_graph,
-            &selected_root.origin_package_path,
-            &selected_root.name,
-            &selected_root.version,
-            replacement.as_deref(),
-            &mut pairs,
-        )?;
+        let replacement =
+            replacement.map(|found| recorded_replacement(package_graph, lockfile, found));
+        let lookup = Lookup {
+            package_path: &selected_root.origin_package_path,
+            name: &selected_root.name,
+            range: &selected_root.version,
+            replacement: replacement.as_deref(),
+        };
+        pairs.extend(identities.closures().installed_pairs(manifests, lookup)?);
     }
 
-    Ok(pairs.into_iter().collect())
+    Ok(pairs)
+}
+
+/// How `lockfile` spells a root `resolutions` value.
+///
+/// Berry binds the relative path of a `patch:` to the root, and the lockfile
+/// lookup doesn't. It does find a `file:` or `portal:` as written, and those
+/// have to stay that way: with an outdated lockfile it can find something
+/// where the bound range doesn't, which would change the key.
+fn recorded_replacement(
+    package_graph: &PackageGraph,
+    lockfile: &dyn Lockfile,
+    replacement: String,
+) -> String {
+    let bound = package_graph
+        .workspace_root()
+        .filter(|_| lockfile.format() == LockfileFormat::YarnBerry)
+        .filter(|_| replacement.starts_with("patch:"))
+        .and_then(|root| package_graph.locator_bound_range(root, &replacement));
+    bound.unwrap_or(replacement)
 }
 
 /// Names and paths of `package` and its workspace dependency closure. A
@@ -254,9 +357,9 @@ fn workspace_closure(
     Ok((names, paths))
 }
 
-/// Returns whether `selected` installs something with nothing to hash: a
-/// workspace in the closure, whose task outputs cover it, or a linked
-/// directory. A `file:` replacement is hashed: Yarn fetches it like a
+/// Returns whether `selected` has no external pairs: a workspace in the
+/// closure, which [`WorkspaceIdentities`] covers, or a linked directory, which
+/// nothing does. A `file:` replacement is hashed: Yarn fetches it like a
 /// registry package and records its checksum and dependencies. A `portal:`
 /// is hashed for the dependencies the lockfile records for it.
 fn is_covered_elsewhere(
@@ -300,14 +403,6 @@ fn resolution_override(
     )
 }
 
-fn read_external_dependencies(
-    manifests: &CheckedManifests<'_>,
-    package_path: &Path,
-) -> Result<Vec<(String, String)>> {
-    let package_json = serde_json::from_str(&manifests.read(package_path)?).into_diagnostic()?;
-    Ok(collect_external_dependencies(package_json))
-}
-
 /// The manifest's dependencies, with `devDependencies` winning over
 /// `dependencies` as in the package graph, plus `optionalDependencies`.
 fn collect_external_dependencies(package_json: PackageJsonExternalDeps) -> Vec<(String, String)> {
@@ -325,30 +420,29 @@ fn select_dependency_roots(
     manifests: &CheckedManifests<'_>,
     repo_root: &Path,
     dependency_patterns: &[String],
-    external_dependencies: &[(String, String)],
-) -> Result<BTreeSet<SelectedDependencyRoot>> {
+    declared: &DependencyRoots,
+) -> Result<DependencyRoots> {
     let package_graph = manifests.package_graph();
-    let source_candidates = dependency_roots_from_pairs(external_dependencies, &package.path);
-    let mut selected = BTreeSet::new();
+    let mut selected = DependencyRoots::default();
 
     for raw_pattern in dependency_patterns {
         let pattern = raw_pattern.parse::<InputPattern>().into_diagnostic()?;
         match pattern {
             InputPattern::SamePackage(glob) => {
-                insert_matching_dependency_roots(&mut selected, &source_candidates, &glob)?;
+                insert_matching_dependency_roots(&mut selected, declared, &glob)?;
             }
             InputPattern::DirectUpstream(glob) => {
-                let mut candidates = BTreeSet::new();
+                let mut candidates = DependencyRoots::default();
                 for upstream in package_graph
                     .dependencies_of(&package.name)
                     .into_diagnostic()?
                 {
-                    candidates.extend(read_external_dependency_roots(manifests, &upstream.path)?);
+                    candidates.extend(DependencyRoots::read(manifests, &upstream.path)?);
                 }
                 insert_matching_dependency_roots(&mut selected, &candidates, &glob)?;
             }
             InputPattern::TransitiveUpstream(glob) => {
-                let mut candidates = BTreeSet::new();
+                let mut candidates = DependencyRoots::default();
                 for upstream_name in package_graph
                     .transitive_dependencies_of(&package.name)
                     .into_diagnostic()?
@@ -356,18 +450,18 @@ fn select_dependency_roots(
                     .filter(|upstream_name| upstream_name != &package.name)
                 {
                     let upstream = package_graph.node(&upstream_name).into_diagnostic()?;
-                    candidates.extend(read_external_dependency_roots(manifests, &upstream.path)?);
+                    candidates.extend(DependencyRoots::read(manifests, &upstream.path)?);
                 }
                 insert_matching_dependency_roots(&mut selected, &candidates, &glob)?;
             }
             InputPattern::Specific(package_name, glob) => {
                 let target_path =
                     specific_package_path(package_graph, repo_root, &package_name, raw_pattern)?;
-                let candidates = read_external_dependency_roots(manifests, &target_path)?;
+                let candidates = DependencyRoots::read(manifests, &target_path)?;
                 insert_matching_dependency_roots(&mut selected, &candidates, &glob)?;
             }
             InputPattern::Root(glob) => {
-                let candidates = read_external_dependency_roots(manifests, repo_root)?;
+                let candidates = DependencyRoots::read(manifests, repo_root)?;
                 insert_matching_dependency_roots(&mut selected, &candidates, &glob)?;
             }
         }
@@ -377,30 +471,26 @@ fn select_dependency_roots(
 }
 
 fn insert_matching_dependency_roots(
-    selected: &mut BTreeSet<SelectedDependencyRoot>,
-    candidates: &BTreeSet<SelectedDependencyRoot>,
+    selected: &mut DependencyRoots,
+    candidates: &DependencyRoots,
     glob: &str,
 ) -> Result<()> {
     let mut builder = GlobSetBuilder::new();
     builder.add(Glob::new(glob).into_diagnostic()?);
     let globset = builder.build().into_diagnostic()?;
-    selected.extend(
-        candidates
-            .iter()
+    let installed = candidates.installed.iter();
+    selected.installed.extend(
+        installed
             .filter(|candidate| globset.is_match(candidate.name.as_str()))
             .cloned(),
     );
+    let peers = candidates.peers.iter();
+    selected.peers.extend(
+        peers
+            .filter(|((_, name), _)| globset.is_match(name.as_str()))
+            .map(|(peer, range)| (peer.clone(), range.clone())),
+    );
     Ok(())
-}
-
-fn read_external_dependency_roots(
-    manifests: &CheckedManifests<'_>,
-    package_path: &Path,
-) -> Result<BTreeSet<SelectedDependencyRoot>> {
-    Ok(dependency_roots_from_pairs(
-        &read_external_dependencies(manifests, package_path)?,
-        package_path,
-    ))
 }
 
 fn dependency_roots_from_pairs(
@@ -437,53 +527,6 @@ fn specific_package_path(
                 pattern
             )
         })
-}
-
-/// Adds the pairs of dependency `name@version`, declared by the package at
-/// `package_path`, and of its lockfile closure. Adds none when the lockfile
-/// has no entry for it. `replacement` is looked up first, if there is one.
-///
-/// An edge that root `resolutions` send to a workspace ends the walk without a
-/// trace, so a workspace reached only that way is part of no cache key. That
-/// is deliberate: a filter that selects external packages only must not start
-/// depending on workspace manifests.
-pub(crate) fn collect_dep_pairs_for_package(
-    lockfile: &dyn luchta_lockfiles::Lockfile,
-    package_graph: &PackageGraph,
-    package_path: &Path,
-    name: &str,
-    version: &str,
-    replacement: Option<&str>,
-    pairs: &mut BTreeSet<(String, String)>,
-) -> Result<()> {
-    let resolved = lockfile
-        .resolve_replaced(&package_path.to_string_lossy(), name, version, replacement)
-        .into_diagnostic()?;
-    let Some(resolved) = resolved else {
-        return Ok(());
-    };
-
-    pairs.insert((name.to_owned(), resolved.lock_identity.clone()));
-    // Root `resolutions` apply below the selected package too, such as
-    // `"ext/leaf": "3.0.0"` replacing the `leaf` range `ext` records.
-    let edge_override = |parent: &str, name: &str, range: &str| {
-        package_graph
-            .dependency_override(parent, name, range)
-            .map(|found| match found {
-                ResolutionOverride::Workspace(_) => EdgeOverride::Workspace,
-                ResolutionOverride::Replacement(replacement)
-                | ResolutionOverride::WorkspacePortal { replacement, .. } => {
-                    EdgeOverride::Replacement(replacement)
-                }
-            })
-    };
-    pairs.extend(
-        lockfile
-            .transitive_dependencies_with(name, &resolved, &edge_override)
-            .into_diagnostic()?,
-    );
-
-    Ok(())
 }
 
 pub fn build_current_state<'a>(
@@ -561,6 +604,48 @@ fn should_skip_dependency_spec(
         || workspace_paths.iter().any(|path| version.contains(path))
 }
 
+/// Gathering for tests that build a graph for one call.
+#[cfg(test)]
+mod once {
+    use super::*;
+
+    /// Drops what a workspace provides, which is an opaque hash. The pair that
+    /// says which workspace a dependency binds to stays.
+    pub(super) fn without_digests(pairs: &[(String, String)]) -> Vec<(&str, &str)> {
+        pairs
+            .iter()
+            .filter(|(name, _)| !name.starts_with("workspace:"))
+            .map(|(name, value)| (name.as_str(), value.as_str()))
+            .collect()
+    }
+
+    pub(super) fn gather_pkg_dep_pairs(
+        package: &PackageNode,
+        package_graph: &PackageGraph,
+        lockfile: &LockfileState,
+    ) -> Result<Vec<(String, String)>> {
+        let graph = IdentifiedGraph {
+            package_graph,
+            identities: &WorkspaceIdentities::new(Vec::new()),
+        };
+        super::gather_pkg_dep_pairs(package, graph, lockfile)
+    }
+
+    pub(super) fn gather_pkg_dep_pairs_filtered(
+        package: &PackageNode,
+        package_graph: &PackageGraph,
+        repo_root: &Path,
+        lockfile: &LockfileState,
+        patterns: &[String],
+    ) -> Result<Vec<(String, String)>> {
+        let graph = IdentifiedGraph {
+            package_graph,
+            identities: &WorkspaceIdentities::new(Vec::new()),
+        };
+        super::gather_pkg_dep_pairs_filtered(package, graph, repo_root, lockfile, patterns)
+    }
+}
+
 #[cfg(test)]
 #[path = "cache_ctx_resolution_tests.rs"]
 mod resolution_tests;
@@ -569,6 +654,7 @@ mod resolution_tests;
 mod tests {
     use std::fs;
 
+    use super::once::{gather_pkg_dep_pairs, gather_pkg_dep_pairs_filtered, without_digests};
     use super::*;
     use luchta_types::PackageName;
     use luchta_workspace::PackageNode;
@@ -741,6 +827,23 @@ left-pad@^1.0.0:
         )
         .expect_err("failed lockfile should error");
         assert!(format!("{err}").contains("boom"));
+    }
+
+    /// The dependencies selected besides peers, for a `package` that declares
+    /// `dependencies`.
+    fn select_dependency_roots(
+        package: &PackageNode,
+        manifests: &CheckedManifests<'_>,
+        repo_root: &Path,
+        patterns: &[String],
+        dependencies: &[(String, String)],
+    ) -> Result<BTreeSet<SelectedDependencyRoot>> {
+        let declared = DependencyRoots {
+            installed: dependency_roots_from_pairs(dependencies, &package.path),
+            ..DependencyRoots::default()
+        };
+        super::select_dependency_roots(package, manifests, repo_root, patterns, &declared)
+            .map(|selected| selected.installed)
     }
 
     #[test]
@@ -971,9 +1074,16 @@ left-pad@^1.0.0:
         let lockfile = parse_lockfile_content(LOCKFILE);
         let pairs = gather_pkg_dep_pairs(&app, &graph, &lockfile).expect("pairs");
 
-        assert_eq!(pairs.len(), 1, "{pairs:?}");
-        assert_eq!(pairs[0].0, "hf");
-        assert!(pairs[0].1.starts_with("4.0.0"), "{pairs:?}");
+        assert_eq!(
+            without_digests(&pairs),
+            [
+                (
+                    "hf",
+                    "4.0.0 resolution=has-flag@npm:4.0.0 checksum=10c0/hf4"
+                ),
+                ("workspace-root:packages/app:hf1", "packages/fork"),
+            ]
+        );
     }
 
     /// Berry lockfile as Yarn writes it for the root manifest below: the
@@ -1033,11 +1143,14 @@ left-pad@^1.0.0:
         let pairs = gather_pkg_dep_pairs(&app, &graph, &lockfile).expect("pairs");
 
         assert_eq!(
-            pairs,
-            vec![(
-                "left-pad".to_string(),
-                "1.3.0 resolution=left-pad@npm:1.3.0 checksum=10/leftpad13".to_string()
-            )]
+            without_digests(&pairs),
+            [
+                (
+                    "left-pad",
+                    "1.3.0 resolution=left-pad@npm:1.3.0 checksum=10/leftpad13"
+                ),
+                ("workspace-root:packages/app:other-pkg", "packages/fork"),
+            ]
         );
     }
 

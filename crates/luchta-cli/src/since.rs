@@ -1961,7 +1961,7 @@ mod tests {
             PackageNode::new(PackageName::from(name), repo_root.join(relative_path))
         });
 
-        PackageGraph::build(package_nodes.collect()).unwrap()
+        PackageGraph::build_for_workspace(package_nodes.collect(), repo_root).unwrap()
     }
 
     fn package_graph_with_root<const N: usize>(

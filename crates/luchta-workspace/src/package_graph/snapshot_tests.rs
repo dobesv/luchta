@@ -642,6 +642,7 @@ fn locator_bound_range_names_the_declaring_package() {
         "patch:x@npm:1#./p",
         "patch:x@1#optional!./p",
         "patch:x@npm%3A1#~/p&./p",
+        "patch:x@npm%3A1#~%2Fp%26.%2Fp",
     ] {
         assert_eq!(
             bound("/ws/packages/lib", range),
@@ -657,8 +658,19 @@ fn locator_bound_range_names_the_declaring_package() {
         "patch:x@npm%3A1#optional!~/p",
         "patch:x@npm%3A1#/p",
         "patch:x@npm%3A1#optional!builtin<compat/x>",
+        "patch:x@npm%3A1#optional%21~%2Fp",
+        "patch:x@npm%3A1#",
+        "patch:x@npm%3A1",
+        "v.tgz",
     ] {
         assert_eq!(bound("/ws/packages/lib", range), None, "{range}");
+    }
+    // Yarn 4.18.1 records a plain path as `file:`.
+    for range in ["./v", "../v.tgz", "/v.tgz"] {
+        assert_eq!(
+            bound("/ws/packages/lib", range),
+            Some(format!("file:{range}::{lib}"))
+        );
     }
     assert_eq!(bound("/ws/packages/other", "file:./v"), None);
 }

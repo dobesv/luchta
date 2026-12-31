@@ -25,6 +25,7 @@ use crate::{
         analyze_tasks, collect_requested_subgraph, prepare_workspace, CollectSubgraphRequest,
         PreparedWorkspace, TaskAnalysis, TaskSelection,
     },
+    workspace_identity::WorkspaceIdentities,
 };
 
 use inspection::{give_up_on_lasting_problem, inspect, Inspection};
@@ -40,6 +41,9 @@ pub(crate) struct AwaitOptions<'a> {
 struct AwaitContext {
     prepared: PreparedWorkspace,
     package_graph: Arc<PackageGraph>,
+    /// Kept while polling, since most polls find nothing changed. A reload
+    /// builds another graph and gets its own.
+    workspace_identities: WorkspaceIdentities,
     cache: Cache,
     task_envs: HashMap<TaskId, BTreeMap<String, luchta_types::EnvSpec>>,
     lockfile: RevalidatedLockfile,
@@ -86,6 +90,7 @@ async fn load_await_context(
     Ok(AwaitContext {
         prepared,
         package_graph,
+        workspace_identities: WorkspaceIdentities::new(Vec::new()),
         cache,
         task_envs,
         lockfile,
@@ -216,6 +221,7 @@ fn selected_subgraph_is_ready(
     let live_context = LiveCacheContext {
         prepared: &context.prepared,
         package_graph: &context.package_graph,
+        workspace_identities: &context.workspace_identities,
         cache: &context.cache,
         task_envs: &context.task_envs,
         lockfile_state,

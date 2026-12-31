@@ -6,7 +6,10 @@ use std::{
 use luchta_types::PackageName;
 use luchta_workspace::{PackageGraph, PackageNode};
 
-use crate::cache_ctx::{gather_pkg_dep_pairs, load_lockfile_state, LockfileState};
+use crate::{
+    cache_ctx::{gather_pkg_dep_pairs, load_lockfile_state, IdentifiedGraph, LockfileState},
+    workspace_identity::WorkspaceIdentities,
+};
 
 pub(crate) struct LockfileWatchState {
     lockfile_path: PathBuf,
@@ -76,11 +79,16 @@ impl LockfileWatchState {
         let LockfileState::Parsed(_) = &lockfile_state else {
             return None;
         };
+        // Not kept in `self`, which outlives `package_graph`.
+        let graph = IdentifiedGraph {
+            package_graph,
+            identities: &WorkspaceIdentities::new(Vec::new()),
+        };
         Some(
             packages
                 .iter()
                 .filter_map(|package| {
-                    gather_pkg_dep_pairs(package, package_graph, &lockfile_state)
+                    gather_pkg_dep_pairs(package, graph, &lockfile_state)
                         .ok()
                         .map(|pairs| (package.name.clone(), pairs))
                 })
@@ -263,6 +271,40 @@ yarn: lockfile",
         assert!(state.needs_recheck(&changed));
         let affected = state.affected_packages(&packages, &graph(), &root);
         assert_eq!(affected, package_set(["@scope/a"]));
+    }
+
+    /// `c` depends on the workspace `b`. An edit to `b` alone doesn't cause a
+    /// recheck yet, but the next one has to notice it.
+    #[test]
+    fn a_change_to_a_workspace_dependency_affects_its_dependents() {
+        let workspace = TestWorkspace::new();
+        let root = workspace.root().canonicalize().expect("canonical root");
+        let write_manifest = |package: &str, manifest: &str| {
+            let dir = root.join("packages").join(package);
+            fs::create_dir_all(&dir).expect("create package dir");
+            fs::write(dir.join("package.json"), manifest).expect("write package json");
+        };
+        write_manifest("c", r#"{"name":"c","dependencies":{"b":"^1.0.0"}}"#);
+        let packages = YarnWorkspace::new(&root).discover().expect("discover");
+        let graph =
+            PackageGraph::build_for_workspace(packages.clone(), &root).expect("build graph");
+        let mut state = LockfileWatchState::new(&root);
+        state.rebuild_baseline(&packages, &graph, &root);
+        let mut advance = || state.advance(&packages, &graph, &root);
+
+        write_manifest(
+            "b",
+            r#"{"name":"b","version":"1.0.1","dependencies":{"lodash":"^4.17.0"}}"#,
+        );
+        assert_eq!(advance(), package_set([]), "version");
+        write_manifest(
+            "b",
+            r#"{"name":"b","version":"1.0.1","exports":"./b.js","dependencies":{"lodash":"^4.17.0"}}"#,
+        );
+        assert_eq!(advance(), package_set(["c"]), "exports");
+        assert_eq!(advance(), package_set([]), "reported once");
+        workspace.write_lockfile(&workspace.lockfile_with_versions("1.0.0", "4.0.1", "3.0.0"));
+        assert_eq!(advance(), package_set(["b", "c"]), "lodash");
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! What changes the digest of a package, and what doesn't.
 
-use super::{berry, digest, npm, Pairs, Project, WorkspaceIdentities, ROOT};
+use super::{berry, bindings::root_with, digest, npm, Pairs, Project, WorkspaceIdentities, ROOT};
 
 const LIB: [(&str, &str, &str); 1] = [("packages/app", "lib", "workspace:*")];
 
@@ -134,6 +134,39 @@ fn an_external_peer_counts_by_its_range_alone() {
     let base = lib_digest(&lib("^1"), &lockfile("1.0.0"));
     assert_eq!(base, lib_digest(&lib("^1"), &lockfile("1.1.0")));
     assert_ne!(base, lib_digest(&lib("^2"), &lockfile("1.0.0")));
+}
+
+/// Root `resolutions` can change without the lockfile showing it: there may be
+/// no entry for the new value, or a leftover one for the declared range, and
+/// none is looked up for a peer.
+#[test]
+fn a_replacement_counts_by_what_the_root_says() {
+    let lib = |dependencies: &str, replacement: &str, lockfile: &str| {
+        let project = Project::new(
+            &[
+                (".", &root_with(&format!(r#"{{"x":"{replacement}"}}"#))),
+                ("packages/app", r#"{"name":"app"}"#),
+                ("packages/lib", &lib_with(dependencies)),
+                ("packages/c", r#"{"name":"c"}"#),
+            ],
+            lockfile,
+        );
+        digest(&project.pairs(&LIB), "packages/lib").to_owned()
+    };
+    let declared = r#""dependencies":{"x":"^1"}"#;
+    let leftover = berry(&[npm("x", "^1", "1.0.0")]);
+    for (dependencies, [one, other], lockfile) in [
+        (declared, ["2.0.0", "3.0.0"], ""),
+        (declared, ["2.0.0", "3.0.0"], &leftover),
+        (r#""peerDependencies":{"x":"^1"}"#, ["2.0.0", "3.0.0"], ""),
+        (declared, ["portal:./packages/c", "portal:packages/c"], ""),
+    ] {
+        assert_ne!(
+            lib(dependencies, one, lockfile),
+            lib(dependencies, other, lockfile),
+            "{dependencies} {one} {lockfile}"
+        );
+    }
 }
 
 /// Some of these would read the same if joined without quoting.
