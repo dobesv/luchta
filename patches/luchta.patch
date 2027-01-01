@@ -105,10 +105,10 @@ index e7580a55cd..5c5e2e0700 100644
  		node,
 diff --git a/tsc/internal/luchta/compile.go b/tsc/internal/luchta/compile.go
 new file mode 100644
-index 0000000000..dd7f31b72b
+index 0000000000..1d8b7b7af9
 --- /dev/null
 +++ b/tsc/internal/luchta/compile.go
-@@ -0,0 +1,280 @@
+@@ -0,0 +1,284 @@
 +package luchta
 +
 +import (
@@ -168,7 +168,8 @@ index 0000000000..dd7f31b72b
 +
 +// ResolveInputs parses tsconfig.json (and tsconfig.build.json if present) to
 +// extract the include patterns without performing any compilation. Returns
-+// the include globs plus the tsconfig file names, suitable for cache invalidation.
++// the include globs plus package.json and the tsconfig file names, suitable
++// for cache invalidation.
 +// This is a static metadata read only — no typecheck/emit.
 +func ResolveInputs(cwd string) ([]string, error) {
 +	// Package-specifier `extends` entries require the PnP API. compilerFS uses
@@ -186,6 +187,9 @@ index 0000000000..dd7f31b72b
 +	for _, name := range tsconfigCandidates {
 +		inputs.Add(name)
 +	}
++	// The package's `imports`, `exports` and `type` affect module resolution and
++	// emit. Like the configs, it is reported even when absent.
++	inputs.Add("package.json")
 +
 +	foundTsconfig := false
 +	for _, name := range tsconfigCandidates {
@@ -391,10 +395,10 @@ index 0000000000..dd7f31b72b
 +}
 diff --git a/tsc/internal/luchta/compile_test.go b/tsc/internal/luchta/compile_test.go
 new file mode 100644
-index 0000000000..3d866e8de7
+index 0000000000..f3a7041ad4
 --- /dev/null
 +++ b/tsc/internal/luchta/compile_test.go
-@@ -0,0 +1,635 @@
+@@ -0,0 +1,650 @@
 +package luchta
 +
 +import (
@@ -668,6 +672,21 @@ index 0000000000..3d866e8de7
 +	// Should contain include pattern
 +	if !slices.Contains(inputs, "src/**/*") {
 +		t.Fatalf("inputs missing src/**/* pattern: %v", inputs)
++	}
++	// Should contain package.json, which is absent here, so that creating it
++	// later busts the cache
++	if !slices.Contains(inputs, "package.json") {
++		t.Fatalf("inputs missing absent package.json: %v", inputs)
++	}
++
++	// Creating it doesn't change the reported list
++	mustWrite(t, filepath.Join(cwd, "package.json"), `{"name":"p"}`)
++	withPackageJSON, err := ResolveInputs(cwd)
++	if err != nil {
++		t.Fatalf("ResolveInputs with package.json: %v", err)
++	}
++	if !slices.Equal(withPackageJSON, inputs) {
++		t.Fatalf("inputs with package.json = %v, want %v", withPackageJSON, inputs)
 +	}
 +}
 +
@@ -2218,10 +2237,10 @@ index 0000000000..134190f91f
 +}
 diff --git a/tsc/internal/luchta/worker_test.go b/tsc/internal/luchta/worker_test.go
 new file mode 100644
-index 0000000000..14a6c56ecd
+index 0000000000..d80db69bc9
 --- /dev/null
 +++ b/tsc/internal/luchta/worker_test.go
-@@ -0,0 +1,179 @@
+@@ -0,0 +1,186 @@
 +package luchta
 +
 +import (
@@ -2305,8 +2324,9 @@ index 0000000000..14a6c56ecd
 +	writeTsPackage(t, cwd, `{"include":["src/**/*"],"compilerOptions":{"outDir":"dist"}}`,
 +		"index.ts", "export const x = 1;\n")
 +
-+	// ResolveTask JSON with declared inputs (custom/**) that should be merged
-+	in := strings.NewReader(`{"type":"resolveTask","id":"r1","name":"build","command":"","package":"p","cwd":` + jsonString(cwd) + `,"scripts":[],"mode":"run","inputs":["custom/**","extra.txt"]}` + "\n")
++	// ResolveTask JSON with declared inputs that should be merged. package.json
++	// is also a worker input, so it must appear once in the result.
++	in := strings.NewReader(`{"type":"resolveTask","id":"r1","name":"build","command":"","package":"p","cwd":` + jsonString(cwd) + `,"scripts":[],"mode":"run","inputs":["custom/**","package.json","extra.txt"]}` + "\n")
 +	var out, errw bytes.Buffer
 +	if err := Serve(context.Background(), in, &out, &errw); err != nil {
 +		t.Fatalf("Serve: %v", err)
@@ -2332,6 +2352,12 @@ index 0000000000..14a6c56ecd
 +	}
 +	if !strings.Contains(outStr, "src/**/*") {
 +		t.Fatalf("expected src/**/* (worker-derived) in inputs: %s", outStr)
++	}
++
++	// The list is sorted, because its order is part of luchta's cache key
++	want := `"inputs":["custom/**","extra.txt","package.json","src/**/*","tsconfig.build.json","tsconfig.json"]`
++	if !strings.Contains(outStr, want) {
++		t.Fatalf("expected %s: %s", want, outStr)
 +	}
 +}
 +

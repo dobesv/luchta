@@ -937,7 +937,7 @@ Rules and limits:
 | Task using a workspace preset | Tools plus the preset's name | The preset's files as inputs, or its build task |
 | ESLint without types | Tools and shared config package | Config files; `^package.json` if import rules resolve packages |
 | graphql-codegen | `graphql`, codegen and plugins | The schema and document files it names, e.g. `@org/schema#schema.graphql` |
-| tsc, typed ESLint using built `.d.ts` | Default | `dependsOn: ["^^types"]`, `package.json` |
+| tsc, typed ESLint using built `.d.ts` | Default | `dependsOn: ["^^types"]`; `package.json` unless the worker adds it, as the bundled TypeScript workers do |
 | Jest, Vitest, bundler using built output | Default | `dependsOn: ["^^build"]`, `package.json`, tool config |
 | Any of those using dependency source | Default | `^^src/**` input (this also picks up upstream tests under `src`) |
 | Packaging that embeds versions | `[]` | `package.json`, `^package.json` |
@@ -2048,6 +2048,8 @@ without the ones an `onStdoutLine` or `onStderrLine` callback took.
 Standard worker binaries are resolved via `PATH`. They ship inside each release archive alongside the `luchta` binary. Add the extraction directory to your `PATH` so Luchta can locate them.
 
 - **luchta-tsc-worker** is a high-performance TypeScript/tsc worker built from an in-tree vendored and patched [TypeScript](https://github.com/microsoft/TypeScript) (see [Patch Maintenance](#patch-maintenance) above).
+
+  **Inputs:** For this worker and `luchta-tsrs-worker`, the task's cache covers `package.json`, `tsconfig.build.json` and `tsconfig.json` in the task's `cwd`, the configs they extend inside that directory, and their `include` patterns (`src/**` if they have none), plus whatever the task lists in [`inputs`](#input-pattern-prefixes). `package.json` is there because its `imports`, `exports` and `type` affect compilation, but any edit to it reruns the task, including to `version` or `scripts`. A config extended from outside the package isn't added, so list it yourself (for example `#tsconfig.base.json`).
 
   ##### luchta-tsrs-worker (experimental)
 

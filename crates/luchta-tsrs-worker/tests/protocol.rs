@@ -88,7 +88,7 @@ fn assert_resolved(messages: &[Value], id: &str) {
             "type": "resolved", "id": id,
             "result": {
                 "decision": "modify",
-                "inputs": ["declared/**", "src/**/*", "tsconfig.build.json", "tsconfig.json"],
+                "inputs": ["declared/**", "package.json", "src/**/*", "tsconfig.build.json", "tsconfig.json"],
                 "toolVersion": env!("LUCHTA_TOOL_VERSION")
             }
         })]
