@@ -132,7 +132,7 @@ Workers know only their own directory and report paths relative to it. The engin
 - [x] **T6** (PR 5, COMPLETED): Include member manifests in the watch baseline (`watch/lockfile_watch.rs`, `watch/driver.rs`, `watch/registry.rs`).
 - [x] **T7** (PR 6, COMPLETED): Merge declared inputs with worker inputs in oxlint and ast-grep.
 - [x] **T8** (PR 7, COMPLETED): Report `package.json` as an input in both TypeScript workers (`luchta-tsrs-worker` and `patches/luchta.patch`).
-- [ ] **T9** (PR 8, IN_PROGRESS): Normalize worker-added inputs outside the package (`crates/luchta-engine/src/worker_inputs.rs`, `task_graph.rs`, `input_expansion.rs`, CLI callers, README, changeset).
+- [x] **T9** (PR 8, closed): Normalize worker-added inputs outside the package (`crates/luchta-engine/src/worker_inputs.rs`, `task_graph.rs`, `input_expansion.rs`, CLI callers, README, changeset).
 - [ ] **T10** (PR 9, PENDING): Report the whole `extends` chain from both TypeScript workers (`luchta-tsrs-worker`, `patches/luchta.patch`).
 - [ ] **T11** (PR 10, PENDING): Add `dependencyPackageJsonFields` top-level config option (`minor`).
 - [ ] **T12** (PR 11, PENDING): Find path-based root replacements in the Berry lockfile (relative `patch:` below an external package and plain paths `./`, `../`, `/`).
@@ -159,7 +159,7 @@ Workers know only their own directory and report paths relative to it. The engin
 - PR 5 (T6): merged as #1431.
 - PR 6 (T7): merged as #1433.
 - PR 7 (T8): merged as #1444 (`b20c61a`).
-- PR 8 (T9): ready for delivery on `feat/javascript-monorepo-caching-gaps-8`.
+- PR 8 (T9): open as #1446 on `feat/javascript-monorepo-caching-gaps-8` (review fixes committed; release together with PR 9).
 
 ### Key design refinements during execution
 - **T1**: `canonical_manifest_bytes`, `manifest_declarations`, `declared_workspace`, `check_manifest`, `check_root_manifest`, and `check_lockfile` live in `luchta-workspace`. Declared `npm:` aliases are checked per declaring package so unrelated flips don't disable caching workspace-wide. Discovery captures initial root `name`/`workspaces` and member `name`; mismatches mark the record inconsistent for the life of that graph.
@@ -177,16 +177,19 @@ Workers know only their own directory and report paths relative to it. The engin
   - Mapped literal paths whose real name has glob characters are also placed in `TaskDefinition::literal_inputs` (unserialized, unhashed) so `expand_task_inputs` emits a literal `ResolveRequest`.
   - Results outside the workspace root, results still containing `node_modules`/`.yarn` (including glob parts), and exclusions starting with `../` are dropped without error.
   - Both TypeScript workers already report raw `include` entries, so `../shared/types/**/*` now resolves and caches instead of failing with `PathEscape`. Extended configs outside the package still wait for PR 9.
+  - PR 1446 review fixes strengthened `worker_resolve_inputs_regression.rs` (exclusion controls and edits to every reported workspace file) and documented escaping of glob characters in `README.md`, `luchta-worker/src/lib.rs` and `protocol.ts`. No production behaviour changed.
 
 ### Follow-ups and known limits for later PRs
 - **PR 9 (T10) must settle**:
   1. Paths leaving the package without starting with `../` (e.g. `./../x`, `config/../../lib/**`) still fail with `PathEscape`.
   2. Worker exclusions are global and match mapped inputs from other packages (e.g. `!dist/**` also excludes `lib#dist/index.d.ts`).
   3. PnP virtual paths (`.yarn/__virtual__/...`) are dropped by the `.yarn` rule even when pointing at a workspace.
-  4. Consider directory literals and backslash handling from PR 8's follow-up review (below).
+  4. `urania4-F2`: both TypeScript workers report tsconfig `include` entries unescaped; escape literal glob characters before reporting.
+  5. Consider directory literals, backslash handling, escaped literals inside the package, and tidying the README sentence about install directories for prefixed entries.
 - **PR 8 follow-up review (deferred, key/behaviour change)**:
   - A directory literal (including a symlinked directory whose name has glob characters) fails with "Is a directory" and runs uncached every time; `await` never reports ready.
   - `normalize_path` in `luchta-cache/src/resolve.rs` converts `\` to `/` even on Unix, so `[x]\b/a.json` and `[x]/b/a.json` share one record path.
+  - `urania4-F1`: a reported symlink that moves from A to B after graph build and before the task reads it hashes A on both snapshots, so B's outputs are stored under A's key.
 - **PRs 11 and 12 (T12, T13) path dependencies** (confirmed with Yarn 4.18.1 and 1.22.22):
   1. Berry: relative root `patch:` below an external package.
   2. Berry: plain-path root `resolutions` (`./`, `../`, `/`).
