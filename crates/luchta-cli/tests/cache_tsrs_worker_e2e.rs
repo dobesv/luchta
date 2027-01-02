@@ -80,3 +80,45 @@ fn editing_package_imports_misses_the_cache() {
     run_luchta(&temp, "types").success().stdout(hit.not());
     declaration.assert(predicate::str::contains("\"two\""));
 }
+
+#[test]
+fn an_included_sibling_package_is_tracked() {
+    let temp = assert_fs::TempDir::new().unwrap();
+    let worker = cargo_build_bin("luchta-tsrs-worker");
+    write_task_config_with_named_worker(
+        &temp,
+        "tsc",
+        &worker,
+        r#""app#types":{"cache":{},"worker":"tsc"}"#,
+    );
+    WorkspaceBuilder {
+        yarn_lock: None,
+        task_json: None,
+        script_name: None,
+        extra_files: &[
+            ("packages/app/package.json", r#"{ "name": "app" }"#),
+            ("packages/shared/package.json", r#"{ "name": "shared" }"#),
+            (
+                "packages/app/tsconfig.json",
+                r#"{
+  "compilerOptions": { "noEmit": true, "types": [] },
+  "include": ["src/**/*", "../shared/types/**/*"]
+}"#,
+            ),
+            ("packages/app/src/index.ts", "export const a = 1;\n"),
+            ("packages/shared/types/b.ts", "export const b = 1;\n"),
+        ],
+    }
+    .build(&temp);
+    let hit = predicate::str::contains("⏩ 1");
+
+    run_luchta(&temp, "types")
+        .success()
+        .stdout(hit.clone().not());
+    run_luchta(&temp, "types").success().stdout(hit.clone());
+
+    temp.child("packages/shared/types/b.ts")
+        .write_str("export const b = 2;\n")
+        .unwrap();
+    run_luchta(&temp, "types").success().stdout(hit.not());
+}

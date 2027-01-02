@@ -5,6 +5,7 @@ pub mod sched_trace;
 pub mod task_graph;
 pub mod walker;
 pub mod worker;
+mod worker_inputs;
 
 use luchta_types::TaskId;
 use luchta_workspace::WorkspaceError;
@@ -14,7 +15,9 @@ pub use executor::{
     CollectedReport, ExecutionLogSink, ExecutionRequest, ExecutorError, TaskExecutor,
     TaskRunOutcome, WeightedExecutor,
 };
-pub use input_expansion::{expand_input_patterns, InputExpansionError};
+pub use input_expansion::{
+    expand_input_patterns, expand_task_inputs, InputExpansionError, TaskInputs,
+};
 pub use luchta_worker::{
     CapturedLogLine, LogStream, ResolveDecision, ResolveMode, ResolveResult, ResolveTask,
     TaskModification, TaskProgress, WorkerMessage, WorkerRequest, WorkerResponse,

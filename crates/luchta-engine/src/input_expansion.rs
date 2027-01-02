@@ -12,7 +12,7 @@
 use std::path::{Component, Path, PathBuf};
 
 use luchta_cache::ResolveRequest;
-use luchta_types::{InputPattern, InputSemantics, PackageName, ROOT_PACKAGE_NAME};
+use luchta_types::{InputPattern, InputSemantics, PackageName, TaskDefinition, ROOT_PACKAGE_NAME};
 use luchta_workspace::PackageGraph;
 
 use crate::task_graph::transitive_upstream_packages;
@@ -165,6 +165,45 @@ pub fn expand_input_patterns(
         )?);
     }
 
+    Ok(requests)
+}
+
+/// What a task reads, as its resolved definition lists it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TaskInputs<'a> {
+    /// [`TaskDefinition::inputs`].
+    pub patterns: &'a [String],
+    /// [`TaskDefinition::literal_inputs`].
+    pub literals: &'a [String],
+}
+
+impl<'a> From<&'a TaskDefinition> for TaskInputs<'a> {
+    fn from(definition: &'a TaskDefinition) -> Self {
+        Self {
+            patterns: &definition.inputs,
+            literals: &definition.literal_inputs,
+        }
+    }
+}
+
+/// Expands a task's inputs like [`expand_input_patterns`], and adds a literal
+/// request for each of its literal inputs.
+///
+/// As a glob such an input skips ignored files, and a missing file leaves no
+/// trace. The glob request stays, because the user may have written the same
+/// pattern; a file both requests find counts once.
+pub fn expand_task_inputs(
+    inputs: TaskInputs<'_>,
+    source_pkg: &PackageName,
+    graph: &PackageGraph,
+    repo_root: &Path,
+) -> Result<Vec<ResolveRequest>, InputExpansionError> {
+    let mut requests = expand_input_patterns(inputs.patterns, source_pkg, graph, repo_root)?;
+    let literals = expand_input_patterns(inputs.literals, source_pkg, graph, repo_root)?;
+    requests.extend(literals.into_iter().map(|request| ResolveRequest {
+        semantics: InputSemantics::Literal,
+        ..request
+    }));
     Ok(requests)
 }
 

@@ -117,7 +117,7 @@ fn check_after_run(
         KeyAfterRun::NeverKnown => {}
         KeyAfterRun::NoLongerHolds(warning) => cache_ctx.output.stderr_line(&warning),
     }
-    expand_cache_inputs(&cache_ctx, &cache_ctx.task_def.inputs)?;
+    expand_cache_inputs(&cache_ctx)?;
     let state = TaskWatchState::new(
         cache_ctx.source_pkg.clone(),
         cache_ctx.package_path.clone(),

@@ -13,8 +13,8 @@ use miette::Result;
 
 use crate::{
     cache_ctx::{
-        build_current_state, gather_pkg_dep_pairs_filtered, IdentifiedGraph, LockfileState,
-        PackageDirResolver,
+        build_current_state, gather_pkg_dep_pairs_filtered, resolver_for_task, IdentifiedGraph,
+        LockfileState, PackageDirResolver,
     },
     cache_nonce::resolve_cache_nonce,
     dep_outputs::resolve_dependency_outputs,
@@ -95,6 +95,7 @@ pub(crate) fn build_live_task_state(
         Arc::clone(context.package_graph),
         Arc::clone(&context.listing_cache),
     );
+    let resolver = resolver_for_task(resolver, &task_definition);
     let dependency_outputs =
         dependency_outputs_from_cache(task_id, &context.prepared.task_graph, context.cache);
     let synthetic_package;

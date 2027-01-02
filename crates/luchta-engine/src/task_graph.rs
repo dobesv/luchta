@@ -9,7 +9,10 @@ use petgraph::{
 };
 use thiserror::Error;
 
-use crate::worker::protocol::{ResolveDecision, ResolveMode, ResolveResult, ResolveTask};
+use crate::worker::protocol::{
+    ResolveDecision, ResolveMode, ResolveResult, ResolveTask, TaskModification,
+};
+use crate::worker_inputs::WorkerInputNormalizer;
 use crate::EngineError;
 
 /// Per-package context the resolution phase passes to a worker so it can decide
@@ -347,7 +350,10 @@ impl TaskGraph {
         mode: ResolveMode,
     ) -> Result<(Self, Vec<PrunedTask>), EngineError> {
         let mut resolved_pipeline = ResolvedPipeline::build(package_graph, pipeline)?;
-        let pruned = resolved_pipeline.resolve(packages, resolver, mode).await?;
+        let worker_inputs = WorkerInputNormalizer::new(package_graph);
+        let pruned = resolved_pipeline
+            .resolve(packages, &worker_inputs, resolver, mode)
+            .await?;
         resolved_pipeline.inject_worker_dependencies(worker_definitions);
         resolved_pipeline.apply_prunes(&pruned);
         let graph = Self::from_resolved_pipeline(package_graph, &resolved_pipeline)?;
@@ -960,6 +966,7 @@ impl ResolvedPipeline {
     async fn resolve<R: TaskResolver>(
         &mut self,
         packages: &HashMap<PackageName, PackageResolveInfo>,
+        worker_inputs: &WorkerInputNormalizer<'_>,
         resolver: &R,
         mode: ResolveMode,
     ) -> Result<Vec<PrunedTask>, ResolveError> {
@@ -1020,12 +1027,7 @@ impl ResolvedPipeline {
             match result.decision {
                 ResolveDecision::Accept => {}
                 ResolveDecision::Modify(modification) => {
-                    if modification.inputs.is_some() {
-                        self.inputs_from_worker_by_id.insert(task_id.clone(), true);
-                    }
-                    if let Some(definition) = self.tasks_by_id.get_mut(&task_id) {
-                        modification.apply_to(definition);
-                    }
+                    self.apply_modification(&task_id, modification, worker_inputs);
                 }
                 ResolveDecision::Prune { reason } => {
                     pruned.push(PrunedTask {
@@ -1049,6 +1051,28 @@ impl ResolvedPipeline {
         }
 
         Ok(pruned)
+    }
+
+    /// Applies a worker's changes to a task's definition, with the inputs it
+    /// added from outside the package mapped onto the workspace.
+    fn apply_modification(
+        &mut self,
+        task_id: &TaskId,
+        mut modification: TaskModification,
+        worker_inputs: &WorkerInputNormalizer<'_>,
+    ) {
+        if modification.inputs.is_some() {
+            self.inputs_from_worker_by_id.insert(task_id.clone(), true);
+        }
+        if let Some(definition) = self.tasks_by_id.get_mut(task_id) {
+            modification.inputs = modification.inputs.map(|reported| {
+                let normalized =
+                    worker_inputs.normalize(&task_id.package, &definition.inputs, reported);
+                definition.literal_inputs = normalized.literals;
+                normalized.patterns
+            });
+            modification.apply_to(definition);
+        }
     }
 
     /// Removes pruned tasks from the resolved pipeline so they never become
@@ -2624,7 +2648,10 @@ mod tests {
 
     // ---- Resolution-phase tests (Task 3 + Task 4) -------------------------
 
-    use super::{PackageResolveInfo, PruneOutcome, PrunedTask, ResolveError, TaskResolver};
+    use super::{
+        PackageResolveInfo, PruneOutcome, PrunedTask, ResolveError, TaskResolver,
+        WorkerInputNormalizer,
+    };
     use crate::worker::protocol::{ResolveMode, ResolveResult, ResolveTask, TaskModification};
 
     /// Stub resolver driven by a closure mapping a `ResolveTask` to a result.
@@ -3446,7 +3473,12 @@ mod tests {
         let mut resolved_pipeline =
             ResolvedPipeline::build(&package_graph, &pipeline).expect("build resolved pipeline");
         let pruned = resolved_pipeline
-            .resolve(&empty_resolve_info(), &resolver, ResolveMode::Run)
+            .resolve(
+                &empty_resolve_info(),
+                &WorkerInputNormalizer::new(&package_graph),
+                &resolver,
+                ResolveMode::Run,
+            )
             .await
             .expect("resolve pruned tasks");
         let task_id = TaskId::new("@repo/a", "build");
