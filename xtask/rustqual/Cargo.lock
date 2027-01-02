@@ -452,9 +452,9 @@ checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
 
 [[package]]
 name = "rustqual"
-version = "1.8.3"
+version = "1.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "93575e250a5ddaa95ef119ca41f9c0eee5d5b334e78c8669c9add41ceaa592a5"
+checksum = "5b7f5eebba24cc6e5acf85be85e089b29784266615bf09b0d998a0ff52b12014"
 dependencies = [
  "clap",
  "clap_complete",
@@ -468,7 +468,6 @@ dependencies = [
  "serde",
  "serde_json",
  "syn 2.0.119",
- "thiserror",
  "toml",
  "toon-encode",
  "walkdir",
@@ -561,26 +560,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "unicode-ident",
-]
-
-[[package]]
-name = "thiserror"
-version = "2.0.21"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "09e52cb86a36cede5cb101bf8908837b3e4c6e5e59fe7fd85c23fb56200d189e"
-dependencies = [
- "thiserror-impl",
-]
-
-[[package]]
-name = "thiserror-impl"
-version = "2.0.21"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fe5197923287db20a58125f0bc85c062f7f2c892de97b18c356f9efb14b28524"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 3.0.10",
 ]
 
 [[package]]
