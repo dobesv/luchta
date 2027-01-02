@@ -1,6 +1,6 @@
 # luchta-engine
 
-Scoped invariants for worker resolve timeouts, worker teardown, and their tests. See root `README.md` ("Workers that don't answer") for user-facing behavior and `crates/luchta-worker/AGENTS.md` for the subtask protocol and admission rules.
+Scoped invariants for worker resolve timeouts, worker-reported inputs, worker teardown, and their tests. See root `README.md` ("Workers that don't answer") for user-facing behavior and `crates/luchta-worker/AGENTS.md` for the subtask protocol and admission rules.
 
 ## Resolve timeout and `ReplyClock` (`src/worker/manager/resolve.rs`, `src/worker/reply_clock.rs`, `src/worker/io_tasks.rs`, `src/task_graph.rs`)
 
@@ -9,6 +9,14 @@ Scoped invariants for worker resolve timeouts, worker teardown, and their tests.
 - The stdout reader calls `reply_clock.frame_received()` before `route_worker_response` and `reply_clock.frame_delivered()` after. That pauses the clock while the reader is blocked on a full job channel (`mpsc::channel(64)`), so backpressure from a slow consumer does not count as worker silence.
 - On timeout, `kill_unresponsive` marks the handle (`reply_clock.set_unresponsive()`), evicts it and stops it. Mark it first: other pending resolves on that handle see `WorkerError::Crashed` with `reply_clock.is_unresponsive() == true` and turn it into `WorkerError::ResolveTimeout` without retrying; `run` jobs on the same handle, including held ones, keep normal crash-retry.
 - `resolve_concurrently` (`src/task_graph.rs`) starts no new requests after any resolve error and drains those in flight. Because `requests` are sorted by `TaskId` and phase 3 surfaces the first sorted error, stopping early cannot change which error is reported and avoids respawning and timing out a silent worker once per batch.
+
+## Worker-reported inputs (`src/worker_inputs.rs`, `src/task_graph.rs`)
+
+- `ResolvedPipeline::resolve` runs `WorkerInputNormalizer::normalize` on a `Modify` decision's `inputs` before they replace the declared ones. Don't move this into `expand_input_patterns`: by then nothing tells a worker's `../` from one in the user's config, which must keep failing with `PathEscape`.
+- An entry counts as the worker's own when its text isn't in the task's declared `inputs`. Entries that need no mapping keep their text and order, because `task_spec_hash` covers both.
+- `PackageGraph::workspace_root` supplies the root. A graph from `PackageGraph::build` has none, and then inputs aren't mapped. Commands use `build_for_workspace`.
+- A literal path whose target has glob characters in its name needs escapes, and an escaped pattern still reads as a glob, which skips ignored files. Such a path also goes into `TaskDefinition::literal_inputs`. Code that resolves a task's inputs to files must use `expand_task_inputs`, which adds them, instead of `expand_input_patterns`. Code that only validates patterns or tests paths against them, such as `--since` and the shared cache's overlap check, may keep using `expand_input_patterns`: `inputs` has the same entries, and an escaped pattern matches exactly the path the literal names, because matching never looks at ignore rules. Don't teach `classify_pattern` about escapes: that would change how patterns in users' configs resolve.
+- `..` is applied before links are resolved, starting at the package's directory as listed in the workspace.
 
 ## Worker teardown (`src/worker/teardown.rs`, `src/worker/process_group.rs`, `src/worker/io_tasks.rs`)
 

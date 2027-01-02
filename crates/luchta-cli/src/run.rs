@@ -19,9 +19,10 @@ use luchta_cache::{
 };
 use luchta_engine::admission::AdmissionGate;
 use luchta_engine::{
-    expand_input_patterns, is_root_task, CompletionSignal, ExecutionLogSink, ExecutionRequest,
-    LogStream, PackageResolveInfo, PruneOutcome, PrunedTask, ReadyTaskMessage, ResolveMode,
-    TaskGraph, TaskNode, TaskRunOutcome, Walker, WeightedExecutor, WorkerManager,
+    expand_input_patterns, expand_task_inputs, is_root_task, CompletionSignal, ExecutionLogSink,
+    ExecutionRequest, LogStream, PackageResolveInfo, PruneOutcome, PrunedTask, ReadyTaskMessage,
+    ResolveMode, TaskGraph, TaskInputs, TaskNode, TaskRunOutcome, Walker, WeightedExecutor,
+    WorkerManager,
 };
 use luchta_types::{EnvSpec, PackageName, TaskDefinition, TaskId, TaskName, WorkerDefinition};
 use luchta_workspace::{
@@ -32,7 +33,7 @@ use owo_colors::{OwoColorize, Stream};
 use serde::Deserialize;
 
 use crate::build_lock;
-use crate::cache_ctx::{build_current_state, PackageDirResolver};
+use crate::cache_ctx::{build_current_state, resolver_for_task, PackageDirResolver};
 use crate::cli::OutputMode;
 use crate::lockfile_state::RevalidatedLockfile;
 use crate::memory_pressure::MemoryMonitor;
@@ -662,7 +663,7 @@ impl CacheWriteContext {
         }
 
         self.pre_snapshot = Some(resolve_pre_execution_inputs(PreExecutionSnapshotRequest {
-            input_patterns: &self.task_def.inputs,
+            inputs: (&self.task_def).into(),
             source_pkg: &self.source_pkg,
             package_graph: &self.package_graph,
             repo_root: &self.repo_root,

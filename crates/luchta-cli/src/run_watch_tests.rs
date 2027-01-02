@@ -528,3 +528,35 @@ async fn watch_no_cache_forces_rerun() {
 
     harness.session.shutdown().await;
 }
+
+/// A one-shot run and `why` resolve through `prepare_workspace`, watch through
+/// its rebuild. Both have to map what a worker reports the same way.
+#[tokio::test]
+async fn watch_rebuild_maps_reported_inputs_like_a_run() {
+    let worker = worker_script(true).replace(
+        r#""decision":"accept""#,
+        r#""decision":"modify","inputs":["../lib/*.json","../../root.json","node_modules/x/a.json"]"#,
+    );
+    let harness = WatchTestHarness::with_workspace(|workspace_root, _| {
+        write_watch_test_workspace(workspace_root, &worker);
+        let lib = workspace_root.join("packages/lib");
+        fs::create_dir_all(&lib).expect("create lib");
+        fs::write(lib.join("package.json"), r#"{"name":"lib"}"#).expect("write lib manifest");
+    })
+    .await;
+    let prepared = prepare_workspace(&harness.workspace_root, ResolveMode::Run, None)
+        .await
+        .expect("prepare workspace");
+
+    harness.rebuild_for_current_packages().await;
+
+    let task_id = TaskId::new("app", "build");
+    let watched = harness.session.run_context_for_test();
+    let inputs = [&watched.task_graph, &prepared.task_graph].map(|graph| {
+        let definition = graph.task_definition(&task_id).expect("app#build");
+        definition.inputs.clone()
+    });
+    assert_eq!(inputs, [["lib#*.json", "#root.json"]; 2]);
+    prepared.worker_manager.shutdown().await;
+    harness.session.shutdown().await;
+}

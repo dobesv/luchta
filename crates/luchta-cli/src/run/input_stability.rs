@@ -24,7 +24,7 @@ use luchta_cache::{files_diff, ResolveRequest};
 /// Encapsulates the resolution context so the diagnostics can name the task and
 /// its input provenance without exposing the internal `//root` package sentinel.
 pub(crate) struct PreExecutionSnapshotRequest<'a> {
-    pub input_patterns: &'a [String],
+    pub inputs: TaskInputs<'a>,
     pub source_pkg: &'a PackageName,
     pub package_graph: &'a PackageGraph,
     pub repo_root: &'a Path,
@@ -41,7 +41,7 @@ pub(crate) fn resolve_pre_execution_inputs(
     request: PreExecutionSnapshotRequest<'_>,
 ) -> Vec<FileEntry> {
     let PreExecutionSnapshotRequest {
-        input_patterns,
+        inputs,
         source_pkg,
         package_graph,
         repo_root,
@@ -55,8 +55,7 @@ pub(crate) fn resolve_pre_execution_inputs(
     // originated, matching the fatal cache-write path. We deliberately do NOT
     // print `source_pkg` — that would leak the `//root` sentinel for root tasks.
     let origin = input_origin_clause(inputs_from_worker);
-    let requests = match expand_input_patterns(input_patterns, source_pkg, package_graph, repo_root)
-    {
+    let requests = match expand_task_inputs(inputs, source_pkg, package_graph, repo_root) {
         Ok(reqs) => reqs,
         Err(error) => {
             // A pre-run resolution failure yields an empty baseline. Log it so it
@@ -149,10 +148,9 @@ pub(crate) fn input_origin_clause(inputs_from_worker: bool) -> &'static str {
 /// is invalid, such as a pattern that leaves the repository.
 pub(crate) fn expand_cache_inputs(
     cache_ctx: &CacheWriteContext,
-    input_patterns: &[String],
 ) -> Result<Vec<ResolveRequest>, String> {
-    expand_input_patterns(
-        input_patterns,
+    expand_task_inputs(
+        (&cache_ctx.task_def).into(),
         &cache_ctx.source_pkg,
         &cache_ctx.package_graph,
         &cache_ctx.repo_root,
@@ -174,11 +172,8 @@ pub(crate) fn expand_cache_inputs(
 }
 
 /// Resolve the (post-execution) input entries for a task's cache record.
-pub(crate) fn resolve_cache_inputs(
-    cache_ctx: &CacheWriteContext,
-    input_patterns: &[String],
-) -> CacheInputResult {
-    let requests = match expand_cache_inputs(cache_ctx, input_patterns) {
+pub(crate) fn resolve_cache_inputs(cache_ctx: &CacheWriteContext) -> CacheInputResult {
+    let requests = match expand_cache_inputs(cache_ctx) {
         Ok(reqs) => reqs,
         Err(message) => return CacheInputResult::ExpansionError(message),
     };
@@ -405,8 +400,9 @@ mod tests {
     fn assert_expansion_error_origin(inputs_from_worker: bool, origin: &str) {
         let mut cache_ctx = sample_cache_write_context(TaskId::new("pkg", "build"));
         cache_ctx.inputs_from_worker = inputs_from_worker;
+        cache_ctx.task_def.inputs = vec!["/".to_owned()];
 
-        let result = resolve_cache_inputs(&cache_ctx, &["/".to_owned()]);
+        let result = resolve_cache_inputs(&cache_ctx);
         let CacheInputResult::ExpansionError(message) = result else {
             panic!("expected expansion error");
         };
@@ -433,8 +429,9 @@ mod tests {
         let mut cache_ctx =
             sample_cache_write_context(TaskId::new(luchta_types::ROOT_PACKAGE_NAME, "build"));
         cache_ctx.source_pkg = PackageName::from(luchta_types::ROOT_PACKAGE_NAME);
+        cache_ctx.task_def.inputs = vec!["/".to_owned()];
 
-        let result = resolve_cache_inputs(&cache_ctx, &["/".to_owned()]);
+        let result = resolve_cache_inputs(&cache_ctx);
         let CacheInputResult::ExpansionError(message) = result else {
             panic!("expected expansion error");
         };

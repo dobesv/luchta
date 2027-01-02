@@ -413,7 +413,7 @@ The top-level `tasks` map defines the pipeline. Each task may set:
 
 ### Input Pattern Prefixes
 
-`inputs` and worker-reported `detected_inputs` support package/root prefixes in addition to bare package-relative paths:
+`inputs`, including the ones a worker reports, support package/root prefixes in addition to bare package-relative paths:
 
 | Prefix | Resolves against | Semantics |
 | --- | --- | --- |
@@ -429,7 +429,7 @@ Notes:
 - A `!` negation is not a prefix form: it filters everything the other patterns resolved, from every base dir. See [Negation](#negation).
 - Inter-package `outputs` are not supported; prefixes apply to cache inputs only.
 - Cross-package glob inputs obey the target package's `.gitignore` / git-tracked file view because resolution happens relative to each target base directory (literal paths are still taken as-is).
-- Missing named packages or path escapes fail hard.
+- Missing named packages or path escapes fail hard. Paths that a worker adds to a task's `inputs` are [mapped or dropped](#worker-reported-inputs) instead.
 
 ### Glob Syntax
 
@@ -1071,6 +1071,28 @@ Injected worker dependencies are:
 - Tolerant of pointing at pruned or missing tasks.
 
 **Worker Overrides:** A worker's `Modify` decision (during the `resolve` protocol phase) may include `dependsOn` or `dependencies` (raw pattern strings) which **fully replaces** the task's static definition for that run. This mirrors how workers can override other task fields like `command` or `weight`. Omitting a field in the `Modify` decision leaves the static filter unchanged.
+
+#### Worker-reported inputs
+
+A worker's `Modify` decision may also include `inputs`, which **replaces** the task's `inputs` for that run. The resolve request carries the declared list in `inputs`, so a worker that only wants to add files returns that list plus its own.
+
+The entries a worker adds use the same [prefixes](#input-pattern-prefixes) as the config. They may also be paths or globs relative to the task's package that start with `../` or pass through `node_modules` or `.yarn`, as the paths of extended configs and imported files often do. luchta resolves links in the part before the first glob segment and then rewrites the entry:
+
+| Reported for `packages/app` | Tracked as |
+| --- | --- |
+| `../tsconfig/base.json` | `@org/tsconfig#base.json` |
+| `../../tsconfig.json` | `#tsconfig.json` |
+| `node_modules/@org/tsconfig/base.json`, a link to a workspace package | `@org/tsconfig#base.json` |
+| `../tsconfig/presets/*.json`, before `presets` exists | `@org/tsconfig#presets/*.json` |
+| `node_modules/typescript/package.json`, an installed package | dropped |
+| a path outside the repo root, or under `.yarn` | dropped |
+| an exclusion that starts with `../`, such as `!../tsconfig/*.json` | dropped |
+
+These entries are patterns, so escape glob characters in a literal file name (`../app/\[id\]/a.json`), or `[id]` is read as a character class. Whether a path is under `node_modules`, `.yarn` or outside the repo is decided after links are resolved, so a path through `node_modules` or `.yarn` that links to a workspace file is tracked as that file.
+
+When packages are nested, the innermost one that contains the path is used. Entries that are already in the task's own `inputs` are never rewritten, so a `../` in your config still fails. So does a path that leaves the package without starting with `../`, such as `./../tsconfig/base.json`.
+
+An exclusion a worker returns applies to every input of the task, just like one in the config (see [Negation](#negation)), and that includes the rewritten entries. Each file is matched by its path within the package it was found in, so `!dist/**` also removes `lib#dist/index.d.ts`, which the worker reported as `../lib/dist/index.d.ts`.
 
 #### Reporting tool versions for cache invalidation
 

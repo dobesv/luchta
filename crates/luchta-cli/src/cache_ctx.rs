@@ -10,7 +10,7 @@ use luchta_cache::{
     resolve_outputs_with_options, task_spec_hash, CurrentState, FileEntry, FileStateResolver,
     ListingCache, ResolveOptions,
 };
-use luchta_engine::{expand_input_patterns, InputExpansionError};
+use luchta_engine::{expand_task_inputs, InputExpansionError, TaskInputs};
 use luchta_lockfiles::{Lockfile, LockfileFormat};
 use luchta_types::{EnvSpec, InputPattern, PackageName, TaskDefinition};
 use luchta_workspace::{
@@ -34,6 +34,8 @@ pub(crate) struct PackageDirResolver {
     source_pkg: PackageName,
     pub(crate) package_graph: Arc<PackageGraph>,
     listing_cache: Arc<ListingCache>,
+    /// See [`TaskDefinition::literal_inputs`].
+    literal_inputs: Vec<String>,
 }
 
 impl PackageDirResolver {
@@ -50,7 +52,20 @@ impl PackageDirResolver {
             source_pkg,
             package_graph: package_graph.into(),
             listing_cache,
+            literal_inputs: Vec::new(),
         }
+    }
+}
+
+/// Makes `resolver` also resolve the literal inputs of `definition`, which its
+/// patterns alone can't tell from globs.
+pub(crate) fn resolver_for_task(
+    resolver: PackageDirResolver,
+    definition: &TaskDefinition,
+) -> PackageDirResolver {
+    PackageDirResolver {
+        literal_inputs: definition.literal_inputs.clone(),
+        ..resolver
     }
 }
 
@@ -68,8 +83,11 @@ impl FileStateResolver for PackageDirResolver {
         patterns: &[String],
         prior_entries: &[FileEntry],
     ) -> luchta_cache::Result<Vec<FileEntry>> {
-        let requests = expand_input_patterns(
-            patterns,
+        let requests = expand_task_inputs(
+            TaskInputs {
+                patterns,
+                literals: &self.literal_inputs,
+            },
             &self.source_pkg,
             &self.package_graph,
             &self.repo_root,

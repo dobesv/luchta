@@ -662,6 +662,7 @@ fn cache_state_context(task_id: &TaskId, ctx: &DecisionContext) -> Option<CacheS
         Arc::clone(&ctx.package_graph),
         Arc::clone(&ctx.listing_cache),
     );
+    let resolver = resolver_for_task(resolver, ctx.task_graph.task_definition(task_id)?);
 
     Some(CacheStateContext {
         cache_package: CachePackageContextOwned {
@@ -803,7 +804,7 @@ fn build_run_record(
     let input_patterns = cache_ctx.task_def.inputs.clone();
 
     // Resolve inputs after execution for the stability comparison.
-    let post_inputs = match resolve_cache_inputs(cache_ctx, &input_patterns) {
+    let post_inputs = match resolve_cache_inputs(cache_ctx) {
         CacheInputResult::Ok(entries) => entries,
         CacheInputResult::ExpansionError(msg) => return BuildRecordResult::ExpansionError(msg),
         CacheInputResult::IoError => Vec::new(),
@@ -2095,7 +2096,7 @@ mod tests {
 
         std::fs::write(&input_path, "fail\n").expect("write failing input");
         let pre_snapshot = resolve_pre_execution_inputs(PreExecutionSnapshotRequest {
-            input_patterns: &cache_ctx.task_def.inputs,
+            inputs: (&cache_ctx.task_def).into(),
             source_pkg: &cache_ctx.source_pkg,
             package_graph: &cache_ctx.package_graph,
             repo_root: &cache_ctx.repo_root,
@@ -2173,7 +2174,7 @@ mod tests {
         // Pre-run state H1, captured into the pre-snapshot.
         std::fs::write(&input_path, "H1\n").expect("write input");
         cache_ctx.pre_snapshot = Some(resolve_pre_execution_inputs(PreExecutionSnapshotRequest {
-            input_patterns: &cache_ctx.task_def.inputs,
+            inputs: (&cache_ctx.task_def).into(),
             source_pkg: &cache_ctx.source_pkg,
             package_graph: &cache_ctx.package_graph,
             repo_root: &cache_ctx.repo_root,
@@ -2243,7 +2244,7 @@ mod tests {
 
         std::fs::write(&input_path, "H1\n").expect("write input");
         cache_ctx.pre_snapshot = Some(resolve_pre_execution_inputs(PreExecutionSnapshotRequest {
-            input_patterns: &cache_ctx.task_def.inputs,
+            inputs: (&cache_ctx.task_def).into(),
             source_pkg: &cache_ctx.source_pkg,
             package_graph: &cache_ctx.package_graph,
             repo_root: &cache_ctx.repo_root,

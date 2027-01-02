@@ -93,6 +93,12 @@ export type ResolveResult =
       dependsOn?: string[];
       weight?: number;
       dependencies?: string[];
+      /**
+       * Replaces the task's inputs, so include the declared ones to keep them.
+       * Added paths may start with `../` or go through `node_modules`: luchta
+       * maps them to the workspace file they lead to, or drops them. They're
+       * patterns, so escape glob characters in a literal file name.
+       */
       inputs?: string[];
       toolVersion?: string;
     }

@@ -286,6 +286,13 @@ pub struct TaskDefinition {
     /// existing configs that have no such key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_version: Option<String>,
+    /// Entries of `inputs` that each name one file, although escaped glob
+    /// characters in them make them read as globs.
+    ///
+    /// The engine fills this in for literal paths a worker reports. Config
+    /// can't set it. It isn't hashed, because `inputs` has the same entries.
+    #[serde(skip)]
+    pub literal_inputs: Vec<String>,
 }
 
 impl TaskDefinition {
@@ -305,6 +312,7 @@ impl TaskDefinition {
             dependencies: default_dependencies(),
             env: BTreeMap::new(),
             tool_version: None,
+            literal_inputs: Vec::new(),
         }
     }
 }
@@ -360,6 +368,7 @@ impl Default for TaskDefinition {
             dependencies: default_dependencies(),
             env: BTreeMap::new(),
             tool_version: None,
+            literal_inputs: Vec::new(),
         }
     }
 }

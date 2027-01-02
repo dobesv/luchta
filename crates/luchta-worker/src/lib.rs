@@ -704,8 +704,16 @@ pub struct TaskModification {
     /// Replacement file input glob patterns, computed by the worker at resolve
     /// time. `Some(list)` fully REPLACES the task's declared inputs (the worker
     /// may narrow or expand the set; it must re-include any declared pattern it
-    /// still wants tracked). `None` leaves the declared inputs unchanged. The
-    /// engine snapshots these before the run, so they — not the run-phase
+    /// still wants tracked). `None` leaves the declared inputs unchanged.
+    ///
+    /// Entries beyond the declared ones may be paths or globs relative to the
+    /// package that start with `../` or pass through `node_modules` or
+    /// `.yarn`. The engine rewrites them to the `pkg#path` or `#path` of the
+    /// workspace file they lead to, and drops those that lead to none, along
+    /// with exclusions that start with `../`. These entries are patterns, so
+    /// escape glob characters in a literal file name.
+    ///
+    /// The engine snapshots these before the run, so they — not the run-phase
     /// output — are what the build cache hashes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inputs: Option<Vec<String>>,

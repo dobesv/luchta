@@ -415,6 +415,7 @@ mod tests {
             dependencies: vec!["left-pad".to_string(), "react".to_string()],
             env,
             tool_version: None,
+            literal_inputs: Vec::new(),
         };
 
         assert_eq!(

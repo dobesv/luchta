@@ -166,6 +166,7 @@ mod tests {
             dependencies: vec!["**/*".to_string()],
             env,
             tool_version: None,
+            literal_inputs: Vec::new(),
         }
     }
 
@@ -225,6 +226,7 @@ mod tests {
                 dependencies: vec!["**/*".to_string()],
                 env: task_env,
                 tool_version: None,
+                literal_inputs: Vec::new(),
             },
         );
 
@@ -341,6 +343,7 @@ mod tests {
                 dependencies: vec!["**/*".to_string()],
                 env: task_env,
                 tool_version: None,
+                literal_inputs: Vec::new(),
             },
         );
 

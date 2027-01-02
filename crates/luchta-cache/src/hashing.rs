@@ -289,6 +289,14 @@ mod tests {
     }
 
     #[test]
+    fn task_spec_hash_ignores_literal_inputs() {
+        let mut task = sample_task_definition();
+        let baseline = task_spec_hash(&task, None);
+        task.literal_inputs = task.inputs.clone();
+        assert_eq!(baseline, task_spec_hash(&task, None));
+    }
+
+    #[test]
     fn task_spec_hash_changes_when_cache_file_declaration_changes() {
         for tool_version in [None, Some("swc_core=80.0.0".to_owned())] {
             let mut task = sample_task_definition();
@@ -678,6 +686,7 @@ mod tests {
             dependencies: vec!["**/*".to_string()],
             env,
             tool_version: None,
+            literal_inputs: Vec::new(),
         }
     }
 }
