@@ -16,7 +16,7 @@ fn write(root: &Path, file: &str, text: &str) {
 }
 
 fn assert_inputs(root: &Path, extra: &[&str]) {
-    let mut expected = vec!["tsconfig.build.json", "tsconfig.json"];
+    let mut expected = vec!["package.json", "tsconfig.build.json", "tsconfig.json"];
     expected.extend_from_slice(extra);
     expected.sort_unstable();
     assert_eq!(resolve_inputs(root).unwrap(), expected);
@@ -46,6 +46,10 @@ fn resolve_inputs_from_config() {
         r#"{"compilerOptions":{"outDir":"dist"},"include":["src/**/*"]}"#,
     );
     write(temp.path(), "src/index.ts", "export const x = 1;\n");
+    // package.json is absent here, and present after the write below. Both are
+    // reported, so creating the file later invalidates cache.
+    assert_inputs(temp.path(), &["src/**/*"]);
+    write(temp.path(), "package.json", r#"{"name":"p"}"#);
     assert_inputs(temp.path(), &["src/**/*"]);
 }
 
@@ -312,7 +316,12 @@ fn resolve_serve_task_modifies() {
     assert_eq!(response["result"]["decision"], "modify");
     assert_eq!(
         response["result"]["inputs"],
-        json!(["src/**/*", "tsconfig.build.json", "tsconfig.json"])
+        json!([
+            "package.json",
+            "src/**/*",
+            "tsconfig.build.json",
+            "tsconfig.json"
+        ])
     );
     let lock = include_str!("../../../Cargo.lock");
     let compiler_rev = luchta_lockfile_version::package_git_rev(lock, "tsrs_compiler").unwrap();
@@ -334,7 +343,13 @@ fn resolve_serve_task_merges_declared_inputs() {
         let (response, stderr) = serve_resolve(
             temp.path(),
             mode,
-            &["custom/**", "extra.txt", "src/**/*", "custom/**"],
+            &[
+                "custom/**",
+                "package.json",
+                "extra.txt",
+                "src/**/*",
+                "custom/**",
+            ],
         );
         assert!(stderr.is_empty(), "{stderr}");
         assert_eq!(response["result"]["decision"], "modify");
@@ -343,6 +358,7 @@ fn resolve_serve_task_merges_declared_inputs() {
             json!([
                 "custom/**",
                 "extra.txt",
+                "package.json",
                 "src/**/*",
                 "tsconfig.build.json",
                 "tsconfig.json"

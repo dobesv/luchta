@@ -14,6 +14,8 @@ use tsrs_tsoptions::{
 use crate::pnp::CompilerSystem;
 
 pub const TSCONFIG_CANDIDATES: [&str; 2] = ["tsconfig.build.json", "tsconfig.json"];
+// Its `imports`, `exports` and `type` affect module resolution and emit.
+const PACKAGE_JSON: &str = "package.json";
 const DEFAULT_INCLUDE: &str = "src/**";
 // Empty include globs still need hashing: future matching files must bust cache.
 const NO_INPUTS_FOUND: i32 = 18003;
@@ -39,7 +41,8 @@ pub fn resolve_task(req: &ResolveTask) -> ResolveResult {
     }
 }
 
-/// Report absent candidates too: adding either config must invalidate cache.
+/// Report absent files too: adding either config or a `package.json` must
+/// invalidate cache.
 pub fn resolve_inputs(cwd: &Path) -> Result<Vec<String>, String> {
     // Config ASTs must not accumulate in reused blocking threads' default arenas.
     // Only owned input strings (or an owned error) leave this scope.
@@ -47,6 +50,7 @@ pub fn resolve_inputs(cwd: &Path) -> Result<Vec<String>, String> {
     let _scope = region.enter();
     let system = CompilerSystem::new(cwd)?;
     let mut inputs = BTreeSet::from(TSCONFIG_CANDIDATES.map(str::to_owned));
+    inputs.insert(PACKAGE_JSON.to_owned());
     let mut found_config = false;
     for name in TSCONFIG_CANDIDATES {
         let config_path = format!("{}/{name}", system.get_current_directory());
